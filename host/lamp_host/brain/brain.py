@@ -3,8 +3,7 @@
 原则：LLM 只输出「调哪个工具、什么参数」，绝不输出原始舵机位置。
 坐标到关节的换算、限位保护都在固件里做，这里只做工具分发和越界拦截。
 
-云端统一走阿里系（百炼 DashScope + 智能语音交互），
-但 provider 保留在配置里，换供应商只改 yaml。
+云端统一走阿里系（百炼 DashScope + 智能语音交互）。
 """
 from __future__ import annotations
 
@@ -54,12 +53,13 @@ TOOLS: dict[str, dict] = {
 TOOL_SCHEMAS: list[dict] = [
     {"type": "function", "function": {
         "name": "arm_point_at",
-        "description": "把灯头指向桌面上的某个物品，或指定的桌面坐标",
+        "description": "执行灯头指向动作。用户给出完整 x、y、z 时使用该坐标。指向物品时可传已知物品名 target。只查询时用 vision_find",
         "parameters": {"type": "object", "properties": {
             "target": {"type": "string", "description": "物品名，如 书/杯子/键盘；不知道坐标时用它"},
             "x": {"type": "number", "description": "桌面前后方向，厘米，0 在底座正下方"},
             "y": {"type": "number", "description": "左右方向，厘米，左为正"},
             "z": {"type": "number", "description": "离桌面高度，厘米"},
+            "pitch": {"type": "number", "description": "可选的灯头俯仰角，度"},
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "arm_action",

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import socket
+from threading import Lock
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
@@ -219,19 +220,25 @@ class DeviceLink:
         self._bounds = bounds or {}
         self.cmd_timeout = float(cmd_timeout)
         self._subs: list[Callable[[Event], None]] = []
-        self.last_ok = True   # 最近一条命令是否成功（哨兵 OK/ERR 的结论）
+        self.last_ok = False
+        self._reply_lock = Lock()
 
     # ---------------- 内部 ----------------
     def _cmd(self, line: str, quiet: float = 0.15, timeout: float | None = None) -> list[str]:
+        with self._reply_lock:
+            return self._read_command_reply(line, quiet, timeout)
+
+    def _read_command_reply(self, line: str, quiet: float, timeout: float | None) -> list[str]:
         """发一条命令，收齐应答。
 
         固件 0.4.0 起每条命令末尾回一行哨兵：成功 `OK <cmd>`，失败 `ERR <cmd>`。
         收到哨兵立刻返回，不再靠"静默 quiet 秒"猜——网络抖一次就会把半截应答
         当成完整结果，status 这种七行输出尤其危险。
 
-        老固件（0.3.x）没有哨兵，超时后自然退化到静默判据，不会卡死。
+        无哨兵时保留返回文本供诊断，命令状态保持失败。
         """
-        self.last_ok = True
+        self.last_ok = False
+        command = line.split(maxsplit=1)[0]
         self._t.send_line(line)
         lines: list[str] = []
         deadline = time.monotonic() + (self.cmd_timeout if timeout is None else timeout)
@@ -249,8 +256,10 @@ class DeviceLink:
                 self._emit(Event(parts[1] if len(parts) > 1 else "unknown", parts[2:]))
                 continue
             if got.startswith("OK ") or got.startswith("ERR "):
-                self.last_ok = got.startswith("OK ")
-                return lines
+                if got in (f"OK {command}", f"ERR {command}"):
+                    self.last_ok = got.startswith("OK ")
+                    return lines
+                continue
             lines.append(got)
         return lines
 
@@ -345,6 +354,14 @@ class DeviceLink:
 
     def poll(self, timeout: float = 0.0) -> None:
         """不主动下发时也要调这个，把 EVT 行消化掉。"""
+        if not self._reply_lock.acquire(blocking=False):
+            return
+        try:
+            self._poll_events(timeout)
+        finally:
+            self._reply_lock.release()
+
+    def _poll_events(self, timeout: float) -> None:
         deadline = time.monotonic() + timeout
         while True:
             got = self._t.read_line(0.05)

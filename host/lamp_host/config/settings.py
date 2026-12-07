@@ -5,12 +5,12 @@ import os
 from pathlib import Path
 from typing import Any
 
-import yaml
-
 DEFAULT_PATH = Path(__file__).resolve().parents[2] / "config" / "settings.yaml"
 
 
 def load(path: str | os.PathLike | None = None) -> dict[str, Any]:
+    import yaml
+
     p = Path(path or os.environ.get("LAMP_CFG") or DEFAULT_PATH)
     with open(p, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}

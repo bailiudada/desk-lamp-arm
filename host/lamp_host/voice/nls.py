@@ -40,6 +40,8 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from ..cloud import cloud_open
+
 
 class NlsError(RuntimeError):
     """语音服务不可用：没配 AccessKey / 鉴权失败 / 网络断 / 配额用尽。"""
@@ -89,11 +91,11 @@ class NlsToken:
             "Version": "2019-02-28",
         }
         params["Signature"] = self._sign(params)
-        url = (f"https://nls-meta.{self.region}.aliyuncs.com/?"
+        url = ("https://nls-meta.cn-shanghai.aliyuncs.com/?"
                + "&".join(f"{_percent_encode(k)}={_percent_encode(v)}"
                           for k, v in params.items()))
         try:
-            with urllib.request.urlopen(url, timeout=self.timeout) as resp:
+            with cloud_open(url, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:300]
@@ -124,13 +126,15 @@ class NlsClient:
         self.region = str(cfg.get("region", "cn-shanghai"))
         self.gateway = (cfg.get("gateway") or self.GATEWAYS.get(self.region)
                         or self.GATEWAYS["cn-shanghai"]).rstrip("/")
+        if self.region not in self.GATEWAYS or self.gateway not in self.GATEWAYS.values():
+            raise ValueError("语音交互仅允许阿里云 NLS 公网网关")
         self.voice = str(cfg.get("tts_voice", "xiaoyun"))
         self.sample_rate = int(cfg.get("sample_rate", 16000))
         self.timeout = float(cfg.get("timeout_s", 8.0))
         self.token = NlsToken(
             str(cfg.get("access_key_id") or os.environ.get("ALIYUN_ACCESS_KEY_ID", "")),
             str(cfg.get("access_key_secret") or os.environ.get("ALIYUN_ACCESS_KEY_SECRET", "")),
-            region=self.region, timeout=self.timeout)
+            region="cn-shanghai", timeout=self.timeout)
 
     def _require_appkey(self) -> str:
         if not self.appkey:
@@ -150,7 +154,7 @@ class NlsClient:
             headers={"X-NLS-Token": self.token.get(),
                      "Content-Type": "application/octet-stream"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with cloud_open(req, timeout=self.timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
         except urllib.error.HTTPError as exc:
             raise NlsError(f"ASR HTTP {exc.code}: "
@@ -180,7 +184,7 @@ class NlsClient:
             headers={"X-NLS-Token": self.token.get(),
                      "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with cloud_open(req, timeout=self.timeout) as resp:
                 ctype = resp.headers.get("Content-Type", "")
                 payload = resp.read()
         except urllib.error.HTTPError as exc:

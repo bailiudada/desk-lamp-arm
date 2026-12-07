@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="s03-token" content="__SESSION_TOKEN__">
+  <title>台灯与机械臂 · 联合测试</title>
+  <link rel="stylesheet" href="/panel.css">
+  <script src="/panel.js" defer></script>
+</head>
+<body>
+  <main class="shell">
+    <header class="top">
+      <div class="identity">
+        <div class="mark" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div><p class="kicker">台灯与机械臂</p><h1>联合控制台</h1></div>
+      </div>
+      <div class="top-actions">
+        <span class="connection" id="connection"><i></i>正在自检</span>
+        <button class="subtle" id="scan">重新检测</button>
+        <button class="subtle" id="quit">退出</button>
+      </div>
+    </header>
+
+    <section class="voice" aria-labelledby="voice-title">
+      <div class="signal" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
+      <div class="voice-text">
+        <h2 id="voice-title">语音控制 <span>阿里云百炼</span></h2>
+        <p id="voice-status" aria-live="polite">点击开始聆听</p>
+        <p id="voice-example">试着说「机械臂往左上方抬一点」或「台灯换海洋灯，亮度三成」。</p>
+      </div>
+      <button class="primary" id="voice-toggle">开始聆听</button>
+    </section>
+
+    <div class="controls">
+      <section class="card arm" aria-labelledby="arm-title">
+        <header class="card-head"><h2 id="arm-title">机械臂</h2><span class="device" id="arm-state">检查中</span></header>
+        <p class="description">每次升降 1 cm，左右转或俯仰 3°。</p>
+        <div class="pad" aria-label="机械臂方向控制">
+          <button data-move="upper_left"><b aria-hidden="true">↖</b>左上</button>
+          <button data-move="up"><b aria-hidden="true">↑</b>抬高</button>
+          <button data-move="upper_right"><b aria-hidden="true">↗</b>右上</button>
+          <button data-move="left"><b aria-hidden="true">←</b>左转</button>
+          <div class="pad-center" aria-hidden="true"><div></div></div>
+          <button data-move="right"><b aria-hidden="true">→</b>右转</button>
+          <button data-move="lower_left"><b aria-hidden="true">↙</b>左下</button>
+          <button data-move="down"><b aria-hidden="true">↓</b>降低</button>
+          <button data-move="lower_right"><b aria-hidden="true">↘</b>右下</button>
+        </div>
+        <div class="pitch">
+          <button data-move="pitch_up"><span aria-hidden="true">⤴</span> 灯头上仰</button>
+          <button data-move="pitch_down"><span aria-hidden="true">⤵</span> 灯头下俯</button>
+        </div>
+      </section>
+
+      <section class="card lamp" aria-labelledby="lamp-title">
+        <header class="card-head"><h2 id="lamp-title">灯光</h2><span class="device" id="lamp-state">检查中</span></header>
+        <p class="description">选择灯效，或用滑块调节当前模式的亮度。</p>
+        <div class="scenes">
+          <button class="scene white" data-scene="white"><i></i><span>正常白光<small>清晰照明</small></span></button>
+          <button class="scene warm" data-scene="warm"><i></i><span>暖光灯<small>暖黄照明</small></span></button>
+          <button class="scene night" data-scene="night"><i></i><span>夜光灯<small>柔暗琥珀</small></span></button>
+          <button class="scene breath" data-scene="breath"><i></i><span>暖光呼吸<small>渐亮渐暗</small></span></button>
+          <button class="scene rainbow" data-scene="rainbow"><i></i><span>彩色呼吸<small>六色循环</small></span></button>
+          <button class="scene ocean" data-scene="ocean"><i></i><span>海洋氛围<small>青蓝流动</small></span></button>
+          <button class="scene warning" data-scene="warning"><i></i><span>红色警示<small>慢速脉动</small></span></button>
+          <button class="scene sleep" data-scene="sleep"><i></i><span>紫色入睡<small>低亮紫渐变</small></span></button>
+        </div>
+        <div class="brightness">
+          <div class="bright-label"><label for="brightness">亮度</label><output id="level" for="brightness">—</output></div>
+          <input type="range" id="brightness" min="0" max="100" value="0" aria-valuetext="0%">
+          <div class="presets">
+            <button data-brightness="20">20%</button><button data-brightness="50">50%</button>
+            <button data-brightness="80">80%</button><button class="power" data-brightness="0">关灯</button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="card activity" aria-labelledby="activity-title">
+      <header class="card-head"><h2 id="activity-title">操作回执</h2><span class="device" id="recent">等待操作</span></header>
+      <p class="notice" id="notice" role="status"></p>
+      <ol id="history"><li class="empty">这里显示收到的口令和设备确认。</li></ol>
+    </section>
+  </main>
+</body>
+</html>

@@ -198,6 +198,33 @@ class TestRuntimeDispatch(unittest.TestCase):
         ok, detail = rt._dispatch("nope", {})
         self.assertFalse(ok)
 
+    def test_incomplete_arm_target_is_not_filled_in(self):
+        from unittest.mock import Mock
+
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.link = Mock()
+        ok, detail = rt._dispatch("arm.point_at", {"x": 15, "y": 0})
+        self.assertFalse(ok)
+        self.assertIn("完整", detail)
+        rt.link.pose.assert_not_called()
+
+    def test_cloud_tool_reply_reports_execution_result(self):
+        from unittest.mock import Mock
+
+        from lamp_host.brain.brain import ToolCall
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.brain.primary = Mock()
+        rt.brain.primary.handle.return_value = Plan(
+            calls=[ToolCall("light.set", {"brightness": 40})], reply="已经调好了",
+        )
+        self.assertIn("离线模式", rt.on_utterance("亮度调到40%").reply)
+        rt.brain.primary.handle.return_value = Plan(reply="已经调好了")
+        self.assertIn("本轮无工具调用", rt.on_utterance("亮度调到40%").reply)
+
 
 if __name__ == "__main__":
     unittest.main()
