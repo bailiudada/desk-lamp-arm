@@ -1,8 +1,12 @@
 # 机械臂台灯 — 软件框架
 
+[![CI](https://github.com/bailiudada/desk-lamp-arm/actions/workflows/ci.yml/badge.svg)](https://github.com/bailiudada/desk-lamp-arm/actions/workflows/ci.yml)
+
 > 桌面台灯形态的五轴机械臂 + 独立网络摄像头 + 语音/自然语言控制 + 驼背识别与灯光联动。
 > 本目录是**可交付的完整软件框架**：ESP32 固件工程 + PC 上位机源码 + 运维工具 + 参考材料，
 > 每一部分都有独立 README，拿到压缩包即可分工开工。
+
+仓库：<https://github.com/bailiudada/desk-lamp-arm>（公开）　协作规范见 [`docs/Git协作规范.md`](docs/Git协作规范.md)
 
 **新人先看 [`快速上手.md`](快速上手.md)**，10 分钟跑通上位机（不需要硬件）。
 知道自己该改哪，看 [`docs/分工与任务.md`](docs/分工与任务.md)。
