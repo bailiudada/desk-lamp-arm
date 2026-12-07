@@ -1,0 +1,29 @@
+# PlatformIO 构建产物
+esp32/.pio/
+esp32/.vscode/
+.pio/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 运行时产物
+*.log
+!tools/camera/logs/*.log
+host/panel/*.jpg
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 本地配置（含 key 的不要提交）
+host/config/settings.local.yaml
+.env
+
+# 交付物与备份（不要进仓库，评阅的人也不需要 .git 历史）
+*.zip
+*.bundle
+台灯项目框架.zip

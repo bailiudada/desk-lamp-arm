@@ -1,0 +1,84 @@
+# 上位机全局配置 —— 唯一配置源，代码里不要写死任何地址/阈值
+# 环境变量 LAMP_CFG 可指定另一份配置用于演示/联调
+
+device:
+  # ESP32 在实验室路由上的地址。首次用串口 `wifi 玖号公寓 <WiFi密码>` 配好，
+  # 之后它每次上电自动连上并拿到 DHCP 地址。固件加 mDNS 后可改成 lamp.local
+  host: 192.168.1.23
+  port: 8266
+  connect_timeout_s: 3.0
+  cmd_timeout_s: 5.0
+  # 断线重连：1s 起，指数退避到 10s
+  reconnect_backoff: [1, 2, 4, 8, 10]
+
+camera:
+  # 子码流给视觉（640x360，够用且省 CPU），主码流给面板看清楚
+  stream_vision: "rtsp://192.168.1.10:554/user=admin&password=&channel=1&stream=1.sdp?"
+  stream_panel:  "rtsp://192.168.1.10:554/user=admin&password=&channel=1&stream=0.sdp?"
+  transport: tcp
+  reconnect_s: 2.0
+  read_timeout_s: 5.0
+
+audio:
+  # 主用 PC 的 USB 麦克风，摄像头那路 PCMA 音频作兜底（后门）
+  primary: usb          # usb | camera
+  fallback: camera
+  usb_device: null      # null = 系统默认输入设备；填名字或索引可指定
+  sample_rate: 16000
+  frame_ms: 30
+  # 摄像头音频：直接从 RTSP 抽音轨，不需要额外硬件
+  camera_audio_from: stream_vision
+
+voice:
+  asr_provider: aliyun       # 阿里云智能语音交互（NLS），HTTP 接口见 lamp_host/voice/nls.py
+  tts_provider: aliyun
+  language: zh-CN
+  region: cn-shanghai
+  # 智能语音交互控制台 → 项目 → Appkey（不是百炼的 API key）
+  appkey: ""
+  # RAM 子账号 AccessKey，只授 AliyunNLSFullAccess，不要用主账号的
+  # 也可以走环境变量 ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET
+  access_key_id: ""
+  access_key_secret: ""
+  tts_voice: xiaoyun         # 音色：xiaoyun 女声 / xiaogang 男声 / zhimi 童声
+  timeout_s: 8.0
+  # 断句门限：归一化 RMS（0~1）。安静桌面 0.02 够用，嘈杂环境调到 0.05
+  vad_threshold: 0.02
+  silence_ms: 700            # 静音多久算一句说完
+  speak_reply: true          # 是否把回复念出来
+
+brain:
+  provider: aliyun      # 阿里百炼 DashScope
+  model: qwen-plus
+  timeout_s: 8.0
+  max_turns: 6          # 上下文保留最近几轮，超出的压成一句摘要
+  max_chars: 6000       # 上下文硬上限，防止 token 烧穿
+  temperature: 0.6
+  # 不填则读环境变量 DASHSCOPE_API_KEY；两边都没有就自动降级到本地规则（StubBrain）
+  api_key: null
+  # 人格。改这里不用动代码，但别写成说明书——短、口语化、明确"做事就调工具"
+  persona: |
+    你是桌上一盏机械臂台灯，叫「小灯」。你能转头、点头、把灯头对准桌面上的东西，也能调亮度色温。
+    说话简短、口语化，一到两句就够，不要念说明书。
+    用户让你做事就调工具，别只嘴上答应；做完用一句话确认。
+    不确定物品在哪时先调 vision.find，不要凭空猜坐标。
+
+panel:
+  host: 0.0.0.0
+  port: 8080
+
+vision:
+  detector: yolov8n.pt
+  conf: 0.35
+  posture_backend: mediapipe
+  hunch_angle_deg: 25   # 颈部前倾超过这个角度判为驼背
+  hunch_hold_s: 3.0     # 持续多久才触发（防抖）
+
+safety:
+  # 越界直接拒绝下发，不让 LLM 把臂甩出去
+  pose_bounds:
+    x: [5, 35]
+    y: [-25, 25]
+    z: [0, 30]
+    pitch: [-80, 20]
+  max_speed_deg_s: 90

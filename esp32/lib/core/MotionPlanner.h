@@ -1,0 +1,67 @@
+/**
+ * @file MotionPlanner.h
+ * @brief 轨迹规划：由速度/加速度限值算出协调运动时长，并给出归一化插值曲线
+ *
+ * 核心思想（控制学上最要紧的一点）：
+ *   四个关节必须"同时到达"，否则末端走的不是直线而是任意曲线。做法是——
+ *   1) 逐关节按梯形速度曲线解出各自所需时间，取最大值作为整段时长 T；
+ *   2) 用一条归一化曲线 s(t) ∈ [0,1] 同时驱动所有关节，s 的加速度段占比 a_r
+ *      由"最吃紧的那个关节"决定，保证任一关节都不会超过自己的限值。
+ *
+ * 两种执行模式：
+ *   Direct     —— 只把终点和 T 发给舵机，由舵机内部线性插值。总线开销最小，
+ *                 但加速度不可控（起停是硬拐点）。
+ *   Streaming  —— 由主控按 tick 采样 s(t) 逐点下发。加速度受控、起停平滑，
+ *                 代价是总线占用高（每 20ms 一帧 × 4 舵机）。
+ *   台灯类应用默认走 Direct 足够；需要"温柔起停"时切 Streaming。
+ */
+#pragma once
+
+#include <stdint.h>
+
+#include "Kinematics.h"
+
+namespace learm {
+
+/** 单个关节的运动限值 */
+struct JointLimit {
+    float vmax_deg_s = 180.0f;   // 最大角速度
+    float amax_deg_s2 = 600.0f;  // 最大角加速度
+};
+
+/** 整段运动的规划结果 */
+struct SegmentPlan {
+    uint16_t duration_ms = 0;  // 从起点到终点的总时长
+    float accel_ratio = 0.0f;  // 加速段占总时长的比例，0 表示纯线性
+    bool valid = false;
+
+    /** 是否要求主控逐点下发（存在可控加速度段时需要） */
+    bool needsStreaming() const { return valid && accel_ratio > 0.01f; }
+};
+
+/** 默认限值：按 LX-16A 带负载估值，偏保守，实机可调 */
+JointLimit defaultLimit();
+
+/**
+ * @brief 规划一段关节空间运动
+ * @param from    起点关节角
+ * @param to      终点关节角
+ * @param limits  长度 4，顺序 底座/肩/肘/腕
+ * @param min_ms  时长下限，避免过短导致舵机跟不上
+ */
+SegmentPlan planSegment(const JointAngles& from, const JointAngles& to,
+                        const JointLimit limits[4], uint16_t min_ms = 120);
+
+/**
+ * @brief 在给定时刻的归一化进度 s ∈ [0,1]
+ * @param t_ms 相对本段开始的时间
+ */
+float sampleProgress(const SegmentPlan& plan, uint32_t t_ms);
+
+/** 按归一化进度插值关节角 */
+JointAngles lerpJoints(const JointAngles& from, const JointAngles& to, float s);
+
+/** 四个关节中最大的角位移（度），用于判断"是否需要动" */
+float maxJointDelta(const JointAngles& from, const JointAngles& to);
+
+}  // namespace learm

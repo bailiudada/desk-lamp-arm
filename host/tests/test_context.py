@@ -1,0 +1,203 @@
+"""上下文层的单元测试。不需要网络、不需要硬件、不需要云端 key。
+
+跑：``python -m unittest discover -s tests -v``
+"""
+from __future__ import annotations
+
+import unittest
+
+from lamp_host.brain.brain import Plan, StubBrain, api_name_to_tool
+from lamp_host.brain.context import ContextManager, render_system_prompt
+from lamp_host.brain.llm import BrainUnavailable, FallbackBrain
+
+
+class TestSystemPrompt(unittest.TestCase):
+    def test_contains_persona_rules_and_world(self):
+        cm = ContextManager(persona="我是测试人格")
+        cm.update_world(mode="follow", posture="hunch", light_bri=42)
+        text = cm.messages()[0]["content"]
+        self.assertIn("我是测试人格", text)
+        self.assertIn("硬规则", text)
+        self.assertIn("模式=follow", text)
+        self.assertIn("姿态=hunch", text)
+        self.assertIn("亮度42", text)
+
+    def test_objects_rendered(self):
+        cm = ContextManager()
+        cm.set_objects([{"name": "杯子", "x": 12, "y": -3, "z": 0}])
+        self.assertIn("杯子(12,-3,0)", cm.messages()[0]["content"])
+
+    def test_offline_flagged(self):
+        cm = ContextManager()
+        cm.update_world(online=False)
+        self.assertIn("设备=离线", cm.messages()[0]["content"])
+
+
+class TestEvents(unittest.TestCase):
+    def test_hunch_event_updates_posture(self):
+        cm = ContextManager()
+        cm.note_event("hunch", ["32"])
+        self.assertEqual(cm.state.posture, "hunch")
+
+    def test_arm_arrived_updates_pose_and_clears_busy(self):
+        cm = ContextManager()
+        cm.update_world(busy=True)
+        cm.note_event("arm.arrived", ["15.0", "0.0", "10.0", "-40.0"])
+        self.assertAlmostEqual(cm.state.arm["x"], 15.0)
+        self.assertFalse(cm.state.busy)
+
+    def test_bad_args_do_not_raise(self):
+        cm = ContextManager()
+        cm.note_event("arm.arrived", ["x", "y"])   # 固件理论上不会发，但别让解析炸掉
+        self.assertIsNone(cm.state.arm)
+
+    def test_unknown_event_only_records_name(self):
+        cm = ContextManager()
+        cm.note_event("whatever", ["1"])
+        self.assertEqual(cm.state.last_event, "whatever")
+
+
+class TestHistory(unittest.TestCase):
+    def test_utterance_and_reply_recorded(self):
+        cm = ContextManager()
+        cm.note_utterance("开灯")
+        cm.note_reply("好")
+        msgs = cm.messages()
+        self.assertEqual([m["role"] for m in msgs], ["system", "user", "assistant"])
+
+    def test_snapshot_includes_current_utterance_without_persisting(self):
+        cm = ContextManager()
+        ctx = cm.snapshot("把灯调暖")
+        self.assertEqual(ctx.history[-1]["content"], "把灯调暖")
+        self.assertEqual(cm.stats()["turns"], 0)      # 还没落库，重试不会重复
+
+    def test_trimming_keeps_recent_turns(self):
+        cm = ContextManager(max_turns=2)
+        for i in range(10):
+            cm.note_utterance(f"用户第{i}句")
+            cm.note_reply(f"回答第{i}句")
+        msgs = cm.messages()
+        dialog = [m for m in msgs if m["role"] in ("user", "assistant")]
+        self.assertLessEqual(len(dialog), 4)
+        self.assertTrue(any("摘要" in m["content"] for m in msgs if m["role"] == "system"))
+        self.assertIn("用户第9句", "".join(m["content"] for m in dialog))
+
+    def test_char_budget_enforced(self):
+        cm = ContextManager(max_turns=99, max_chars=600)
+        for i in range(40):
+            cm.note_utterance("很长的一句话" * 10)
+            cm.note_reply("嗯" * 50)
+        total = sum(len(m["content"]) for m in cm.messages())
+        self.assertLess(total, 2000)                  # 摘要本身有 400 字上限
+
+
+class TestActionsAndMemory(unittest.TestCase):
+    def test_action_backfilled_into_prompt(self):
+        cm = ContextManager()
+        cm.note_action("light.set", {"brightness": 80}, ok=True, detail="已下发")
+        self.assertIn("light.set(brightness=80) → 成功", cm.messages()[0]["content"])
+
+    def test_failed_action_marked(self):
+        cm = ContextManager()
+        cm.note_action("arm.point_at", {"target": "杯子"}, ok=False, detail="没看到")
+        self.assertIn("失败", cm.messages()[0]["content"])
+
+    def test_only_last_three_actions_kept(self):
+        cm = ContextManager(max_actions=3)
+        for i in range(6):
+            cm.note_action(f"t{i}", {}, ok=True)
+        text = cm.messages()[0]["content"]
+        self.assertNotIn("t2(", text)
+        self.assertIn("t5(", text)
+
+    def test_memory_roundtrip(self):
+        cm = ContextManager()
+        cm.remember("主人", "小明")
+        self.assertEqual(cm.recall("主人"), "小明")
+        self.assertEqual(cm.recall("不存在", "默认"), "默认")
+
+    def test_memory_evicted_by_lru(self):
+        cm = ContextManager(memory_size=2)
+        cm.remember("a", "1")
+        cm.remember("b", "2")
+        cm.remember("c", "3")
+        self.assertEqual(cm.recall("a"), "")
+        self.assertEqual(cm.recall("c"), "3")
+
+
+class TestBrainContract(unittest.TestCase):
+    def test_api_name_maps_back_to_dotted_tool(self):
+        self.assertEqual(api_name_to_tool("arm_point_at"), "arm.point_at")
+        self.assertEqual(api_name_to_tool("light_preset"), "light.preset")
+        self.assertEqual(api_name_to_tool("未知"), "未知")
+
+    def test_stub_brain_matches_keyword(self):
+        plan = StubBrain().handle("亮一点", ContextManager().snapshot("亮一点"))
+        self.assertEqual(plan.calls[0].name, "light.set")
+        self.assertEqual(plan.calls[0].args["brightness"], 80)
+
+    def test_fallback_degrades_once(self):
+        class Boom:
+            def __init__(self):
+                self.calls = 0
+
+            def handle(self, u, c):
+                self.calls += 1
+                raise BrainUnavailable("没网")
+
+        boom = Boom()
+        fb = FallbackBrain(primary=boom, fallback=StubBrain())
+        p1 = fb.handle("亮一点", ContextManager().snapshot("亮一点"))
+        p2 = fb.handle("暗一点", ContextManager().snapshot("暗一点"))
+        self.assertTrue(fb.degraded)
+        self.assertIn("没网", fb.last_error)
+        self.assertEqual(boom.calls, 1)               # 降级后不再反复打云端
+        self.assertEqual(p1.calls[0].name, "light.set")
+        self.assertEqual(p2.calls[0].args["brightness"], 30)
+        fb.reset()
+        self.assertFalse(fb.degraded)
+
+    def test_render_system_prompt_is_pure(self):
+        cm = ContextManager()
+        cm.update_world(mode="alert")
+        text = render_system_prompt("人格", cm.state, [], {})
+        self.assertIn("人格", text)
+        self.assertIn("模式=alert", text)
+
+
+class TestRuntimeDispatch(unittest.TestCase):
+    """离线跑整轮，验证「记录→快照→决策→执行→回填」这条链真的闭合。"""
+
+    def test_offline_round_trip(self):
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({"brain": {}}, with_panel=False, stub_brain=True,
+                     connect_device=False)
+        plan = rt.on_utterance("亮一点")
+        self.assertEqual(plan.reply, "好的，调亮了。")
+        self.assertEqual(rt.ctx.stats()["actions"], 1)
+        prompt = rt.ctx.messages()[0]["content"]
+        self.assertIn("light.set", prompt)
+        self.assertIn("离线模式", prompt)              # 工具结果如实回填
+
+    def test_vision_find_uses_world_state(self):
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({"brain": {}}, with_panel=False, stub_brain=True,
+                     connect_device=False)
+        rt.ctx.set_objects([{"name": "杯子", "x": 10, "y": 2, "z": 0}])
+        ok, detail = rt._dispatch("vision.find", {"item": "杯"})
+        self.assertTrue(ok)
+        self.assertIn("10", detail)
+
+    def test_unknown_tool_reports_failure(self):
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({"brain": {}}, with_panel=False, stub_brain=True,
+                     connect_device=False)
+        ok, detail = rt._dispatch("nope", {})
+        self.assertFalse(ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,29 @@
+# 代码归属 —— 和 docs/分工与任务.md 的边界保持一致
+#
+# 用法：把下面的占位用户名改成各自真实的 GitHub 用户名（不带 @），
+#       改完 push 一次，之后 PR 会自动请求对应的人 review。
+#
+# 语法：<路径模式>  <用户名1> <用户名2> ...
+# 越靠下的规则优先级越高。
+
+# 兜底：没人认领的改动找组长
+*                       sunzhaoyuan
+
+# 固件（S01）
+/esp32/                 sunzhaoyuan
+
+# 上位机各模块
+/host/lamp_host/vision/ lixuanming
+/host/lamp_host/voice/  limingxuan
+/host/lamp_host/brain/  limingxuan
+/host/lamp_host/panel/  yangrui
+
+# 共享部分：改之前群里先说一声，所以挂全体
+/host/lamp_host/runtime.py      sunzhaoyuan lixuanming limingxuan yangrui
+/host/lamp_host/link/           sunzhaoyuan lixuanming
+/host/config/settings.yaml      sunzhaoyuan lixuanming limingxuan yangrui
+/host/docs/                     sunzhaoyuan lixuanming limingxuan yangrui
+/docs/                          sunzhaoyuan lixuanming limingxuan yangrui
+
+# 参考材料是第三方，谁都不该改
+/参考/python-dvr/      sunzhaoyuan

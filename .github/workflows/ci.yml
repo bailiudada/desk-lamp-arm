@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host:
+    name: 上位机单测
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 只装 pyyaml：opencv/numpy/sounddevice 在代码里都是惰性导入，
+      # 65 条单测不需要它们，装了反而慢三分钟。
+      - name: 安装测试依赖
+        run: pip install pyyaml
+
+      - name: 跑单测
+        run: python -m unittest discover -s tests -v
+
+  firmware-native:
+    name: 固件核心逻辑单测
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: esp32
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: 安装 PlatformIO
+        run: pip install platformio
+
+      # native 环境用系统 gcc，不需要下载 espressif32 工具链（省 200MB / 3 分钟）
+      - name: 跑 28 条核心逻辑测试
+        run: pio test -e native
+
+  # 注意：这里故意不跑 pio run -e esp32dev。
+  # 交叉编译要下 200MB 工具链、耗时 3 分钟，每次提交都跑不值。
+  # 完整编译在本地烧录前用 tools/build_firmware.ps1 做。

@@ -1,0 +1,55 @@
+# S04 待填：Web 调试面板
+
+**现状：空包。** 这里只放接口约定，代码由 S04 写。`runtime._start_panel()` 现在只打印一行提示。
+
+## 面板要解决的问题
+
+演示时最怕"黑盒"：臂动了但不知道为什么动，灯变了但不知道谁让它变的。面板的唯一职责是
+**让人看见链路在干什么**，不是做一个好看的 UI。
+
+## 必须有的四块
+
+| 区域 | 数据来源 | 说明 |
+|---|---|---|
+| 实时画面 | `rt.video`（已有单路解码） | 画面上叠加检测框，看得见"视觉看到了什么" |
+| 状态条 | `rt.link.status()` + `rt.ctx.state` | 模式、姿态、灯光、灯头位姿、在线与否 |
+| 事件流 | `rt.link.subscribe(cb)` | `EVT arm.arrived` / `hunch` / `fault` 逐条往下滚 |
+| 对话框 | `rt.on_utterance(text)` | 敲一句话就能控制，不依赖麦克风 |
+
+## 建议的接口
+
+```python
+# panel/app.py
+from fastapi import FastAPI, WebSocket
+app = FastAPI()
+
+@app.get("/state")            # -> rt.ctx.state.to_line() + link.status()
+@app.post("/chat")            # body {"text": "..."} -> rt.on_utterance(text) -> Plan
+@app.post("/cmd")             # body {"line": "light 60 40"} -> link._cmd(line)，调试用
+@app.websocket("/ws")         # 推帧（JPEG）+ 推事件（JSON），一条连接两种消息
+```
+
+启动方式（`runtime._start_panel()` 里调）：
+
+```python
+uvicorn.run(app, host=cfg["panel"]["host"], port=cfg["panel"]["port"], log_level="warning")
+```
+
+## 三个坑，先看再写
+
+1. **不要在面板里再开一路 RTSP。** `video/source.py` 已经是单路解码多消费者，
+   `rt.video.subscribe()` 就能拿到帧。开两路会让摄像头带宽和 CPU 都翻倍。
+   如果确实需要主码流清晰度，改 `settings.yaml` 的 `camera.stream_panel` 单独开一路，
+   但要清楚这是**用带宽换清晰度**，并且视觉仍然必须用子码流。
+2. **推帧要限速。** 25fps 的 JPEG 通过 WebSocket 推给浏览器会吃掉不少 CPU。
+   面板 8~10fps 足够看，用 `cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 70])`，
+   并且**只推最新帧**，积压就丢——和 `RtspSource` 的策略保持一致。
+3. **`on_utterance` 是同步阻塞的。** 它内部会走一次 LLM 调用（最长 8s）。
+   在 FastAPI 的 `async def` 里直接调会阻塞整个事件循环，必须 `await run_in_threadpool(...)`。
+
+## 验收标准
+
+- [ ] 浏览器能看到画面，延迟 < 1s
+- [ ] 敲"亮一点"，灯真的变亮，事件流里出现 `EVT ...`
+- [ ] 拔掉 ESP32 网线，状态条显示离线，面板不崩、不刷屏
+- [ ] 断网时对话框仍可用（走 `StubBrain` 降级），只是回答变"这个我还不会"

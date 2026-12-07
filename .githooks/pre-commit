@@ -1,0 +1,55 @@
+#!/bin/sh
+# 提交前检查：只跑和本次改动相关的测试，别让人等太久。
+# 启用：git config core.hooksPath .githooks
+#
+# 跳过：git commit --no-verify（不建议，除非你确定）
+
+set -e
+
+STAGED=$(git diff --cached --name-only)
+if [ -z "$STAGED" ]; then
+  exit 0
+fi
+
+# ---------- 1. 密钥扫描 ----------
+# key 一旦提交上去，就当已泄露。这里拦在本地，比事后吊销省事。
+LEAK=$(git diff --cached -U0 -- . | grep -E '^\+' | grep -E 'sk-[A-Za-z0-9]{20,}|LTAI[A-Za-z0-9]{12,}' || true)
+if [ -n "$LEAK" ]; then
+  echo ""
+  echo "  [BLOCKED] 检测到疑似密钥："
+  echo "$LEAK" | head -5
+  echo ""
+  echo "  请改成从环境变量读，或写进 host/config/settings.local.yaml（已 gitignore）。"
+  echo "  如果确实要提交，用 git commit --no-verify 并想清楚后果。"
+  exit 1
+fi
+
+# ---------- 2. 上位机单测 ----------
+if echo "$STAGED" | grep -qE '^host/'; then
+  if command -v python >/dev/null 2>&1; then
+    echo "  [hook] 改动涉及 host/，跑上位机单测..."
+    if ! (cd host && python -m unittest discover -s tests 2>&1 | tail -3); then
+      echo "  [BLOCKED] 上位机单测失败，先修再提交。"
+      exit 1
+    fi
+  else
+    echo "  [hook] 找不到 python，跳过上位机单测"
+  fi
+fi
+
+# ---------- 3. 固件核心逻辑单测 ----------
+# 只有 lib/core 和 test 改动才影响 native 测试；改 src/ 是板级代码，native 不编它
+if echo "$STAGED" | grep -qE '^esp32/(lib|test)/'; then
+  if command -v pio >/dev/null 2>&1; then
+    echo "  [hook] 改动涉及固件核心逻辑，跑 pio test -e native..."
+    if ! (cd esp32 && pio test -e native 2>&1 | tail -5); then
+      echo "  [BLOCKED] 固件单测失败，先修再提交。"
+      exit 1
+    fi
+  else
+    echo "  [hook] 找不到 pio，跳过固件单测（记得自己跑一次）"
+  fi
+fi
+
+echo "  [hook] 通过"
+exit 0

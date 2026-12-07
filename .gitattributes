@@ -1,0 +1,33 @@
+# 统一换行符，避免 Windows/Linux 之间 diff 里全是红绿
+* text=auto eol=lf
+
+# Windows 脚本保持 CRLF（PS 5.1 对 LF 兼容但中文编码容易出问题）
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制，不做任何转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.pdf binary
+*.doc binary
+*.docx binary
+*.xls binary
+*.xlsx binary
+*.stp binary
+*.bin binary
+*.zip binary
+*.rar binary
+*.7z binary
+*.pio binary
+
+# git 自动识别为文本，避免 diff 时被当二进制
+*.cpp text
+*.h text
+*.ini text
+*.yaml text
+*.yml text
+*.md text
+*.py text
