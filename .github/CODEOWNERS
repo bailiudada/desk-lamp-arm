@@ -15,18 +15,18 @@
 # 上位机各模块
 # S02 李泫铭
 /host/lamp_host/vision/ @Ashy-stars
-# S03 李明轩 —— GitHub 用户名待补，暂由组长代收
-/host/lamp_host/voice/  @bailiudada
-/host/lamp_host/brain/  @bailiudada
+# S03 李明轩
+/host/lamp_host/voice/  @bayleighp248
+/host/lamp_host/brain/  @bayleighp248
 # S04 杨瑞
 /host/lamp_host/panel/  @Jamjamljy
 
 # 共享部分：改之前群里先说一声，所以挂全体
-/host/lamp_host/runtime.py      @bailiudada @Ashy-stars @Jamjamljy
+/host/lamp_host/runtime.py      @bailiudada @Ashy-stars @bayleighp248 @Jamjamljy
 /host/lamp_host/link/           @bailiudada @Ashy-stars
-/host/config/settings.yaml      @bailiudada @Ashy-stars @Jamjamljy
-/host/docs/                     @bailiudada @Ashy-stars @Jamjamljy
-/docs/                          @bailiudada @Ashy-stars @Jamjamljy
+/host/config/settings.yaml      @bailiudada @Ashy-stars @bayleighp248 @Jamjamljy
+/host/docs/                     @bailiudada @Ashy-stars @bayleighp248 @Jamjamljy
+/docs/                          @bailiudada @Ashy-stars @bayleighp248 @Jamjamljy
 
 # 硬件与结构（H05 陶吴辰）
 /docs/硬件与接线.md      @colintao
