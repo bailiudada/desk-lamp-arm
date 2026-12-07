@@ -192,9 +192,10 @@ class UsbLamp:
         raise TimeoutError(f"{self.name} 没有返回 LAMP {expected}")
 
     def prepare(self):
-        import serial
-
         if self.port is None:
+            # 只在真要开串口时才导入 pyserial，纯逻辑测试不该被它拖住
+            import serial
+
             port = serial.Serial(port=None, baudrate=115200, timeout=0.025, write_timeout=0.25)
             port.port = self.name
             port.dtr = port.rts = False

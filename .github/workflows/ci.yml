@@ -20,10 +20,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      # 只装 pyyaml：opencv/numpy/sounddevice 在代码里都是惰性导入，
-      # 65 条单测不需要它们，装了反而慢三分钟。
+      # 只装纯 Python 的小包：opencv/numpy/sounddevice 在代码里都是惰性导入，
+      # 单测不需要，装了反而慢三分钟。pyserial / websocket-client 是 USB 演示
+      # 和 Paraformer 的正式依赖，测试会真的 import，必须装。
       - name: 安装测试依赖
-        run: pip install pyyaml
+        run: pip install pyyaml pyserial "websocket-client<2"
 
       - name: 跑单测
         run: python -m unittest discover -s tests -v
