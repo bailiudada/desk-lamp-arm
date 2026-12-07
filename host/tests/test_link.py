@@ -71,6 +71,31 @@ class TestSentinels(unittest.TestCase):
         lines = link._cmd("status")
         self.assertEqual(lines, [])          # 老固件没哨兵，超时后空返回，不抛
 
+    def test_no_sentinel_keeps_failure(self):
+        # 没有哨兵就不能当成功，半截应答也不行
+        t = FakeTransport({"status": STATUS_REPLY})
+        link = DeviceLink(t, cmd_timeout=0.2)
+        link._cmd("status")
+        self.assertFalse(link.last_ok)
+
+    def test_foreign_sentinel_is_ignored(self):
+        # 上一条命令的迟到哨兵不能被当作当前命令的确认
+        t = FakeTransport({"status": ["OK light"] + STATUS_REPLY + ["OK status"]})
+        link = DeviceLink(t, cmd_timeout=0.2)
+        lines = link._cmd("status")
+        self.assertTrue(link.last_ok)
+        self.assertIn(STATUS_REPLY[1], lines)
+
+    def test_poll_yields_while_command_holds_reply_lock(self):
+        # 面板 poll 不能从正在等待应答的 _cmd 手里抢走同一路数据
+        reply = ["EVT arm.done nod", "OK status"]
+        t = FakeTransport({"status": reply})
+        link = DeviceLink(t, cmd_timeout=0.2)
+        t.send_line("status")
+        with link._reply_lock:
+            link.poll(0.01)
+        self.assertEqual(t._pending, reply)
+
 
 class TestSafety(unittest.TestCase):
     def test_out_of_range_pose_rejected_before_sending(self):

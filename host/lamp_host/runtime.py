@@ -140,13 +140,15 @@ class Runtime:
 
         if name == "arm.point_at":
             target = a.get("target")
-            if target and "x" not in a:
+            axes = ("x", "y", "z")
+            if not any(axis in a for axis in axes) and target:
                 hit = self._find_object(target)
                 if not hit:
                     return False, f"没看到 {target}，先让视觉找一下"
-                a = {**a, **{k: hit.get(k, 0) for k in ("x", "y", "z")}}
-            self.link.pose(a.get("x", 15), a.get("y", 0), a.get("z", 10),
-                           a.get("pitch", -40))
+                a = {**a, **{axis: hit[axis] for axis in axes if axis in hit}}
+            if not all(axis in a for axis in axes):
+                return False, "需要完整的 x、y、z 坐标"
+            self.link.pose(a["x"], a["y"], a["z"], a.get("pitch", -40))
             return self.link.last_ok, "已下发"
 
         if name == "arm.action":

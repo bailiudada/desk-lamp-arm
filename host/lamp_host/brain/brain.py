@@ -54,12 +54,13 @@ TOOLS: dict[str, dict] = {
 TOOL_SCHEMAS: list[dict] = [
     {"type": "function", "function": {
         "name": "arm_point_at",
-        "description": "把灯头指向桌面上的某个物品，或指定的桌面坐标",
+        "description": "执行灯头指向动作。用户给出完整 x、y、z 时使用该坐标。指向物品时可传已知物品名 target。只查询时用 vision_find",
         "parameters": {"type": "object", "properties": {
             "target": {"type": "string", "description": "物品名，如 书/杯子/键盘；不知道坐标时用它"},
             "x": {"type": "number", "description": "桌面前后方向，厘米，0 在底座正下方"},
             "y": {"type": "number", "description": "左右方向，厘米，左为正"},
             "z": {"type": "number", "description": "离桌面高度，厘米"},
+            "pitch": {"type": "number", "description": "可选的灯头俯仰角，度"},
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "arm_action",
