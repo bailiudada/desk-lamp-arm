@@ -13,6 +13,9 @@
 
 版本：固件 `v0.4.0`，上位机接口契约 `v0.4`　更新：2026-12-05
 
+- [机械臂 ESP32 主控源码与编译说明](esp32/README.md)
+- [ESP32-C3 圆环灯板源码与编译说明](esp32c3/README.md)
+
 ---
 
 ## 1. 目录结构
@@ -35,6 +38,7 @@
 │   ├── test/test_core/        28 条单元测试（pio test -e native）
 │   ├── scripts/               PlatformIO 构建补丁（补 Network 依赖 CPPPATH）
 │   └── tools/serial_cli.py    串口/TCP 命令行调试工具
+├── esp32c3/                  S03 圆环灯板 Arduino 工程（LampSerial.ino）
 ├── host/                      上位机（Python 3.10+）
 │   ├── README.md              ← 上位机详细文档：分层、完成度、地址、云端接口、待办
 │   ├── docs/02-接口契约.md     ← 四接口契约 + 命令表 + EVT 表，改接口先改这里
