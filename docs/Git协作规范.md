@@ -162,15 +162,45 @@ cd desk-lamp-arm
 git config core.hooksPath .githooks
 git config core.quotepath false      # 中文文件名正常显示，不显示 \344\270\255
 
-# 提交署名：用真实姓名，别用网名，否则 git log --author 对不上人
-git config user.name  "李泫铭"
-git config user.email "lixuanming@lamp.local"
+# 提交署名：真名拼音 + GitHub 免回信邮箱（见下方"署名规范"）
+git config user.name  "Li Xuanming"
+git config user.email "312371381+Ashy-stars@users.noreply.github.com"
 
 cd host && pip install -r requirements.txt
-python -m unittest discover -s tests     # 应该 65 条全绿
+python -m unittest discover -s tests     # 应该 70 条全绿
 ```
 
-> 邮箱用 `@lamp.local` 这种不存在的域名，避免填成别人 GitHub 已验证的邮箱（那样提交会被算到对方头上）。
+### 署名规范（组长已定，必须照做）
+
+**名字用真名拼音，邮箱用 GitHub 的 `noreply` 地址。** 两条都不能改。
+
+为什么不能随便填邮箱：GitHub 是**靠邮箱认人**的，`user.name` 只是显示用的字符串。
+邮箱对不上账号，提交记录里虽然有你的名字，但**不算你的贡献**，PR 里也没有你的头像，
+`git log --author` 也搜不到你。之前写的 `@lamp.local` 就是这个问题，现在已经作废。
+
+| 人 | 账号 | `user.name` | `user.email` |
+|---|---|---|---|
+| 孙朝源 | `bailiudada` | `Sun Zhaoyuan` | `138186214+bailiudada@users.noreply.github.com` |
+| 李明轩 | `bayleighp248` | `Li Mingxuan` | `247109672+bayleighp248@users.noreply.github.com` |
+| 杨瑞 | `Jamjamljy` | `Yang Rui` | `365851626+Jamjamljy@users.noreply.github.com` |
+| 李泫铭 | `Ashy-stars` | `Li Xuanming` | `312371381+Ashy-stars@users.noreply.github.com` |
+| 陶吴辰 | `colintao` | `Tao Wuchen` | `96122292+colintao@users.noreply.github.com` |
+
+三条硬规矩：
+
+1. **只设仓库级**（`git config --local`，在仓库目录里执行就是默认行为）。不要加 `--global`，
+   否则会改掉你自己其他项目的署名。
+2. 邮箱必须是上面那个 `数字ID+账号@users.noreply.github.com` 的形式。这个地址不会暴露真实邮箱，
+   而且一定匹配账号。想用学校邮箱也行，但必须先在 GitHub 账号的 Emails 里验证过。
+3. 禁止填别人的邮箱、`root@localhost`、`admin@` 这类。填了别人的已验证邮箱，提交会被算到对方头上。
+
+设完自查一条命令：
+
+```bash
+git log -3 --format='%an <%ae>'
+```
+
+看到自己的拼音名和 `@users.noreply.github.com` 就对了。
 
 ### 两种接入方式
 
