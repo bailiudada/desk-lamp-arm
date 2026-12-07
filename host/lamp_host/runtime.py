@@ -11,26 +11,32 @@
 
 一轮对话的完整路径（也是上下文层的唯一正确用法）：
 
-    note_utterance -> snapshot -> brain.handle -> note_reply -> execute -> note_action
+    note_utterance -> snapshot -> brain.handle -> execute -> note_action -> note_reply
 
 少任何一步，模型下一轮就会失忆或者不知道上一步成没成。
 """
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import re
 import signal
 import sys
 import time
 from threading import Event as ThreadEvent
 
-from .brain.brain import Plan, StubBrain
+from .brain.brain import Plan, StubBrain, ToolCall
 from .brain.context import DEFAULT_PERSONA, ContextManager
 from .brain.llm import DashScopeBrain, FallbackBrain
 from .config import settings
+from .link.arm_usb import ARM_MOVES, UsbArm, parse_arm_motion
 from .link.device_link import DeviceLink, Event as DevEvent, ReconnectingTcpTransport
+from .link.lamp_usb import UsbLamp, parse_lamp_command
 from .video.source import RtspSource
 from .voice.audio import build_audio_source
 from .voice.nls import NlsClient
+from .voice.paraformer import NoSpeech, VoiceConnectionTimeout, configuration as paraformer_config, recognize
 from .voice.pipeline import VoicePipeline
 
 # 需要真正下发到 ESP32 的工具。其余（vision.* / memory.*）在本地就解决了。
@@ -82,6 +88,8 @@ class Runtime:
     def _build_voice(self) -> VoicePipeline | None:
         """只有配了 NLS appkey 才开语音；配不全就当没有，不影响其它功能。"""
         vcfg = self.cfg.get("voice", {}) or {}
+        if vcfg.get("asr_provider") == "paraformer":
+            print("[voice] asr_provider=paraformer 只用于 --voice-demo，主线语音仍走 NLS")
         if not vcfg.get("appkey"):
             print("[voice] 未配置 voice.appkey，语音功能关闭（其余功能正常）")
             return None
@@ -149,25 +157,15 @@ class Runtime:
             if not all(axis in a for axis in axes):
                 return False, "需要完整的 x、y、z 坐标"
             self.link.pose(a["x"], a["y"], a["z"], a.get("pitch", -40))
-            return self.link.last_ok, "已下发"
-
-        if name == "arm.action":
+        elif name == "arm.action":
             self.link.action(a["name"])
-            return self.link.last_ok, "已下发"
-
-        if name == "arm.home":
+        elif name == "arm.home":
             self.link.mode("idle")
-            return self.link.last_ok, "已回待机"
-
-        if name == "light.set":
+        elif name == "light.set":
             self.link.light(a.get("brightness", 60), a.get("cct", 50))
-            return self.link.last_ok, "已下发"
-
-        if name == "light.preset":
+        elif name == "light.preset":
             self._apply_preset(a.get("name", "neutral"))
-            return self.link.last_ok, "已下发"
-
-        return False, "未知工具"
+        return self.link.last_ok, "设备已确认" if self.link.last_ok else "设备拒绝或未确认"
 
     def _apply_preset(self, name: str) -> None:
         # 与固件 lib/core/LightPreset.h 保持同一张表
@@ -194,15 +192,139 @@ class Runtime:
     def on_utterance(self, text: str) -> Plan:
         """语音、面板输入、命令行 --say 都走这一个入口。
 
-        顺序不能变：先把用户话记进上下文，再取快照，再问模型，
-        再记回复，最后执行并回填工具结果。
+        先记录用户输入和取快照，再问模型；先执行再记回复，
+        这样模型下一轮能看到工具到底成没成，而回复本身保持模型原话。
         """
         self.ctx.note_utterance(text)
         plan = self.brain.handle(text, self.ctx.snapshot(text))
+        self.execute(plan)
         if plan.reply:
             self.ctx.note_reply(plan.reply)
-        self.execute(plan)
         return plan
+
+    def lamp_demo(self, lamp: UsbLamp, text: str | None, microphone: int | None,
+                  no_voice: bool = False) -> dict:
+        brightness, warmth = lamp.prepare()
+        if text is None and no_voice:
+            return {"result": "lamp_state", "brightness": brightness, "warmth": warmth}
+        if text is not None:
+            return self._lamp_demo_utterance(lamp, text, time.monotonic())
+        with recognize(paraformer_config(), microphone) as (phrase, ready_at, speech_end):
+            return self._lamp_demo_utterance(lamp, phrase, ready_at, speech_end)
+
+    def _lamp_demo_utterance(self, lamp, text, ready_at, speech_end=None) -> dict:
+        return self.lamp_action(lamp, parse_lamp_command(text), text, ready_at, speech_end)
+
+    def lamp_action(self, lamp, args, text, ready_at, speech_end=None) -> dict:
+        self.ctx.note_utterance(text)
+        plan = Plan(calls=[ToolCall("light.set", args)])
+        call = plan.calls[0]
+        origin = ready_at if speech_end is None else speech_end
+        try:
+            brightness, warmth = lamp.adjust(call.args, deadline=origin + 2)
+        except (OSError, RuntimeError) as exc:
+            self.ctx.note_action(call.name, call.args, False, str(exc))
+            raise
+        finished = time.monotonic()
+        self.ctx.note_action(call.name, call.args, True, f"亮度 {brightness}，冷暖 {warmth}")
+        row = {"text": text, "result": "lamp_ack", "brightness": brightness, "warmth": warmth,
+               "host_ms": round((finished - ready_at) * 1000, 1)}
+        if "mode" in call.args:
+            row["mode"] = call.args["mode"]
+        if speech_end is not None:
+            row["speech_end_to_lamp_ack_estimate_ms"] = round((finished - speech_end) * 1000, 1)
+        return row
+
+    def arm_demo(self, arm: UsbArm, text: str | None, microphone: int | None,
+                 read_only: bool = False, enable_motion: bool = False) -> dict:
+        pose, positions = arm.check()
+        if text is None and read_only:
+            return {"result": "arm_ready", "pose": pose, "servos": positions}
+        if text is not None:
+            return self._arm_demo_utterance(arm, text, time.monotonic(), None, enable_motion)
+        with recognize(paraformer_config(), microphone) as (phrase, ready_at, speech_end):
+            return self._arm_demo_utterance(arm, phrase, ready_at, speech_end, enable_motion)
+
+    def _arm_demo_utterance(self, arm, text, ready_at, speech_end, enable_motion) -> dict:
+        return self.arm_action(arm, parse_arm_motion(text), text, ready_at, speech_end, enable_motion)
+
+    def arm_action(self, arm, move, text, ready_at, speech_end=None, enable_motion=False) -> dict:
+        yaw, height, pitch = ARM_MOVES[move]
+        row = {"text": text, "move": move, "height_step_cm": height,
+               "yaw_step_deg": yaw, "pitch_step_deg": pitch, "result": "parsed"}
+        self.ctx.note_utterance(text)
+        if not enable_motion:
+            return row
+        origin = ready_at if speech_end is None else speech_end
+        try:
+            if move in ("up", "down"):
+                sent, accepted, observed = arm.step_height(height, origin + 2)
+            else:
+                sent, accepted, observed = arm.move_step(move, origin + 2)
+        except (OSError, RuntimeError) as exc:
+            self.ctx.note_action("arm.move_step", {"direction": move}, False, str(exc))
+            raise
+        ok = observed is not None
+        self.ctx.note_action("arm.move_step", {"direction": move}, ok,
+                             "舵机回读已变化" if ok else "主控确认，未检测到舵机位移")
+        row.update(result="arm_motion_observed" if ok else "arm_motion_unverified",
+                   host_ms=round((sent - ready_at) * 1000, 1),
+                   arm_ack_ms=round((accepted - origin) * 1000, 1))
+        if ok and speech_end is not None:
+            row["speech_end_to_arm_motion_estimate_ms"] = round((observed - speech_end) * 1000, 1)
+        return row
+
+    def usb_demo_check(self, lamp: UsbLamp, arm: UsbArm) -> dict:
+        result = {}
+        try:
+            brightness, warmth = lamp.prepare()
+            result["lamp"] = {"brightness": brightness, "warmth": warmth}
+        except (OSError, RuntimeError) as exc:
+            result["lamp"] = {"error": str(exc)}
+        try:
+            pose, positions = arm.check()
+            result["arm"] = {"pose": pose, "servos": positions}
+        except (OSError, RuntimeError) as exc:
+            result["arm"] = {"error": str(exc)}
+        return result
+
+    def usb_demo_utterance(self, lamp: UsbLamp, arm: UsbArm, text,
+                           ready_at, speech_end, enable_motion: bool) -> dict:
+        try:
+            args = parse_lamp_command(text)
+        except ValueError:
+            try:
+                move = parse_arm_motion(text)
+            except ValueError:
+                raise ValueError("每次说一条控灯或机械臂口令，例如「台灯换暖光」或「机械臂向左上方抬一点」") from None
+            return {"device": "arm", **self.arm_action(arm, move, text, ready_at, speech_end, enable_motion)}
+        if lamp.port is None:
+            lamp.prepare()
+        return {"device": "lamp", **self.lamp_action(lamp, args, text, ready_at, speech_end)}
+
+    def usb_voice_demo(self, lamp: UsbLamp, arm: UsbArm, microphone: int | None,
+                       enable_motion: bool):
+        config = paraformer_config()
+        reconnects = 0
+        while True:
+            try:
+                with recognize(config, microphone, manual_submit=False) as (text, ready_at, speech_end):
+                    reconnects = 0
+                    if re.fullmatch(r"\s*(?:结束|退出)演示[。！!\s]*", text):
+                        return
+                    try:
+                        row = self.usb_demo_utterance(lamp, arm, text, ready_at, speech_end, enable_motion)
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        row = {"text": text, "result": "failed", "error": str(exc)}
+                    print(json.dumps(row, ensure_ascii=False), flush=True)
+            except NoSpeech:
+                reconnects = 0
+            except VoiceConnectionTimeout:
+                if reconnects == 2:
+                    raise VoiceConnectionTimeout("连续三次连接百炼语音超时，请稍后再启动") from None
+                reconnects += 1
+                print(f"百炼语音超时，正在重新连接（{reconnects}/2）", flush=True)
+                time.sleep(0.5)
 
     # ---------------- 主循环 ----------------
     def run(self) -> None:
@@ -254,7 +376,76 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-voice", action="store_true", help="不开麦克风（默认配了 appkey 就开）")
     ap.add_argument("--say", default=None, help="说一句话，跑完一轮就退出（验证上下文链路）")
     ap.add_argument("--dump", action="store_true", help="把组装好的 messages 打出来")
+    demo = ap.add_mutually_exclusive_group()
+    demo.add_argument("--lamp-demo", action="store_true", help="用百炼语音控制 USB 灯板，一次一条")
+    demo.add_argument("--arm-demo", action="store_true", help="USB 机械臂的一次性升降演示")
+    demo.add_argument("--voice-demo", action="store_true", help="同一语音窗口交替控制灯板和机械臂")
+    ap.add_argument("--lamp-port", default=os.environ.get("LAMP_DEMO_PORT", "COM7"),
+                    help="演示灯板的 USB 串口（默认读 LAMP_DEMO_PORT，再退回 COM7）")
+    ap.add_argument("--arm-port", default=os.environ.get("ARM_DEMO_PORT", "COM8"),
+                    help="演示机械臂的 USB 串口（默认读 ARM_DEMO_PORT，再退回 COM8）")
+    ap.add_argument("--enable-arm-motion", action="store_true", help="允许本轮执行一次机械臂动作")
+    ap.add_argument("--mic", type=int, help="演示使用的 sounddevice 输入设备编号")
     a = ap.parse_args(argv)
+
+    if a.enable_arm_motion and (not (a.arm_demo or a.voice_demo) or (a.no_voice and not a.say)):
+        ap.error("--enable-arm-motion 仅适用于带口令的机械臂或联合演示")
+
+    if a.voice_demo:
+        if a.real_brain or a.offline or a.lamp_port.upper() == a.arm_port.upper():
+            ap.error("--voice-demo 使用本地解析，灯板和机械臂须用不同串口")
+        lamp, arm = UsbLamp(a.lamp_port), UsbArm(a.arm_port)
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        try:
+            state = rt.usb_demo_check(lamp, arm)
+            print(json.dumps({"result": "devices_checked", **state}, ensure_ascii=False), flush=True)
+            if a.say is not None:
+                row = rt.usb_demo_utterance(lamp, arm, a.say, time.monotonic(), None, a.enable_arm_motion)
+                print(json.dumps(row, ensure_ascii=False), flush=True)
+                return int(row["result"] == "arm_motion_unverified")
+            if a.no_voice:
+                return int(any("error" in info for info in state.values()))
+            print("正在连接百炼。看到「请说一句中文口令」后再开始。说「结束演示」或按 Ctrl+C 退出。", flush=True)
+            rt.usb_voice_demo(lamp, arm, a.mic, a.enable_arm_motion)
+            return 0
+        except KeyboardInterrupt:
+            return 0
+        except (RuntimeError, OSError, ValueError, ImportError) as exc:
+            print(json.dumps({"result": "failed", "error": str(exc)}, ensure_ascii=False), flush=True)
+            return 1
+        finally:
+            lamp.close()
+            arm.close()
+
+    if a.arm_demo:
+        if a.real_brain or a.offline:
+            ap.error("--arm-demo 使用本地升降指令和 USB 机械臂")
+        arm = UsbArm(a.arm_port)
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        try:
+            result = rt.arm_demo(arm, a.say, a.mic, a.no_voice, a.enable_arm_motion)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            return int(result["result"] == "arm_motion_unverified")
+        except (RuntimeError, OSError, ValueError, ImportError) as exc:
+            print(json.dumps({"result": "failed", "error": str(exc)}, ensure_ascii=False), flush=True)
+            return 1
+        finally:
+            arm.close()
+
+    if a.lamp_demo:
+        if a.real_brain or a.offline:
+            ap.error("--lamp-demo 使用本地控灯指令和 USB 灯板")
+        lamp = UsbLamp(a.lamp_port)
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        try:
+            result = rt.lamp_demo(lamp, a.say, a.mic, a.no_voice)
+            print(json.dumps(result, ensure_ascii=False), flush=True)
+            return 0
+        except (RuntimeError, OSError, ValueError, ImportError) as exc:
+            print(json.dumps({"result": "failed", "error": str(exc)}, ensure_ascii=False), flush=True)
+            return 1
+        finally:
+            lamp.close()
 
     cfg = settings.load(a.cfg)
     rt = Runtime(cfg, with_panel=not a.no_panel and not a.say,
@@ -263,7 +454,6 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.say:
         if a.dump:
-            import json
             print(json.dumps(rt.ctx.messages(a.say), ensure_ascii=False, indent=2))
         plan = rt.on_utterance(a.say)
         print(f"[brain] {plan.reply or '（无回复）'}  confidence={plan.confidence:.2f}")

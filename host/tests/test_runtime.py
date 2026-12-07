@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import unittest
 
+from lamp_host.brain.brain import Plan, ToolCall
 from lamp_host.runtime import Runtime
 
 
@@ -13,6 +14,30 @@ class FakeLink:
 
     def pose(self, *args):
         self.calls.append(args)
+
+    def light(self, *args):
+        self.calls.append(args)
+
+
+class FakeBrain:
+    """假装是一个可用的云端大脑，用来验证回复不会被工具回执替换。"""
+
+    primary = object()
+    degraded = False
+
+    def handle(self, text, snapshot):
+        return Plan(calls=[ToolCall("light.set", {"brightness": 50})],
+                    reply="好的，给你调亮一点")
+
+
+class TestOnUtterance(unittest.TestCase):
+    def test_model_reply_is_not_replaced_by_tool_notes(self):
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.link = FakeLink()
+        rt.brain = FakeBrain()
+        plan = rt.on_utterance("调亮一点")
+        self.assertEqual(plan.reply, "好的，给你调亮一点")
+        self.assertEqual(rt.link.calls, [(50, 50)])
 
 
 class TestPointAt(unittest.TestCase):

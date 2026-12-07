@@ -11,6 +11,9 @@ import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
+from unittest.mock import patch
 
 from lamp_host.brain.llm import BrainUnavailable, DashScopeBrain, FallbackBrain
 from lamp_host.brain.brain import StubBrain
@@ -68,13 +71,22 @@ class MockServerCase(unittest.TestCase):
     def setUp(self) -> None:
         _Mock.requests.clear()
         _Mock.routes.clear()
+        self.enterContext(patch("lamp_host.brain.llm.cloud_open", self._open_loopback))
+        self.enterContext(patch("lamp_host.voice.nls.cloud_open", self._open_loopback))
+
+    def _open_loopback(self, request, timeout):
+        parts = urlsplit(request.full_url)
+        path = parts.path.removeprefix("/compatible-mode")
+        url = self.base + path + ("?" + parts.query if parts.query else "")
+        return urlopen(Request(url, data=request.data, headers=dict(request.header_items()),
+                               method=request.get_method()), timeout=timeout)
 
 
 # ---------------------------------------------------------------- LLM
 
 class TestLlmHttp(MockServerCase):
     def _brain(self) -> DashScopeBrain:
-        return DashScopeBrain({"base_url": self.base + "/v1", "api_key": "sk-test",
+        return DashScopeBrain({"api_key": "sk-test",
                                "model": "qwen-plus", "temperature": 0.3,
                                "timeout_s": 5.0})
 
@@ -136,8 +148,9 @@ class TestLlmHttp(MockServerCase):
         self.assertIn("InvalidApiKey", str(ctx.exception))
 
     def test_missing_key_fails_fast_without_network(self):
-        brain = DashScopeBrain({"base_url": self.base + "/v1", "api_key": ""})
+        brain = DashScopeBrain({"api_key": ""})
         brain._key = ""                       # 屏蔽环境变量，模拟没配 key
+        self.enterContext(patch("lamp_host.brain.llm.local_key", return_value=""))
         with self.assertRaises(BrainUnavailable) as ctx:
             brain.handle("开灯", ContextManager().snapshot("开灯"))
         self.assertIn("API key", str(ctx.exception))
@@ -158,7 +171,7 @@ class TestLlmHttp(MockServerCase):
 
 class TestNlsHttp(MockServerCase):
     def _client(self) -> NlsClient:
-        c = NlsClient({"appkey": "APPKEY_TEST", "gateway": self.base,
+        c = NlsClient({"appkey": "APPKEY_TEST",
                        "access_key_id": "id", "access_key_secret": "secret"})
         c.token.get = lambda: "fake-token"      # 跳过 CreateToken，单独测 ASR/TTS
         return c

@@ -70,6 +70,13 @@ class TestSentinels(unittest.TestCase):
         link = DeviceLink(t, cmd_timeout=0.2)
         lines = link._cmd("status")
         self.assertEqual(lines, [])          # 老固件没哨兵，超时后空返回，不抛
+        self.assertFalse(link.last_ok)
+
+    def test_ack_for_another_command_is_ignored(self):
+        transport = FakeTransport({"light 60 40": ["OK status"]})
+        link = DeviceLink(transport, cmd_timeout=0.02)
+        link.light(60, 40)
+        self.assertFalse(link.last_ok)
 
     def test_no_sentinel_keeps_failure(self):
         # 没有哨兵就不能当成功，半截应答也不行

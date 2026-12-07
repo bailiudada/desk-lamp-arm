@@ -5,7 +5,7 @@
 * 组里每台机器都要多装一个包，还带一堆传递依赖；用 ``urllib`` 零依赖就能跑。
 * SDK 把 HTTP 状态码包成对象，出问题只能看到 ``status_code=400``，看不到服务端原话。
   自己发请求能把 ``error.message`` 原样打出来，调 prompt 时省一半时间。
-* 换供应商（OpenAI / 通义私有化 / 学校网关）只改 ``base_url``，代码不动。
+* 北京地域可配置百炼业务空间专属域名。
 
 接口（OpenAI 兼容模式）
 -----------------------
@@ -29,20 +29,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.request
 from typing import Any
 
+from ..cloud import cloud_open, dashscope_host
+from ..voice.paraformer import local_key
 from .brain import TOOL_SCHEMAS, Plan, ToolCall, api_name_to_tool
-
-# provider -> OpenAI 兼容端点。加新供应商只在这张表里加一行。
-BASE_URLS = {
-    "aliyun": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "dashscope": "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    "openai": "https://api.openai.com/v1",
-    "local": "http://127.0.0.1:8000/v1",          # vLLM / Ollama 之类
-}
 
 # 这些状态码值得重试一次：限流和网关抖动，等半秒往往就过了
 _RETRYABLE = {429, 500, 502, 503, 504}
@@ -65,15 +60,20 @@ class DashScopeBrain:
                  api_key: str | None = None):
         cfg = cfg or {}
         self.provider = str(cfg.get("provider", "aliyun")).lower()
+        if self.provider not in ("aliyun", "dashscope"):
+            raise ValueError("大模型仅允许阿里云百炼")
         self.model = cfg.get("model", "qwen-plus")
         self.temperature = float(cfg.get("temperature", 0.6))
         self.timeout_s = float(cfg.get("timeout_s", 8.0))
         self.max_tokens = cfg.get("max_tokens")
-        self._base = (cfg.get("base_url") or BASE_URLS.get(self.provider)
-                      or BASE_URLS["aliyun"]).rstrip("/")
+        default_host = dashscope_host(os.environ.get("DASHSCOPE_WORKSPACE_ID", "").strip())
+        self._base = (cfg.get("base_url") or f"https://{default_host}/compatible-mode/v1").rstrip("/")
+        if not re.fullmatch(
+                r"https://(?:dashscope\.aliyuncs\.com|[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com)"
+                r"/compatible-mode/v1", self._base):
+            raise ValueError("大模型地址必须是阿里云百炼北京地域的兼容接口")
         self._key = (api_key or cfg.get("api_key")
-                     or os.environ.get("DASHSCOPE_API_KEY")
-                     or os.environ.get("OPENAI_API_KEY") or "").strip()
+                     or os.environ.get("DASHSCOPE_API_KEY") or "").strip()
         self.last_usage: dict = {}       # {"prompt_tokens","completion_tokens","total_tokens"}
 
     # ---------------- HTTP ----------------
@@ -82,6 +82,11 @@ class DashScopeBrain:
         return f"{self._base}/chat/completions"
 
     def _headers(self) -> dict[str, str]:
+        if not self._key:
+            try:
+                self._key = local_key()
+            except RuntimeError as exc:
+                raise BrainUnavailable(str(exc)) from exc
         if not self._key:
             raise BrainUnavailable(
                 "没有 API key：设环境变量 DASHSCOPE_API_KEY，或在 settings.yaml 填 brain.api_key")
@@ -98,7 +103,7 @@ class DashScopeBrain:
         req = urllib.request.Request(self.endpoint, data=body,
                                      headers=self._headers(), method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with cloud_open(req, timeout=self.timeout_s) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")[:400]

@@ -198,6 +198,42 @@ class TestRuntimeDispatch(unittest.TestCase):
         ok, detail = rt._dispatch("nope", {})
         self.assertFalse(ok)
 
+    def test_incomplete_arm_target_is_not_filled_in(self):
+        from unittest.mock import Mock
+
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.link = Mock()
+        ok, detail = rt._dispatch("arm.point_at", {"x": 15, "y": 0})
+        self.assertFalse(ok)
+        self.assertIn("完整", detail)
+        rt.link.pose.assert_not_called()
+
+    def test_tool_result_enters_context_but_reply_stays_model_words(self):
+        """工具结果回填上下文，回复保持模型原话。
+
+        曾经的做法是把 reply 直接替换成 "✓ light.set: ..." 回执，TTS 会把它念出来。
+        所以这里两头都盯住：上下文里必须有执行结果，回复里必须没有。
+        """
+        from unittest.mock import Mock
+
+        from lamp_host.brain.brain import ToolCall
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.brain.primary = Mock()
+        rt.brain.primary.handle.return_value = Plan(
+            calls=[ToolCall("light.set", {"brightness": 40})], reply="已经调好了",
+        )
+        plan = rt.on_utterance("亮度调到40%")
+        self.assertEqual(plan.reply, "已经调好了")
+        self.assertNotIn("✓", plan.reply)
+        self.assertIn("light.set", rt.ctx.messages()[0]["content"])
+
+        rt.brain.primary.handle.return_value = Plan(reply="在的")
+        self.assertEqual(rt.on_utterance("在吗").reply, "在的")
+
 
 if __name__ == "__main__":
     unittest.main()
