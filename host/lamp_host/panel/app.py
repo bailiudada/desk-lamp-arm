@@ -34,6 +34,7 @@ import asyncio
 import json
 import queue
 import re
+import secrets
 import socket
 import threading
 import time
@@ -41,6 +42,7 @@ from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import uvicorn
 from fastapi import Body, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
@@ -186,8 +188,12 @@ class PanelRuntime:
         self.cfg = cfg or getattr(rt, "cfg", {}) or {}
         pc = self.cfg.get("panel") or {}
         self.panel_cfg = pc
-        self.host = str(pc.get("host", "0.0.0.0"))
+        self.host = str(pc.get("host", "127.0.0.1"))
         self.port = int(pc.get("port", 8080))
+        # 每次启动换一个随机 token（和 S03 面板同一套办法）：页面里注入，
+        # 之后所有 /api/*、视频流和 /ws 都必须带上它。默认只监听本机，
+        # 要在局域网看就把 panel.host 改成 0.0.0.0——token 仍然是必需项。
+        self.token = secrets.token_urlsafe(24)
         self.started_at = time.time()
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
@@ -408,16 +414,53 @@ class PanelRuntime:
         return data
 
     # ------------------------------------------------------------ FastAPI
+    def _authorized(self, token: str) -> bool:
+        return bool(token) and secrets.compare_digest(token, self.token)
+
+    def _host_ok(self, host: str) -> bool:
+        """默认只认本机；显式绑定 0.0.0.0 时放宽 Host，token 仍是必需项。"""
+        if self.host in ("0.0.0.0", "::", ""):
+            return bool(host)
+        return host in (f"127.0.0.1:{self.port}", f"localhost:{self.port}")
+
     def _build_app(self) -> FastAPI:
         app = FastAPI(title="小灯 · 上位机调试面板", version=PANEL_VERSION,
-                      docs_url="/api/docs", redoc_url=None)
+                      docs_url=None, redoc_url=None, openapi_url=None)
         static_dir = Path(__file__).with_name("static")
+
+        # ---------------- 鉴权 ----------------
+        # 和 S03 面板一致：Host 必须是本机地址（挡 DNS rebinding），
+        # 静态资源和首页靠 Host 校验放行，其余全部要 token。
+        # 视频流与 WebSocket 无法自定义请求头，所以也接受 ?token=。
+        @app.middleware("http")
+        async def guard(request, call_next):
+            host = request.headers.get("host", "")
+            if not self._host_ok(host):
+                return PlainTextResponse("请从本机打开控制面板", status_code=403)
+            if request.method == "POST":
+                origin = request.headers.get("origin", "")
+                if origin and not self._host_ok(urlsplit(origin).netloc):
+                    return PlainTextResponse("请求来源不正确", status_code=403)
+            path = request.url.path
+            public = path in ("/", "/favicon.ico") or path.startswith("/static/")
+            if not public:
+                token = request.headers.get("x-panel-token") or request.query_params.get("token", "")
+                if not self._authorized(token):
+                    return PlainTextResponse("面板令牌无效", status_code=403)
+            resp = await call_next(request)
+            resp.headers["Content-Security-Policy"] = (
+                "default-src 'self'; img-src 'self' data: blob:; "
+                "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                "connect-src 'self'; frame-ancestors 'none'; form-action 'none'")
+            resp.headers["X-Content-Type-Options"] = "nosniff"
+            return resp
 
         # ---------------- 页面 ----------------
         @app.get("/", response_class=HTMLResponse)
         def index() -> HTMLResponse:
             html = (static_dir / "index.html").read_text(encoding="utf-8")
-            return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+            html = html.replace("__PANEL_TOKEN__", self.token)
+            return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
         @app.get("/favicon.ico")
         def favicon() -> Response:
@@ -586,6 +629,12 @@ class PanelRuntime:
         # ---------------- WebSocket ----------------
         @app.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket) -> None:
+            host = ws.headers.get("host", "")
+            token = (ws.query_params.get("token")
+                     or ws.headers.get("x-panel-token", ""))
+            if not self._host_ok(host) or not self._authorized(token):
+                await ws.close(code=4403)
+                return
             await ws.accept()
             q = self.hub.subscribe()
             outbox: asyncio.Queue = asyncio.Queue()

@@ -114,7 +114,7 @@ class FakeRuntime:
 
     def __init__(self):
         self.cfg = {"device": {"host": "127.0.0.1", "port": 8266},
-                    "panel": {"port": 0}, "safety": {"pose_bounds": {
+                    "panel": {"port": 8080}, "safety": {"pose_bounds": {
                         "x": [5, 35], "y": [-25, 25], "z": [0, 30],
                         "pitch": [-80, 20]}}}
         self.link = FakeLink()
@@ -279,10 +279,17 @@ class TestParsePose(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- HTTP / WS
+def panel_client(panel, token=None, host=None):
+    """带本机 Host 与会话 token 的测试客户端（鉴权后的新要求）。"""
+    host = host or f"127.0.0.1:{panel.port or 8080}"
+    return TestClient(panel.app, base_url=f"http://{host}",
+                      headers={"X-Panel-Token": panel.token if token is None else token})
+
+
 class PanelCase(unittest.TestCase):
     def setUp(self):
         self.panel = PanelRuntime(FakeRuntime(), FakeRuntime().cfg)
-        self.client = TestClient(self.panel.app)
+        self.client = panel_client(self.panel)
 
     def tearDown(self):
         self.panel.stop()
@@ -398,6 +405,56 @@ class PanelCase(unittest.TestCase):
             self.assertIn("state", kinds)
 
 
+# ---------------------------------------------------------------- 鉴权
+class TestPanelAuth(unittest.TestCase):
+    def setUp(self):
+        self.panel = PanelRuntime(FakeRuntime(), FakeRuntime().cfg)
+
+    def tearDown(self):
+        self.panel.stop()
+
+    def test_api_requires_token(self):
+        c = panel_client(self.panel, token="")
+        self.assertEqual(c.get("/api/state").status_code, 403)
+        self.assertEqual(c.post("/api/light", json={"brightness": 5}).status_code, 403)
+        self.assertEqual(c.get("/stream.mjpg").status_code, 403)
+        self.assertEqual(c.get("/snapshot.jpg").status_code, 403)
+        self.assertEqual(c.get("/api/events").status_code, 403)
+
+    def test_wrong_token_rejected(self):
+        c = panel_client(self.panel, token="not-the-token")
+        self.assertEqual(c.get("/api/state").status_code, 403)
+
+    def test_foreign_host_rejected_even_with_token(self):
+        c = panel_client(self.panel, host="evil.example:8080")
+        self.assertEqual(c.get("/api/state").status_code, 403)
+        self.assertEqual(c.get("/").status_code, 403)
+
+    def test_query_token_works_for_media(self):
+        c = panel_client(self.panel, token="")
+        r = c.get(f"/snapshot.jpg?token={self.panel.token}")
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.headers["content-type"], "image/jpeg")
+
+    def test_page_injects_token_and_sets_security_headers(self):
+        c = panel_client(self.panel)
+        r = c.get("/")
+        self.assertEqual(r.status_code, 200)
+        self.assertIn(self.panel.token, r.text)
+        self.assertNotIn("__PANEL_TOKEN__", r.text)
+        self.assertIn("frame-ancestors 'none'", r.headers["content-security-policy"])
+        self.assertEqual(r.headers["x-content-type-options"], "nosniff")
+
+    def test_websocket_requires_token(self):
+        c = panel_client(self.panel, token="")
+        with self.assertRaises(Exception):
+            with c.websocket_connect("/ws"):
+                pass
+        with c.websocket_connect(f"/ws?token={self.panel.token}") as ws:
+            hello = ws.receive_json()
+            self.assertEqual(hello["type"], "hello")
+
+
 # ---------------------------------------------------------------- 离线 Runtime
 class TestOfflinePanel(unittest.TestCase):
     def test_offline_runtime_still_serves_chat_and_placeholder(self):
@@ -405,7 +462,7 @@ class TestOfflinePanel(unittest.TestCase):
         rt = Runtime(cfg, with_panel=False, stub_brain=True, connect_device=False)
         panel = PanelRuntime(rt, cfg)
         try:
-            with TestClient(panel.app) as client:
+            with panel_client(panel) as client:
                 state = client.get("/api/state").json()
                 self.assertIsNone(state["device"]["connected"])
                 self.assertEqual(client.post("/api/chat",

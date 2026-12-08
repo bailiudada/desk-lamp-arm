@@ -4,6 +4,14 @@
 
   const $ = (id) => document.getElementById(id);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+  // 服务端在首页里注入本次会话的随机 token。fetch 用请求头，
+  // <img> 和 WebSocket 没法自定义头，所以走 ?token= 查询参数。
+  const TOKEN = $('panel-token') ? $('panel-token').content : '';
+  const withToken = (url) => {
+    const u = new URL(url, location.href);
+    u.searchParams.set('token', TOKEN);
+    return u.pathname + u.search;
+  };
   const MAX_LOGS = 800;
   const MAX_LOG_DOM = 400;
 
@@ -67,10 +75,12 @@
     const timer = setTimeout(() => ctrl.abort(), timeout);
     try {
       const init = { method, signal: ctrl.signal, cache: 'no-store' };
+      const headers = { 'X-Panel-Token': TOKEN };
       if (body !== undefined) {
-        init.headers = { 'Content-Type': 'application/json' };
+        headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(body);
       }
+      init.headers = headers;
       const res = await fetch(path, init);
       const text = await res.text();
       let data = null;
@@ -356,7 +366,7 @@
     if (app.paused) return;
     const img = $('stream');
     img.dataset.dead = '0';
-    img.src = `/stream.mjpg?t=${Date.now()}`;
+    img.src = withToken(`/stream.mjpg?t=${Date.now()}`);
     app.streamAt = Date.now();
   }
 
@@ -657,7 +667,7 @@
     if (app.ws) { try { app.ws.close(); } catch (_) {} }
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     let ws;
-    try { ws = new WebSocket(`${proto}://${location.host}/ws`); }
+    try { ws = new WebSocket(`${proto}://${location.host}/ws?token=${encodeURIComponent(TOKEN)}`); }
     catch (_) { setTimeout(connectWS, 1500); return; }
     app.ws = ws;
     ws.onopen = () => {
@@ -847,7 +857,7 @@
     $('btn-mask-retry').addEventListener('click', () => { app.paused = false; $('btn-pause').textContent = '暂停'; reloadStream(); refreshState(); });
     $('btn-snapshot').addEventListener('click', () => {
       const a = document.createElement('a');
-      a.href = `/snapshot.jpg?t=${Date.now()}`;
+      a.href = withToken(`/snapshot.jpg?t=${Date.now()}`);
       a.download = `lamp-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.jpg`;
       a.click();
       toast('已保存当前画面', 'ok', 1800);
@@ -899,7 +909,12 @@
   }
 
   function init() {
+    if (!TOKEN) {
+      document.body.innerHTML = '<p style="padding:2rem">面板令牌缺失，请重新打开页面。</p>';
+      return;
+    }
     bind();
+    reloadStream();
     if (location.hash) switchTab(location.hash.slice(1));
     window.addEventListener('hashchange', () => switchTab(location.hash.slice(1)));
     setInterval(() => {
