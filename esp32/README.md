@@ -2,11 +2,12 @@
 
 ESP32 端的完整控制固件。定位是**执行器节点**：负责"动"和"亮"，不做视觉推理。
 
-> **交付副本说明**
-> 这份 `esp32/` 是从工作目录 `D:\Embedded\lianghua` 复制出来的快照，供评阅和归档。
-> ⚠️ **要编译请先整个复制到纯英文路径**（如 `D:\Embedded\lianghua`），中文路径下 xtensa 链接器会报
-> `cannot open map file`——这是工具链问题，不是代码问题。
-> 日常开发仍然在 `D:\Embedded\lianghua` 进行，改完再同步过来。
+本目录是项目机械臂主控 `LampArm v0.4.0` 的可编译源码。入口是 [`src/main.cpp`](src/main.cpp)，
+板卡与构建配置见 [`platformio.ini`](platformio.ini)。S03 现场记录中的机械臂当时运行 `LampArm 0.2.0`。
+S03 的独立 ESP32-C3 圆环灯板使用 [`esp32c3/`](../esp32c3/README.md) 下的 `LampSerial`。
+
+如果仓库路径包含中文，请在仓库根目录运行 `.\tools\build_firmware.ps1 -BuildDir <纯英文专用构建目录>`。
+该脚本把源码同步到构建目录再编译，避免 Xtensa 链接器的 `cannot open map file` 错误。
 
 - 视觉：独立 IPC 相机 + PC 取流推理，结果以事件形式下发
 - 语音：云端 ASR/TTS，意图在 PC 侧解析，同样以事件下发

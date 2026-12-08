@@ -173,7 +173,7 @@ python -m venv .venv
 
 白光、暖光、夜光、海洋、警示和入睡灯都支持 0%～100%。0% 熄灭，100% 是当前模式的最高亮度。选好模式后，可以单独说「亮度调到百分之六十」或「三成」。两种呼吸灯采用固定节奏和亮度变化。所有模式都可以用「关灯」结束。
 
-八种模式需要灯板运行支持场景命令的 S03 `LampSerial` 固件。该固件由独立灯板工程提供。`--lamp-demo` 和 `--voice-demo` 均支持以上口令。
+八种模式需要灯板运行支持场景命令的 S03 `LampSerial` 固件。源码与编译方式见 [ESP32-C3 灯板工程](../esp32c3/README.md)。`--lamp-demo` 和 `--voice-demo` 均支持以上口令。
 
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -m lamp_host.runtime --lamp-demo
