@@ -629,10 +629,11 @@ class PanelRuntime:
         # ---------------- WebSocket ----------------
         @app.websocket("/ws")
         async def websocket_endpoint(ws: WebSocket) -> None:
-            host = ws.headers.get("host", "")
+            # WS 握手在浏览器里不能自定义头，只能靠 ?token=；
+            # token 是随机且页面注入的，跨站页面拿不到，所以这里只校验 token。
             token = (ws.query_params.get("token")
                      or ws.headers.get("x-panel-token", ""))
-            if not self._host_ok(host) or not self._authorized(token):
+            if not self._authorized(token):
                 await ws.close(code=4403)
                 return
             await ws.accept()

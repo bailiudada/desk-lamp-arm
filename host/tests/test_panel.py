@@ -393,7 +393,9 @@ class PanelCase(unittest.TestCase):
         self.assertIn("attachment", r.headers.get("content-disposition", ""))
 
     def test_websocket_pushes_state(self):
-        with self.client.websocket_connect("/ws") as ws:
+        # TestClient 的 websocket_connect 不继承客户端 headers，显式带 token
+        with self.client.websocket_connect(
+                f"/ws?token={self.panel.token}") as ws:
             hello = ws.receive_json()
             self.assertEqual(hello["type"], "hello")
             kinds = []
