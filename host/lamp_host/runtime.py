@@ -343,6 +343,9 @@ class Runtime:
                     self.link.poll(0.05)
                 frame = self.video.read(0.0)
                 if frame is None:
+                    # read(0) 立即返回。离线或摄像头未接通时没有 poll() 帮忙让出 CPU，
+                    # 不睡这一下主循环会空转到满核。
+                    time.sleep(0.01)
                     continue
                 # TODO(S02): frame -> 检测 -> ctx.set_objects() + link.event(...)
         finally:
