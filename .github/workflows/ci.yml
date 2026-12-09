@@ -23,11 +23,33 @@ jobs:
       # 只装纯 Python 的小包：opencv/numpy/sounddevice 在代码里都是惰性导入，
       # 单测不需要，装了反而慢三分钟。pyserial / websocket-client 是 USB 演示
       # 和 Paraformer 的正式依赖，测试会真的 import，必须装。
+      # 面板的 32 条在下面的 panel job 里单独装依赖跑；这里缺依赖时会 skip。
       - name: 安装测试依赖
         run: pip install pyyaml pyserial "websocket-client<2"
 
       - name: 跑单测
         run: python -m unittest discover -s tests -v
+
+  panel:
+    name: 面板单测
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: host
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      # 面板测试要 import fastapi/httpx/cv2/PIL；用 headless 版避免 libGL。
+      # 不装 sounddevice/完整 requirements，省时间。
+      - name: 安装面板测试依赖
+        run: pip install pyyaml numpy opencv-python-headless Pillow fastapi uvicorn websockets httpx
+
+      - name: 跑 32 条面板单测
+        run: python -m unittest tests.test_panel -v
 
   firmware-native:
     name: 固件核心逻辑单测
