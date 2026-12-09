@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -46,7 +46,7 @@ jobs:
       # 面板测试要 import fastapi/httpx/cv2/PIL；用 headless 版避免 libGL。
       # 不装 sounddevice/完整 requirements，省时间。
       - name: 安装面板测试依赖
-        run: pip install pyyaml numpy opencv-python-headless Pillow fastapi uvicorn websockets httpx
+        run: pip install pyyaml pyserial "websocket-client<2" numpy opencv-python-headless Pillow fastapi uvicorn websockets httpx
 
       - name: 跑 32 条面板单测
         run: python -m unittest tests.test_panel -v
