@@ -24,6 +24,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from threading import Event as ThreadEvent
 
 from .brain.brain import Plan, StubBrain, ToolCall
