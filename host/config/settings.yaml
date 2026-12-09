@@ -64,8 +64,18 @@ brain:
     不确定物品在哪时先调 vision.find，不要凭空猜坐标。
 
 panel:
-  host: 0.0.0.0
+  host: 0.0.0.0          # 局域网内其它机器也能看；只想本机看就改 127.0.0.1
   port: 8080
+  # 推流：默认 10fps / JPEG 70 / 最宽 960。面板是调试工具，不需要 25fps。
+  fps: 10
+  jpeg_quality: 70
+  max_width: 960
+  hud: true
+  # 设备状态轮询周期（status + get 两条命令）。1s 足够，再快会占总线。
+  poll_interval_s: 1.0
+  # 视觉叠加超过这个时间没更新就标过期，画面上会提示，不会假装还看得到
+  overlay_ttl_s: 3.0
+  event_limit: 800
 
 vision:
   detector: yolov8n.pt

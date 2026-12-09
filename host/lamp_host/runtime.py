@@ -1,7 +1,7 @@
 """组合根：一条命令拉起所有模块。
 
-    python -m lamp_host.runtime                    # 正常启动（面板未实现时等同 --no-panel）
-    python -m lamp_host.runtime --no-panel         # 只跑链路
+    python -m lamp_host.runtime                    # 正常启动，含 :8080 调试面板
+    python -m lamp_host.runtime --no-panel         # 只跑链路，不起面板
     python -m lamp_host.runtime --say "调暖一点"    # 跑一轮对话就退出，用来验证上下文链路
     python -m lamp_host.runtime --say "..." --offline   # 不连设备，纯测上下文 + 大脑
 
@@ -23,7 +23,7 @@ import os
 import re
 import signal
 import sys
-import time
+import threading
 from threading import Event as ThreadEvent
 
 from .brain.brain import Plan, StubBrain, ToolCall
@@ -48,6 +48,9 @@ class Runtime:
                  connect_device: bool = True):
         self.cfg = cfg
         self._stop = ThreadEvent()
+        # 语音线程和面板的 /chat 都会调 on_utterance。上下文不是线程安全的，
+        # 这里必须串行，否则两句话会交错写进同一轮 history。
+        self._utter_lock = threading.Lock()
 
         dev = cfg.get("device", {})
         self.link: DeviceLink | None = None
@@ -194,13 +197,17 @@ class Runtime:
 
         先记录用户输入和取快照，再问模型；先执行再记回复，
         这样模型下一轮能看到工具到底成没成，而回复本身保持模型原话。
+
+        锁：面板 /chat 和语音线程可能同时进来，整轮必须串行，
+        否则两句话会交错写进同一轮 history，模型看到的世界就乱了。
         """
-        self.ctx.note_utterance(text)
-        plan = self.brain.handle(text, self.ctx.snapshot(text))
-        self.execute(plan)
-        if plan.reply:
-            self.ctx.note_reply(plan.reply)
-        return plan
+        with self._utter_lock:
+            self.ctx.note_utterance(text)
+            plan = self.brain.handle(text, self.ctx.snapshot(text))
+            self.execute(plan)
+            if plan.reply:
+                self.ctx.note_reply(plan.reply)
+            return plan
 
     def lamp_demo(self, lamp: UsbLamp, text: str | None, microphone: int | None,
                   no_voice: bool = False) -> dict:
@@ -352,13 +359,24 @@ class Runtime:
             self.shutdown()
 
     def _start_panel(self) -> None:
-        # TODO(S04): FastAPI + WebSocket，订阅 self.video 与 self.link，并把 on_utterance 挂到 /chat
-        print("[rt] 面板模块尚未实现，跳过")
+        """S04 挂载点：面板起不来不能拖垮整条链路（--no-panel 仍可演示）。"""
+        try:
+            from .panel.app import start_panel
+            self.panel = start_panel(self, self.cfg)
+        except Exception as exc:
+            self.panel = None
+            print(f"[panel] 启动失败，跳过面板（其它功能不受影响）：{exc}")
 
     def stop(self) -> None:
         self._stop.set()
 
     def shutdown(self) -> None:
+        if self.panel is not None:
+            try:
+                self.panel.stop()
+            except Exception:
+                pass
+            self.panel = None
         if self.voice is not None:
             self.voice.stop()
         if self.link is not None:

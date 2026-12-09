@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小灯 · 上位机调试面板</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234cc2ff'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23081019'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%237ee787'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">◐</div>
+    <div>
+      <h1>小灯 · 上位机调试面板</h1>
+      <div class="sub">S04 · 机械臂台灯 · 第三组 · 杨瑞</div>
+    </div>
+  </div>
+  <div class="badges">
+    <span class="badge" id="badge-device"><i class="dot"></i><span>设备连接中…</span></span>
+    <span class="badge" id="badge-camera"><i class="dot"></i><span>画面等待中…</span></span>
+    <span class="badge" id="badge-brain"><i class="dot"></i><span>大脑…</span></span>
+    <span class="badge" id="badge-voice"><i class="dot"></i><span>语音…</span></span>
+    <span class="badge" id="badge-ws"><i class="dot"></i><span>实时通道…</span></span>
+  </div>
+  <div class="top-actions">
+    <span class="clock" id="clock">--:--:--</span>
+    <button class="ghost" id="btn-help" title="快捷键与接入说明">?</button>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="stage card">
+    <div class="card-head">
+      <div class="card-title">实时画面 <span class="muted" id="video-meta">—</span></div>
+      <div class="tools">
+        <button class="small ghost" id="btn-pause">暂停</button>
+        <button class="small ghost" id="btn-snapshot">截图</button>
+        <button class="small ghost" id="btn-reload">重连画面</button>
+        <button class="small ghost" id="btn-fullscreen">全屏</button>
+      </div>
+    </div>
+    <div class="video-wrap" id="video-wrap">
+      <img id="stream" src="/stream.mjpg" alt="实时画面">
+      <div class="video-mask" id="video-mask">
+        <div>
+          <strong id="video-mask-title">等待视频流…</strong>
+          <div class="muted" id="video-mask-detail">面板正在连接摄像头</div>
+          <small>没有摄像头也能用：状态、灯光、对话、原始命令都不依赖视频</small>
+          <div style="margin-top:12px"><button class="small" id="btn-mask-retry">立即重试</button></div>
+        </div>
+      </div>
+    </div>
+    <div class="readouts">
+      <div class="readout"><label>模式</label><b id="ro-mode">—</b></div>
+      <div class="readout"><label>灯头位姿 x/y/z · pitch</label><b id="ro-pose">—</b></div>
+      <div class="readout"><label>关节角 B/S/E/W</label><b id="ro-joints">—</b></div>
+      <div class="readout"><label>灯光 亮度/色温</label><b id="ro-light">—</b></div>
+      <div class="readout"><label>视觉</label><b id="ro-vision">—</b></div>
+      <div class="readout"><label>最近事件</label><b id="ro-event">—</b></div>
+    </div>
+  </section>
+
+  <aside class="side card">
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="control" role="tab">控制</button>
+      <button class="tab" data-tab="state" role="tab">状态</button>
+      <button class="tab" data-tab="chat" role="tab">对话</button>
+      <button class="tab" data-tab="logs" role="tab">日志 <em id="log-count">0</em></button>
+    </div>
+
+    <div class="tab-body">
+      <!-- ================= 控制 ================= -->
+      <div class="tab-panel active" id="tab-control">
+        <div class="danger-strip">
+          <button class="danger" id="btn-stop">急停</button>
+          <button id="btn-home">回零</button>
+          <button id="btn-sync">回读同步</button>
+        </div>
+
+        <div class="subcard">
+          <h3>灯光 <span class="mini">松开即下发</span></h3>
+          <div class="slider-row">
+            <label for="light-bri">亮度</label>
+            <input type="range" id="light-bri" min="0" max="100" step="1" value="60">
+            <output id="out-bri">60</output>
+          </div>
+          <div class="slider-row">
+            <label for="light-cct">色温</label>
+            <input type="range" id="light-cct" min="0" max="100" step="1" value="50">
+            <output id="out-cct">50</output>
+          </div>
+          <div class="btn-grid" style="grid-template-columns:repeat(3,1fr);margin-top:8px">
+            <button data-preset="night">夜灯</button>
+            <button data-preset="warm">暖光</button>
+            <button data-preset="neutral">中性</button>
+            <button data-preset="focus">专注</button>
+            <button data-preset="alert">提醒</button>
+            <button data-preset="off">关灯</button>
+          </div>
+          <div class="hint">0 最暖、100 最冷。预设值来自 host 的 <code>_apply_preset</code>，与固件动作库一致。</div>
+        </div>
+
+        <div class="subcard">
+          <h3>灯头位姿 <span class="mini">cm / 度</span></h3>
+          <div class="grid2">
+            <div class="field"><label for="pose-x">X</label><input id="pose-x" type="number" step="0.5" value="15"></div>
+            <div class="field"><label for="pose-y">Y</label><input id="pose-y" type="number" step="0.5" value="0"></div>
+            <div class="field"><label for="pose-z">Z</label><input id="pose-z" type="number" step="0.5" value="15"></div>
+            <div class="field"><label for="pose-pitch">俯仰</label><input id="pose-pitch" type="number" step="1" value="-30"></div>
+          </div>
+          <div class="btn-row" style="margin:8px 0 4px">
+            <button class="primary" id="btn-pose-send" style="flex:1">下发位姿</button>
+            <button id="btn-pose-current">取当前</button>
+            <select id="pose-ms" title="运动时长">
+              <option value="800">0.8s</option>
+              <option value="1500" selected>1.5s</option>
+              <option value="2500">2.5s</option>
+            </select>
+          </div>
+          <div class="grid4" style="margin-top:7px">
+            <button data-jog="x" data-dir="-1">X−</button>
+            <button data-jog="x" data-dir="1">X＋</button>
+            <button data-jog="y" data-dir="1">Y＋</button>
+            <button data-jog="y" data-dir="-1">Y−</button>
+            <button data-jog="z" data-dir="-1">Z−</button>
+            <button data-jog="z" data-dir="1">Z＋</button>
+            <button data-jog="pitch" data-dir="-1">俯仰−</button>
+            <button data-jog="pitch" data-dir="1">俯仰＋</button>
+          </div>
+          <div class="field" style="margin-top:8px">
+            <label for="jog-step">步长</label>
+            <select id="jog-step">
+              <option value="1">1 cm / 5°</option>
+              <option value="2" selected>2 cm / 5°</option>
+              <option value="5">5 cm / 10°</option>
+            </select>
+          </div>
+          <div class="hint">下发前由 <code>DeviceLink.pose()</code> 按 <code>safety.pose_bounds</code> 校验，越界直接拒绝。X 5–35、Y ±25、Z 0–30、俯仰 −80–20。</div>
+        </div>
+
+        <div class="subcard">
+          <h3>动作库 <span class="mini">12 个预设</span></h3>
+          <div class="btn-grid" style="grid-template-columns:repeat(3,1fr)">
+            <button data-action="nod">点头</button>
+            <button data-action="shake">摇头</button>
+            <button data-action="greet">打招呼</button>
+            <button data-action="look_l">向左看</button>
+            <button data-action="look_r">向右看</button>
+            <button data-action="look_c">回正</button>
+            <button data-action="alert">驼背提醒</button>
+            <button data-action="near">照桌面</button>
+            <button data-action="sigh">叹气</button>
+            <button data-action="sleep">休眠</button>
+            <button data-action="breathe">呼吸</button>
+            <button data-action="home">回零点</button>
+          </div>
+          <div class="hint">动作是固件里的非阻塞关键帧队列，中途再点会返回 BUSY。</div>
+        </div>
+
+        <div class="subcard">
+          <h3>行为模式</h3>
+          <div class="btn-grid" style="grid-template-columns:repeat(5,1fr)" id="mode-buttons">
+            <button data-mode="manual">手动</button>
+            <button data-mode="idle" class="on">待机</button>
+            <button data-mode="follow">跟随</button>
+            <button data-mode="alert">提醒</button>
+            <button data-mode="talk">对话</button>
+          </div>
+          <div class="hint">互斥优先级：manual &gt; alert &gt; talk &gt; follow &gt; idle，判断在固件 <code>BehaviorRules</code>，面板不重复做。</div>
+        </div>
+
+        <details class="subcard">
+          <summary style="cursor:pointer;color:var(--muted);font-size:12px">高级：直接下发四关节角</summary>
+          <div class="grid2" style="margin-top:9px">
+            <div class="field"><label for="joint-base">底座</label><input id="joint-base" type="number" step="1" value="0"></div>
+            <div class="field"><label for="joint-shoulder">肩</label><input id="joint-shoulder" type="number" step="1" value="90"></div>
+            <div class="field"><label for="joint-elbow">肘</label><input id="joint-elbow" type="number" step="1" value="-45"></div>
+            <div class="field"><label for="joint-wrist">腕</label><input id="joint-wrist" type="number" step="1" value="0"></div>
+          </div>
+          <div class="btn-row" style="margin-top:7px">
+            <button id="btn-joint-send">下发关节角</button>
+            <button id="btn-joint-current">取当前</button>
+          </div>
+          <div class="hint">范围：底座 ±90°，肩 0–180°，肘/腕 ±90°。绕过逆解直接给舵机层，仅在标定时用。</div>
+        </details>
+
+        <div class="subcard">
+          <h3>原始命令 <span class="mini">白名单 / 调试</span></h3>
+          <div class="field" style="gap:6px">
+            <input id="cmd-input" type="text" placeholder="例如 light 60 40 / status / get" autocomplete="off">
+            <button class="primary" id="btn-cmd-send">发送</button>
+          </div>
+          <div class="btn-row" style="margin-top:7px">
+            <button class="small ghost" data-cmd="status">status</button>
+            <button class="small ghost" data-cmd="get">get</button>
+            <button class="small ghost" data-cmd="light 60 50">light 60 50</button>
+            <button class="small ghost" data-cmd="action nod">action nod</button>
+            <button class="small ghost" data-cmd="mode idle">mode idle</button>
+            <button class="small ghost" data-cmd="ver">ver</button>
+          </div>
+          <pre class="raw" id="cmd-output">等待命令…</pre>
+          <div class="hint">只允许 status/get/pose/joint/roll/action/light/mode/stop/sync/home/event/cfg 等。servo、scan 会直接驱动舵机或长时间占用总线，网页不开放。</div>
+        </div>
+      </div>
+
+      <!-- ================= 状态 ================= -->
+      <div class="tab-panel" id="tab-state">
+        <div class="subcard"><h3>设备与网络</h3><div id="st-device"></div></div>
+        <div class="subcard"><h3>机械臂</h3><div id="st-arm"></div></div>
+        <div class="subcard"><h3>灯光</h3><div id="st-light"></div></div>
+        <div class="subcard"><h3>世界状态（喂给大模型的上下文）</h3><div id="st-world"></div><div id="st-objects" style="margin-top:8px"></div></div>
+        <div class="subcard"><h3>视觉叠加</h3><div id="st-vision"></div><div id="st-overlay" style="margin-top:8px"></div></div>
+        <div class="subcard"><h3>大脑 <button class="small ghost" id="btn-brain-reset">重试云端</button></h3><div id="st-brain"></div></div>
+        <div class="subcard"><h3>视频</h3><div id="st-video"></div></div>
+        <div class="subcard"><h3>面板 / 系统</h3><div id="st-system"></div></div>
+        <details class="subcard"><summary style="cursor:pointer;color:var(--muted);font-size:12px">固件 status 原文</summary><pre class="raw" id="st-raw">—</pre></details>
+      </div>
+
+      <!-- ================= 对话 ================= -->
+      <div class="tab-panel" id="tab-chat">
+        <div class="chat-empty" id="chat-empty">在下方输入一句话，走的是和语音完全相同的 <code>Runtime.on_utterance()</code>：<br>记上下文 → 快照 → 大脑 → 回填工具结果。</div>
+        <div class="chat-log" id="chat-log"></div>
+        <div class="typing hidden" id="chat-typing">小灯正在想…</div>
+        <div class="hint" id="chat-status">没有 API key 时会自动降级到本地规则（StubBrain），仍能识别「亮一点」「点个头」等固定说法。</div>
+      </div>
+
+      <!-- ================= 日志 ================= -->
+      <div class="tab-panel" id="tab-logs">
+        <div class="log-toolbar">
+          <select id="log-filter" title="类型筛选">
+            <option value="all">全部类型</option>
+            <option value="event">设备事件</option>
+            <option value="command">命令 / 工具</option>
+            <option value="chat">对话</option>
+            <option value="log">面板日志</option>
+            <option value="system">系统</option>
+          </select>
+          <input id="log-search" type="text" placeholder="搜索关键字…" autocomplete="off">
+          <button class="small" id="btn-log-pause" title="暂停自动滚动">暂停</button>
+          <button class="small" id="btn-log-export" title="导出 txt">导出</button>
+        </div>
+        <div class="btn-row" style="margin-bottom:8px">
+          <button class="small ghost" id="btn-log-clear">清空显示</button>
+          <span class="hint" style="margin:0">最多保留 800 条；「设备事件」来自固件 EVT，命令与工具结果会标成功/失败。</span>
+        </div>
+        <div class="log-list" id="log-list"><div class="log-empty">还没有日志。连上设备或敲一条命令试试。</div></div>
+      </div>
+    </div>
+  </aside>
+</main>
+
+<footer class="chatbar">
+  <div class="chat-hint">Enter 发送<br>面板输入与语音共用同一条决策链路</div>
+  <input id="chat-input" type="text" placeholder="说一句话，例如「亮一点」「点个头」「把灯调暖」…" autocomplete="off">
+  <button class="primary" id="btn-send">发送</button>
+</footer>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<dialog id="help">
+  <div class="dialog-head">
+    <h2>操作与接入</h2>
+    <button class="small ghost" id="help-close">关闭</button>
+  </div>
+  <div class="dialog-body">
+    <h4>启动</h4>
+    <ul>
+      <li><code>cd host &amp;&amp; pip install -r requirements.txt</code></li>
+      <li><code>python -m lamp_host.runtime</code> → 打开 <code>http://127.0.0.1:8080</code></li>
+      <li>没有机械臂：先跑 <code>python -m lamp_host.panel.fake_device</code>，再启动 runtime。</li>
+      <li>没有摄像头：面板会显示占位画面，状态、灯光、对话、命令仍然可用。</li>
+    </ul>
+    <h4>画面上的框和骨架从哪来</h4>
+    <p>S02 的检测循环把数据 POST 到 <code>/api/overlay</code>（同进程也可直接调 <code>panel.hub.set_overlay()</code>）：</p>
+    <pre class="raw">{
+  "frame": {"width": 640, "height": 360},
+  "detections": [{"name": "杯子", "conf": 0.9,
+                  "box": [120, 80, 220, 190],
+                  "x": 18.2, "y": -3.4, "z": 0}],
+  "pose": {"landmarks": [[x, y, vis], "... 17 点 COCO 顺序"],
+           "angle": 31.5, "status": "hunch"}
+}</pre>
+    <p>超过 3 秒没更新，画面会显示「视觉数据已过期」，不会把旧框当新结果。</p>
+    <h4>快捷键</h4>
+    <ul>
+      <li><code>Enter</code> 发送对话；<code>Esc</code> 关闭本窗口</li>
+      <li><code>1–4</code> 切换右侧标签（输入框内不生效）</li>
+    </ul>
+    <h4>接口</h4>
+    <table>
+      <tr><th>方法</th><th>路径</th><th>说明</th></tr>
+      <tr><td>GET</td><td>/api/state</td><td>设备、世界状态、视频、大脑、语音</td></tr>
+      <tr><td>POST</td><td>/api/chat</td><td>一句话 → on_utterance</td></tr>
+      <tr><td>POST</td><td>/api/command</td><td>原始文本命令（白名单）</td></tr>
+      <tr><td>POST</td><td>/api/light · /pose · /joint · /action · /mode · /stop</td><td>控制</td></tr>
+      <tr><td>GET</td><td>/stream.mjpg · /snapshot.jpg</td><td>带叠加的 MJPEG / 当前帧</td></tr>
+      <tr><td>WS</td><td>/ws</td><td>状态 2Hz + 事件</td></tr>
+    </table>
+  </div>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
