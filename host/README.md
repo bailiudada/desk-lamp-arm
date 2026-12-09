@@ -82,9 +82,12 @@ python -m lamp_host.runtime                   # 起链路 + 调试面板，浏�
 
 ```bash
 python -m lamp_host.panel.fake_device                 # 终端 A：假 ESP32（仅联调）
-python -m lamp_host.runtime                           # 终端 B：真面板连假设备
-python -m lamp_host.panel.demo_feed --url http://127.0.0.1:8080   # 终端 C：模拟检测框/骨架
+python -m lamp_host.runtime --cfg config/settings.demo.yaml   # 终端 B：面板连假设备，端口 8090
+python -m lamp_host.panel.demo_feed --url http://127.0.0.1:8090   # 终端 C：模拟检测框/骨架
 ```
+
+浏览器打开 `http://127.0.0.1:8090`。`settings.demo.yaml` 把设备指向本机、摄像头留空，
+不会碰真实的 ESP32 / 摄像头；真机演示仍用 `settings.yaml`。
 
 依赖：`opencv-python`、`numpy`、`pyyaml`；面板另需 `fastapi`、`uvicorn`、`websockets`、`Pillow`；
 语音另需 `sounddevice`，摄像头音轨兜底需要系统里有 `ffmpeg`。

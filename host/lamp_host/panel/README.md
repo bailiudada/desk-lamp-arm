@@ -86,9 +86,11 @@ panel:
 # 终端 A：模拟 ESP32 的 8266 文本协议（只监听 127.0.0.1）
 python -m lamp_host.panel.fake_device --port 8266
 
-# 终端 B：启动上位机 + 面板（没有摄像头就显示占位画面，状态/控制/对话仍可用）
-python -m lamp_host.runtime
+# 终端 B：启动上位机 + 面板（无摄像头演示配置，端口 8090）
+python -m lamp_host.runtime --cfg config/settings.demo.yaml
 ```
+
+浏览器打开 `http://127.0.0.1:8090`。
 
 `fake_device` 会按固件 0.4.0 的格式回 `status` / `get` / `OK` / `ERR`，
 并在 `pose` / `action` / `mode` / `event hunch` 后补 `EVT`，用来验证面板的在线状态、
@@ -102,7 +104,7 @@ python -m lamp_host.runtime
 ### 2.4 没有 S02（模拟检测框/骨架）
 
 ```bash
-python -m lamp_host.panel.demo_feed --url http://127.0.0.1:8080 --fps 8
+python -m lamp_host.panel.demo_feed --url http://127.0.0.1:8090 --fps 8
 ```
 
 数据带 `source: demo_feed`，界面上会显示为普通叠加数据；**它不产生真实视觉结果**。
