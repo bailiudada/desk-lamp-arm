@@ -1,4 +1,4 @@
-# 机械臂台灯 — 软件框架
+﻿# 机械臂台灯 — 软件框架
 
 [![CI](https://github.com/bailiudada/desk-lamp-arm/actions/workflows/ci.yml/badge.svg)](https://github.com/bailiudada/desk-lamp-arm/actions/workflows/ci.yml)
 
@@ -27,7 +27,7 @@
 ├── .gitattributes             换行符统一（源码 LF，Windows 脚本 CRLF）
 ├── .gitignore                 排除 .pio / __pycache__ / key / zip
 ├── .github/
-│   ├── workflows/ci.yml       推上来就跑两边单测（host 65 条 + firmware 28 条）
+│   ├── workflows/ci.yml       推上来就跑三方单测（host 70 + panel 32 + firmware 28）
 │   └── CODEOWNERS             目录归属，PR 自动找对应的人 review
 ├── .githooks/pre-commit       提交前：扫 key + 跑相关单测
 ├── esp32/                     ESP32 固件工程（完整 PlatformIO 项目，可直接 pio run）
@@ -50,9 +50,9 @@
 │   │   ├── voice/             audio.py 音频源 / nls.py 云端接口 / pipeline.py 闭环
 │   │   ├── link/device_link.py 唯一下行入口 + 断线重连
 │   │   ├── brain/             context.py 上下文 / llm.py HTTP 接口 / brain.py 契约
-│   │   ├── panel/README.md    S04 的接口约定（代码待写）
+│   │   ├── panel/             S04 Web 调试面板（FastAPI + WebSocket + MJPEG）
 │   │   └── runtime.py         组合根
-│   ├── tests/                 65 条单测（不需要硬件/key/外网）
+│   ├── tests/                 70 条基础 + 32 条面板单测（不需要硬件/key/外网）
 │   └── requirements.txt
 ├── tools/                     运维与调试工具（不参与运行时）
 │   ├── README.md              ← 工具索引
@@ -150,13 +150,14 @@ flowchart LR
 | 视频 → 视觉（看懂画面） | ⚠️ 骨架 | `vision/base.py`：`Detector` 协议、`NullDetector`、**驼背判定 `HunchMonitor`（已实现+单测）**、像素→桌面坐标。YOLO/MediaPipe 模型待 S02 |
 | 上下文 + 决策（记住、判断、调工具） | ✅ 可用 | `brain/context.py` 世界状态由 EVT 刷新、按轮裁剪、工具结果回填；`brain/llm.py` **直接打 OpenAI 兼容 HTTP 接口**，含重试/用量/降级。**无 key 未实测** |
 | 语音（听懂人话） | ✅ 接口就绪 | `voice/nls.py` 三个真 HTTP 接口（CreateToken 签名 / 一句话识别 / 语音合成）；`voice/pipeline.py` 能量 VAD 断句 → ASR → 决策 → TTS 闭环。**无 key 未实测** |
-| 面板 | ❌ 只有约定 | `panel/README.md` 写了接口和三个坑，代码待 S04 |
+| 面板 | ✅ S04 已实现 | `panel/`：实时画面 + 检测框/骨架、灯光/位姿/动作控制、集中日志；102 条单测 |
 
-一句话：**"拉流 → 决策 → 下发 → 舵机动 → 事件回传"的管道已经铺好并且逐段可测，缺的是管道里的视觉模型、语音服务和面板 UI。**
-`runtime.py` 主循环里留了 `TODO(S02/S04)` 挂载点，S02 拿模型、S04 写面板，可以并行。
+一句话：**"拉流 → 决策 → 下发 → 舵机动 → 事件回传"的管道已经铺好并且逐段可测，面板也已落地；
+剩下的是视觉模型、真实云端 key 和真机联调。**
+`runtime.py` 主循环里留了 `TODO(S02)` 检测挂载点，S04 面板已经挂上，S02 拿模型即可。
 
-测试：`python -m unittest discover -s tests` → **65 条全绿**，覆盖上下文、云端 HTTP（本地 mock 服务端真实发请求）、
-链路协议、断线重连、驼背判定。全部不需要硬件、不需要 key、不需要外网。
+测试：`python -m unittest discover -s tests` → **102 条全绿**（70 基础 + 32 面板），覆盖上下文、云端 HTTP（本地 mock 服务端真实发请求）、
+链路协议、断线重连、驼背判定、面板接口与渲染。全部不需要硬件、不需要 key、不需要外网。
 
 固件侧验证情况：`pio run -e esp32dev` 通过（Flash 76.6% / RAM 15.7%），`pio test -e native` 28/28 全绿；
 **尚未烧录验证**（烧录时 COM10 被串口助手占用）。烧录后 `ver` 应回 `LampArm fw 0.4.0` + `OK ver`。
@@ -208,7 +209,7 @@ python -m lamp_host.runtime --no-panel
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印喂给模型的消息
-python -m unittest discover -s tests -v                       # 65 条单测全绿
+python -m unittest discover -s tests -v                       # 102 条单测全绿
 ```
 
 `--real-brain` 走百炼 `qwen-plus`，需要 `DASHSCOPE_API_KEY`；没有 key 会自动降级到 `StubBrain`，
@@ -292,7 +293,7 @@ EVT arm.done nod
 | S01 | 孙朝源 | 固件控制框架：EVT 上报、OK 哨兵、mDNS、运动学与限位 | ✅ 已完成（待烧录验证） |
 | S02 | 李泫铭 | 视觉：YOLO 物体检测 + MediaPipe 驼背识别，产出事件 | 待开工 |
 | S03 | 李明轩 | 语音：阿里云 ASR/TTS + 百炼 `qwen-plus` 工具调用 | 待开工 |
-| S04 | 杨瑞 | 上位机 Web 调试面板（FastAPI + WebSocket） | 待开工 |
+| S04 | 杨瑞 | 上位机 Web 调试面板（FastAPI + WebSocket + MJPEG） | ✅ 已完成 |
 | H01–H05 | 李泫铭 / 孙朝源 / 李明轩 / 陶吴辰 | 结构件、灯罩、L4 标定、接线与整机装配 | 进行中 |
 
 **每个人具体改哪些文件、验收标准、并行边界 → [`docs/分工与任务.md`](docs/分工与任务.md)**
@@ -327,7 +328,7 @@ EVT arm.done nod
 | 3 | **固件未烧录验证** | S01 | 编译通过、单测 28/28，但 COM10 被串口助手占用，没实际烧过。烧完先敲 `ver` 看有没有 `OK ver` |
 | 4 | **L4 未重测** | H05 | 现在还是夹爪尖端的 17.70cm。灯罩装好后必须重测 + `cfg l4` + `cfg save`，否则逆解给出"数学成立、机械够不着"的解 |
 | 5 | **调光模块协议未验证** | S01 | 按推测的 `A5 5A 04 01 BRI CCT SUM` 写的，模块到手先用 `raw` 命令试通 |
-| 6 | **面板没写** | S04 | `panel/README.md` 有接口约定和三个坑，代码为零 |
+| 6 | **面板待真机联调** | S04 | 代码/单测已完成；真实 RTSP、真实 ESP32、S02 检测框/骨架待现场验证 |
 
 ### 不卡演示，但迟早要补
 

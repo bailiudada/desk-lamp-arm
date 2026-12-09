@@ -68,7 +68,7 @@ main ──●──●──────●──────●─────
 
 规则只有四条：
 
-1. `main` 上的任何提交都必须能通过测试（`host` 65 条 + `esp32` 28 条）
+1. `main` 上的任何提交都必须能通过测试（`host` 102 条 + `esp32` 28 条）
 2. 任何改动都从 `main` 切分支，**不直接在 main 上改**
 3. 分支活不过 2 天，做不完就拆小
 4. 合并用 PR（哪怕是私有仓库，也走 PR 留记录），合并前至少一个人看过
@@ -142,7 +142,8 @@ git config core.hooksPath .githooks
 
 | job | 干什么 |
 |---|---|
-| `host` | Ubuntu + Python 3.11，只装 `pyyaml`（其余依赖都是惰性导入），跑 65 条单测 |
+| `host` | Ubuntu + Python 3.11，只装 `pyyaml`，跑 70 条基础单测（面板测试缺依赖时 skip） |
+| `panel` | Ubuntu + Python 3.11，装面板测试依赖，跑 32 条面板单测 |
 | `firmware-native` | Ubuntu + PlatformIO，`pio test -e native` 跑 28 条 |
 
 **注意**：CI 里**不跑** `pio run -e esp32dev`。那是交叉编译，耗时 3 分钟且需要下载 200 MB 工具链，
@@ -167,7 +168,7 @@ git config user.name  "Li Xuanming"
 git config user.email "312371381+Ashy-stars@users.noreply.github.com"
 
 cd host && pip install -r requirements.txt
-python -m unittest discover -s tests     # 应该 70 条全绿
+python -m unittest discover -s tests     # 应该 70 条全绿（面板 32 条另跑）
 ```
 
 ### 署名规范（组长已定，必须照做）
