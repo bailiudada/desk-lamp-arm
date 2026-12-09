@@ -37,7 +37,7 @@ lamp_host/
 | 上下文 | `brain/context.py` | ✅ 可用。世界状态由 `EVT` 刷新、按轮裁剪、工具结果回填、记忆 KV |
 | 决策 | `brain/llm.py` | ✅ **真 HTTP 接口**（OpenAI 兼容 `/chat/completions`），含重试、用量统计、`FallbackBrain` 降级。百炼工具调用联调见下文 |
 | 视觉 | `vision/base.py` | ⚠️ 骨架。`Detector` 协议 + `NullDetector` + **驼背判定 `HunchMonitor`（已测）** + 像素映射。YOLO/MediaPipe 待 S02 |
-| 面板 | `panel/` | ✅ S03 本机 USB 联合控制台 + S04 网络调试面板（画面/检测框/骨架、灯光/位姿/动作、集中日志，32 条单测） |
+| 面板 | `panel/` | ✅ S03 本机 USB 联合控制台 + S04 网络调试面板（画面/检测框/骨架、灯光/位姿/动作、集中日志，38 条单测） |
 
 也就是说：**「摄像头 → 上位机 → ESP32 → 舵机」这条通路已经通了，「看懂了做什么决定」这层上下文与决策已就位，
 缺的是视觉模型（S02）和真实云端 key 的现场验证；面板（S04）已经可以独立演示。**
@@ -61,7 +61,7 @@ note_utterance → snapshot → brain.handle → execute → note_action → not
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印组装好的 messages
-python -m unittest discover -s tests -v                       # 138 条单测（含 32 条面板）
+python -m unittest discover -s tests -v                       # 144 条单测（含 38 条面板）
 ```
 
 有 key 想试真模型：`set DASHSCOPE_API_KEY=sk-xxx` 然后加 `--real-brain`。

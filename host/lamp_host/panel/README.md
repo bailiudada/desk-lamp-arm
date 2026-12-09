@@ -364,7 +364,7 @@ host/lamp_host/panel/       整个目录（含 static/）复制到现有工程
 host/tests/test_panel.py    可选，建议一起复制
 ```
 
-然后 `python -m unittest discover -s tests`，原有 106 条 + 面板 32 条应全绿。
+然后 `python -m unittest discover -s tests`，原有 106 条 + 面板 38 条应全绿。
 
 ---
 
@@ -399,7 +399,7 @@ host/tests/test_panel.py    可选，建议一起复制
 | 事件流集中展示、命令成功/失败标色 | ✅ EVT + 命令 + 工具结果 |
 | 对话走 `on_utterance`，工具结果回填 | ✅ 本地 StubBrain 实测「亮一点」「点个头」 |
 | 拔设备不崩、状态显示离线 | ✅ `ReconnectingTcpTransport` + 缓存 |
-| 单测 | ✅ 138 条全绿（106 原有 + 32 面板） |
+| 单测 | ✅ 144 条全绿（106 原有 + 38 面板） |
 
 真机待验证：真实 RTSP 流、真实 ESP32 的 `status/get` 与 EVT、S02 正式检测结果、
 灯光模块协议、1080p 下的带宽/CPU；现场联调步骤见 §2.7。

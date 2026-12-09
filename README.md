@@ -52,7 +52,7 @@
 │   │   ├── brain/             context.py 上下文 / llm.py HTTP 接口 / brain.py 契约
 │   │   ├── panel/             S04 Web 调试面板（FastAPI + WebSocket + MJPEG）
 │   │   └── runtime.py         组合根
-│   ├── tests/                 106 条基础 + 32 条面板单测（不需要硬件/key/外网）
+│   ├── tests/                 106 条基础 + 38 条面板单测（不需要硬件/key/外网）
 │   └── requirements.txt
 ├── tools/                     运维与调试工具（不参与运行时）
 │   ├── README.md              ← 工具索引
@@ -150,13 +150,13 @@ flowchart LR
 | 视频 → 视觉（看懂画面） | ⚠️ 骨架 | `vision/base.py`：`Detector` 协议、`NullDetector`、**驼背判定 `HunchMonitor`（已实现+单测）**、像素→桌面坐标。YOLO/MediaPipe 模型待 S02 |
 | 上下文 + 决策（记住、判断、调工具） | ✅ 可用 | `brain/context.py` 世界状态由 EVT 刷新、按轮裁剪、工具结果回填；`brain/llm.py` **直接打 OpenAI 兼容 HTTP 接口**，含重试/用量/降级。**无 key 未实测** |
 | 语音（听懂人话） | ✅ 接口就绪 | `voice/nls.py` 三个真 HTTP 接口（CreateToken 签名 / 一句话识别 / 语音合成）；`voice/pipeline.py` 能量 VAD 断句 → ASR → 决策 → TTS 闭环。**无 key 未实测** |
-| 面板 | ✅ S04 已实现 | `panel/`：实时画面 + 检测框/骨架、灯光/位姿/动作控制、集中日志；138 条单测 |
+| 面板 | ✅ S04 已实现 | `panel/`：实时画面 + 检测框/骨架、灯光/位姿/动作控制、集中日志；144 条单测 |
 
 一句话：**"拉流 → 决策 → 下发 → 舵机动 → 事件回传"的管道已经铺好并且逐段可测，面板也已落地；
 剩下的是视觉模型、真实云端 key 和真机联调。**
 `runtime.py` 主循环里留了 `TODO(S02)` 检测挂载点，S04 面板已经挂上，S02 拿模型即可。
 
-测试：`python -m unittest discover -s tests` → **138 条全绿**（106 基础 + 32 面板），覆盖上下文、云端 HTTP（本地 mock 服务端真实发请求）、
+测试：`python -m unittest discover -s tests` → **144 条全绿**（106 基础 + 38 面板），覆盖上下文、云端 HTTP（本地 mock 服务端真实发请求）、
 链路协议、断线重连、驼背判定、面板接口与渲染。全部不需要硬件、不需要 key、不需要外网。
 
 固件侧验证情况：`pio run -e esp32dev` 通过（Flash 76.6% / RAM 15.7%），`pio test -e native` 28/28 全绿；
@@ -209,7 +209,7 @@ python -m lamp_host.runtime --no-panel
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印喂给模型的消息
-python -m unittest discover -s tests -v                       # 138 条单测全绿
+python -m unittest discover -s tests -v                       # 144 条单测全绿
 ```
 
 `--real-brain` 走百炼 `qwen-plus`，需要 `DASHSCOPE_API_KEY`；没有 key 会自动降级到 `StubBrain`，
