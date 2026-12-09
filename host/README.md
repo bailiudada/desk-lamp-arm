@@ -1,4 +1,4 @@
-# lamp-host — 机械臂台灯上位机
+﻿# lamp-host — 机械臂台灯上位机
 
 PC 侧运行时。ESP32 固件工程与本目录同级（交付包里叫 `esp32/`，工作副本里是 `firmware/`，指向 `D:\Embedded\lianghua` 的目录联接）。
 
@@ -61,7 +61,7 @@ note_utterance → snapshot → brain.handle → execute → note_action → not
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印组装好的 messages
-python -m unittest discover -s tests -v                       # 102 条单测（含 32 条面板）
+python -m unittest discover -s tests -v                       # 138 条单测（含 32 条面板）
 ```
 
 有 key 想试真模型：`set DASHSCOPE_API_KEY=sk-xxx` 然后加 `--real-brain`。
