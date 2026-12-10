@@ -4,10 +4,20 @@
 """
 from __future__ import annotations
 
+import json
+import os
+import shutil
 import unittest
+import uuid
+from pathlib import Path
 
+from lamp_host.vision import statefile
+from lamp_host.vision.scene import describe_scene, fallback_action
 from lamp_host.vision.base import (Detection, HunchMonitor, NullDetector,
                                    detections_to_ctx, pixel_to_desk)
+from lamp_host.vision.posture import (estimate as posture_estimate,
+                                      head_drop_ratio, torso_tilt_deg)
+from lamp_host.vision.track import BoxTracker, iou
 
 
 class TestHunchMonitor(unittest.TestCase):
@@ -94,6 +104,229 @@ class TestPixelMapping(unittest.TestCase):
 
     def test_degenerate_frame_size(self):
         self.assertEqual(pixel_to_desk(10, 10, 0, 0), (0.0, 0.0))
+
+
+def _keypoints(shoulders=((320, 200), (400, 200)),
+               hips=((330, 400), (390, 400)), nose=(360, 150)):
+    pts = [[0.0, 0.0, 0.0] for _ in range(17)]
+    pts[0] = [nose[0], nose[1], 0.9]
+    pts[5] = [shoulders[0][0], shoulders[0][1], 0.9]
+    pts[6] = [shoulders[1][0], shoulders[1][1], 0.9]
+    pts[11] = [hips[0][0], hips[0][1], 0.9]
+    pts[12] = [hips[1][0], hips[1][1], 0.9]
+    return pts
+
+
+class TestPosture(unittest.TestCase):
+    def test_upright_is_zero(self):
+        self.assertEqual(torso_tilt_deg(_keypoints()), 0.0)
+
+    def test_hunched_angle_matches_geometry(self):
+        # 肩中点相对髋中点前移 (100, -180)，atan(100/180) ≈ 29.1°
+        kpts = _keypoints(shoulders=((420, 220), (500, 220)))
+        self.assertAlmostEqual(torso_tilt_deg(kpts), 29.1, delta=0.1)
+
+    def test_missing_hips_returns_none(self):
+        kpts = _keypoints()
+        kpts[11][2] = 0.05
+        kpts[12][2] = 0.05
+        self.assertIsNone(torso_tilt_deg(kpts))
+
+    def test_shoulder_below_hip_is_rejected(self):
+        kpts = _keypoints(shoulders=((320, 500), (400, 500)))
+        self.assertIsNone(torso_tilt_deg(kpts))
+
+    def test_head_drop_ratio(self):
+        # 鼻子到肩线 50px，肩宽 80px → 0.625
+        self.assertAlmostEqual(head_drop_ratio(_keypoints()), 0.625, places=2)
+
+    def test_estimate_visible_count(self):
+        out = posture_estimate(_keypoints())
+        self.assertEqual(out["keypoints_visible"], 5)   # 只有鼻/肩/髋给到 0.9
+        self.assertEqual(out["torso_tilt_deg"], 0.0)
+
+
+class TestTracker(unittest.TestCase):
+    def test_iou_bounds(self):
+        self.assertEqual(iou((0, 0, 10, 10), (0, 0, 10, 10)), 1.0)
+        self.assertEqual(iou((0, 0, 10, 10), (20, 20, 30, 30)), 0.0)
+
+    def test_id_stable_for_moving_box(self):
+        t = BoxTracker(iou_thr=0.3)
+        self.assertEqual(t.update([((0, 0, 100, 100), "杯子")]), [1])
+        self.assertEqual(t.update([((5, 5, 105, 105), "杯子")]), [1])
+
+    def test_new_object_gets_new_id(self):
+        t = BoxTracker(iou_thr=0.3)
+        t.update([((0, 0, 100, 100), "杯子")])
+        self.assertEqual(t.update([((500, 500, 600, 600), "键盘")]), [2])
+
+
+class TestVisionEnginePayload(unittest.TestCase):
+    class _FakeFrame:
+        """引擎只用 frame.shape，不需要真 numpy 图（CI 不装 numpy）。"""
+
+        shape = (480, 640, 3)
+
+    class _FakeDetector:
+        def __init__(self, dets):
+            self.dets = dets
+            self.closed = False
+
+        def detect(self, frame):
+            return self.dets
+
+        def close(self):
+            self.closed = True
+
+    class _FakePose:
+        def __init__(self, angle):
+            self.angle = angle
+
+        def estimate(self, frame):
+            if self.angle is None:
+                return None
+            return {"angle": self.angle, "landmarks": [[100, 100, 0.9]] * 17,
+                    "box": [0, 0, 10, 10], "conf": 0.9, "keypoints": None}
+
+        def close(self):
+            pass
+
+    def _engine(self, angle=30.0):
+        from lamp_host.vision.engine import VisionEngine
+        dets = [Detection("杯子", 0.9, box=(100, 100, 200, 200), x=21.4, y=7.8)]
+        eng = VisionEngine({}, detector=self._FakeDetector(dets),
+                           pose=self._FakePose(angle))
+        return eng, self._FakeFrame()
+
+    def test_payload_shape_and_serializable(self):
+        import json
+        eng, frame = self._engine()
+        p = eng.process(frame, now=0.0)
+        self.assertEqual(p["frame"], {"width": 640, "height": 480})
+        d = p["detections"][0]
+        self.assertEqual(d["name"], "杯子")
+        self.assertEqual(d["id"], 1)
+        self.assertEqual(d["box"], [100, 100, 200, 200])
+        self.assertEqual(d["center"], [150.0, 150.0])
+        self.assertEqual(p["pose"]["status"], "hunch")
+        self.assertTrue(p["pose"]["present"])
+        json.dumps(p)                                # 必须可序列化
+
+    def test_alert_after_hold_time(self):
+        eng, frame = self._engine()
+        self.assertFalse(eng.process(frame, now=0.0)["pose"]["alert"])
+        self.assertTrue(eng.process(frame, now=3.0)["pose"]["alert"])
+
+    def test_same_box_keeps_id(self):
+        eng, frame = self._engine()
+        self.assertEqual(eng.process(frame, now=0.0)["detections"][0]["id"], 1)
+        self.assertEqual(eng.process(frame, now=0.1)["detections"][0]["id"], 1)
+
+    def test_no_person_is_unknown_and_resets(self):
+        eng, frame = self._engine(angle=None)
+        p = eng.process(frame, now=0.0)
+        self.assertIsNone(p["pose"])
+        self.assertFalse(eng.hunch.hunched)
+
+
+
+class TestSceneDescribe(unittest.TestCase):
+    def _payload(self, *, present=True, status="upright", angle=8.0, items=None):
+        return {
+            "frame": {"width": 640, "height": 480},
+            "detections": list(items or []),
+            "pose": ({"present": True, "status": status, "angle": angle}
+                     if present else None),
+        }
+
+    def test_mentions_pose_and_items_with_coords(self):
+        p = self._payload(items=[{"name": "书", "x": 12.0, "y": 4.0},
+                                 {"name": "杯子", "x": 21.4, "y": 7.8}])
+        s = describe_scene(p)
+        self.assertIn("坐直", s)
+        self.assertIn("书", s)
+        self.assertIn("x=12cm", s)
+        self.assertIn("杯子", s)
+
+    def test_no_person_and_no_items(self):
+        s = describe_scene(self._payload(present=False))
+        self.assertIn("没人", s)
+        self.assertIn("没识别到物品", s)
+
+    def test_item_without_coords_still_named(self):
+        s = describe_scene(self._payload(items=[{"name": "键盘"}]))
+        self.assertIn("键盘", s)
+        self.assertNotIn("x=", s)
+
+
+class TestFallbackAction(unittest.TestCase):
+    def _payload(self, *, present=True, status="upright", items=()):
+        return {
+            "detections": list(items),
+            "pose": ({"present": True, "status": status} if present else None),
+        }
+
+    def test_hunch_turns_alert(self):
+        a = fallback_action(self._payload(status="hunch"))
+        self.assertEqual(a["tool"], "light.preset")
+        self.assertEqual(a["args"]["name"], "alert")
+
+    def test_focus_item_points_with_coords(self):
+        a = fallback_action(self._payload(
+            items=[{"name": "书", "x": 12.0, "y": 4.0}]))
+        self.assertEqual(a["tool"], "arm.point_at")
+        self.assertEqual(a["args"]["target"], "书")
+        self.assertAlmostEqual(a["args"]["x"], 12.0)
+
+    def test_nobody_goes_night(self):
+        self.assertEqual(
+            fallback_action(self._payload(present=False))["args"]["name"], "night")
+
+    def test_no_focus_item_keeps_neutral(self):
+        a = fallback_action(self._payload(
+            items=[{"name": "杯子", "x": 1.0, "y": 2.0}]))
+        self.assertEqual(a["args"]["name"], "neutral")
+
+
+class TestStateFile(unittest.TestCase):
+    # 不建临时目录：受限环境（Windows 沙箱）里进程创建的空目录之后可能删不掉。
+    # 文件直接写在当前工作目录，测试结束删文件；建目录的用例落在 runs/（已 gitignore）。
+    def setUp(self):
+        self._uid = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+
+    def test_creates_parent_dirs_and_valid_json(self):
+        nested = Path("runs") / f"state_test_{self._uid}" / "state.json"
+        try:
+            statefile.write_state(nested, {"t": 1.5, "objects": []})
+            self.assertTrue(nested.exists())
+            self.assertEqual(json.loads(nested.read_text(encoding="utf-8")),
+                             {"t": 1.5, "objects": []})
+        finally:
+            shutil.rmtree(nested.parent, ignore_errors=True)
+
+    def test_overwrites_and_leaves_no_tmp(self):
+        p = Path(f"state_test_{self._uid}.json")
+        try:
+            statefile.write_state(p, {"n": 1})
+            statefile.write_state(p, {"n": 2})
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"n": 2})
+            leftovers = [n.name for n in Path(".").glob(f"state_test_{self._uid}*")
+                         if n.name != p.name]
+            self.assertEqual(leftovers, [])
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_chinese_kept_readable_and_indent(self):
+        p = Path(f"state_test_{self._uid}.json")
+        try:
+            statefile.write_state(p, {"cls": "台灯"}, indent=2)
+            raw = p.read_text(encoding="utf-8")
+            self.assertIn("台灯", raw)          # ensure_ascii=False
+            self.assertIn("\n  ", raw)          # indent=2
+            self.assertTrue(raw.endswith("\n"))
+        finally:
+            p.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
