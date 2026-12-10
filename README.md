@@ -70,7 +70,7 @@ YOLO11n 检测桌面物品（杯子、笔记本、键盘……COCO 类名已翻�
 > 也就是说"语音 → 决策 → 动作"这条链已经能跑，"视觉 → 决策"还在用 demo 进程单独验证。
 > 下一阶段的核心不是加功能，是**把五个模块串成一条竖线跑一次，并留下证据（录屏 + 日志）**。
 
-测试基线：`python -m unittest discover -s tests` → **167 条全绿**（92 基础 + 38 面板 + 37 视觉），
+测试基线：`python -m unittest discover -s tests` → **179 条全绿**（92 基础 + 38 面板 + 49 视觉），
 全部不需要硬件、不需要 key、不需要外网。固件 `pio test -e native` → **28/28**。
 
 ### 1.6 团队
@@ -96,7 +96,7 @@ YOLO11n 检测桌面物品（杯子、笔记本、键盘……COCO 类名已翻�
 ├── 快速上手.md                 ← 新人入口：环境准备、三步跑通、目录导航
 ├── 打开联合测试.cmd             ← S03 USB 联合控制台一键启动（Windows）
 ├── .github/
-│   ├── workflows/ci.yml       推上来就跑：上位机 167 + 面板 + 固件 28
+│   ├── workflows/ci.yml       推上来就跑：上位机 179 + 面板 + 固件 28
 │   └── CODEOWNERS             目录归属，PR 自动找对应的人 review
 ├── esp32/                     机械臂主控固件（完整 PlatformIO 工程）
 │   ├── README.md              ← 引脚、协议、命令表、标定、编译烧录
@@ -119,7 +119,7 @@ YOLO11n 检测桌面物品（杯子、笔记本、键盘……COCO 类名已翻�
 │   │   └── runtime.py         组合根：一条命令拉起全部
 │   ├── vision_demo.py         视觉 demo 入口（VS Code 右键即可跑）
 │   ├── vision_brain_demo.py   视觉 JSON → qwen-plus → 动作，回传 PC
-│   └── tests/                 167 条单测
+│   └── tests/                 179 条单测
 ├── tools/                     运维与调试工具（不参与运行时）
 │   ├── build_firmware.ps1     同步到英文路径再编译（中文路径编译必挂，靠它绕）
 │   └── camera/                雄迈 XM530 历史存档：配网、取流、协议探测
@@ -217,7 +217,7 @@ flowchart LR
 | 灯光（主机侧） | ✅ 已实现 | 渐变/呼吸/闪烁 + 5 组预设；**调光模块串口协议待实测** |
 | 灯光（C3 灯板） | ✅ 已实现 | 24 颗 NeoPixel，8 种灯效，USB 串口 115200，`SET/MODE` 文本口令 |
 | 配置与持久化 | ✅ 已实现 | NVS 存 L4 杆长、关节 trim、默认灯态、WiFi 凭据 |
-| 视频 → 视觉 | 🟡 **可用但未接线** | 检测 + 骨架 + 驼背 + 跟踪 + 一帧 JSON 已完成，37 条单测；靠 `vision_demo.py` 独立进程跑，**`runtime.py` 主循环尚未挂载**；`pixel_to_desk` 为线性近似，桌面未标定 |
+| 视频 → 视觉 | 🟡 **可用但未接线** | 检测 + 骨架 + 驼背 + 跟踪 + 一帧 JSON 已完成，49 条单测；靠 `vision_demo.py` 独立进程跑，**`runtime.py` 主循环尚未挂载**；深度几何与四点标定已就绪（Astra Pro SDK 待验证），未标定时仍用 `pixel_to_desk` 近似 |
 | 上下文 + 决策 | ✅ 可用 | 世界状态由 EVT 刷新、按轮裁剪、工具结果回填；`llm.py` 直接打 OpenAI 兼容 HTTP（含重试/用量/降级） |
 | 语音 | ✅ 已合主线 | NLS 三接口（Token 签名/一句话识别/合成）+ 能量 VAD 断句 → ASR → 决策 → TTS 闭环；**真 key 未实测** |
 | Web 面板 | ✅ 已合主线 | 实时画面 + 检测框/骨架叠加、灯光/位姿/动作控制、集中日志；会话 token + Host/Origin 校验 + CSP，默认只绑 `127.0.0.1` |
@@ -246,7 +246,7 @@ flowchart LR
 cd host
 pip install -r requirements.txt
 
-python -m unittest discover -s tests        # 167 条，应全绿
+python -m unittest discover -s tests        # 179 条，应全绿
 python -m lamp_host.runtime --say "亮一点" --offline --dump
 ```
 
