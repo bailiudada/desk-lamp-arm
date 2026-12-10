@@ -29,6 +29,9 @@ Thumbs.db
 host/config/settings.local.yaml
 .env
 
+# 编辑器本机配置（各人机器不同，不入库；需要的人按《快速上手》§4.1 自建）
+.vscode/
+
 # 交付物与备份（不要进仓库，评阅的人也不需要 .git 历史）
 *.zip
 *.bundle
