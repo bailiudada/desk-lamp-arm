@@ -1,6 +1,12 @@
 # 上位机全局配置 —— 唯一配置源，代码里不要写死任何地址/阈值
 # 环境变量 LAMP_CFG 可指定另一份配置用于演示/联调
 
+world:
+  # 桌面系 D：原点=底座旋转轴与桌面交点，z=0 就是桌面（见 docs/坐标系规范.md）
+  # 这里只放「桌面系 → 固件系」的竖直偏移 h = 肩轴到桌面的距离（cm，正值）。
+  # 底座约 9cm + 肩轴离底座顶面 3cm，12.5 是占位值，卷尺量一次改成实测值。
+  desk_height_cm: 12.5
+
 device:
   # ESP32 在实验室路由上的地址。首次用串口 `wifi 玖号公寓 <WiFi密码>` 配好，
   # 之后它每次上电自动连上并拿到 DHCP 地址。固件加 mDNS 后可改成 lamp.local
@@ -105,11 +111,24 @@ vision:
   hunch_cooldown_s: 30.0        # 提醒后多久不再重复
   track_iou: 0.3                # 物品 id 跟踪的 IoU 匹配阈值
 
+  # ---- 深度相机（S05 接入 / S07 标定，见 docs/坐标系规范.md）----
+  # 没有这一路时 vision 走 pixel_to_desk 兜底，坐标只够"大概指个方向"，
+  # payload 里 mode=approx。深度接上后 mode=depth，坐标才可用于照准。
+  depth:
+    enabled: false
+    serial: ""                  # ASTRA PRO 序列号，多台相机时锁定同一台
+    calib: "calib/latest_T.json"  # 4×4 外参产物，相机一移动就重标
+    min_points: 30              # 框内有效点少于此值判 sparse，坐标返回 null
+    max_range_cm: 120           # 超过此距离的点按噪点丢弃
+
 safety:
-  # 越界直接拒绝下发，不让 LLM 把臂甩出去
+  # 越界直接拒绝下发，不让 LLM 把臂甩出去。
+  # 全部按**桌面系**表达（z=0 是桌面）：下限 -2 表示允许落到桌面以下 2cm 以内，
+  # 再低就会撞桌面；上限 20 是"物体上表面"能到的高度。改 world.desk_height_cm
+  # 不用动这里。
   pose_bounds:
     x: [5, 35]
     y: [-25, 25]
-    z: [0, 30]
+    z: [-2, 20]
     pitch: [-80, 20]
   max_speed_deg_s: 90

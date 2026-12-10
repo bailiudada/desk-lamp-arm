@@ -199,5 +199,43 @@ class TestReconnect(unittest.TestCase):
         self.assertEqual(t._backoff[min(t._step, len(t._backoff) - 1)], 4)
 
 
+class TestDeskFrame(unittest.TestCase):
+    """桌面系 → 固件系的竖直偏移（见 docs/坐标系规范.md）。
+
+    锁住一件事：上层永远只谈"离桌面多高"，减 h 的动作只在 DeviceLink.pose 里发生一次。
+    """
+
+    def test_default_no_offset_keeps_old_behaviour(self):
+        # desk_height_cm 缺省为 0，老调用方的语义不变（测试用的都是固件系坐标）
+        t = FakeTransport({"pose 20.0 0.0 9.0 -40.0 1500": ["OK pose"]})
+        link = DeviceLink(t)
+        link.pose(20, 0, 9, -40)
+        self.assertTrue(link.last_ok)
+        self.assertEqual(t.sent, ["pose 20.0 0.0 9.0 -40.0 1500"])
+
+    def test_desk_z_is_shifted_by_height(self):
+        # 桌面上一点（z=0）在固件系是 -12.5；上位机的这层换算不许漏
+        t = FakeTransport({"pose 20.0 0.0 -12.5 -40.0 1500": ["OK pose"]})
+        link = DeviceLink(t, desk_height_cm=12.5)
+        link.pose(20, 0, 0, -40)
+        self.assertTrue(link.last_ok)
+        self.assertEqual(t.sent[-1], "pose 20.0 0.0 -12.5 -40.0 1500")
+
+    def test_bounds_are_in_desk_frame(self):
+        # 上限 20 是"桌面以上 20cm"：25 拒；桌面 0 必须放行，不能被 z 下限吃掉
+        t = FakeTransport()
+        link = DeviceLink(t, bounds={"z": [-2, 20]}, desk_height_cm=12.5)
+        with self.assertRaises(ValueError):
+            link.pose(20, 0, 25, -40)
+        self.assertEqual(t.sent, [])
+        link.pose(20, 0, 0, -40)
+        self.assertEqual(len(t.sent), 1)
+
+    def test_height_round_trip(self):
+        from lamp_host.world import to_desk_z, to_firmware_z
+        self.assertAlmostEqual(to_firmware_z(0, 12.5), -12.5)
+        self.assertAlmostEqual(to_desk_z(-12.5, 12.5), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

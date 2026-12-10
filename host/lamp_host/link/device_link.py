@@ -215,10 +215,16 @@ class DeviceLink:
     """下行命令的唯一入口。"""
 
     def __init__(self, transport: Transport, bounds: dict | None = None,
-                 cmd_timeout: float = 5.0):
+                 cmd_timeout: float = 5.0, desk_height_cm: float = 0.0):
+        """``desk_height_cm`` 是桌面系→固件系的竖直偏移 h（见 ``lamp_host.world``）。
+
+        默认 0 表示调用方传入的已经是固件系坐标（旧行为）。runtime 会传实测值，
+        上层（视觉、大模型、面板）因此只谈"桌面系"，灯头才不会整体低一个 h。
+        """
         self._t = transport
         self._bounds = bounds or {}
         self.cmd_timeout = float(cmd_timeout)
+        self.desk_height_cm = float(desk_height_cm)
         self._subs: list[Callable[[Event], None]] = []
         self.last_ok = False
         self._reply_lock = Lock()
@@ -278,11 +284,18 @@ class DeviceLink:
 
     # ---------------- 下行 ----------------
     def pose(self, x: float, y: float, z: float, pitch: float, ms: int = 1500) -> list[str]:
+        """``z`` 是**桌面系**高度（0 = 桌面）。
+
+        越界检查也在桌面系做——``safety.pose_bounds`` 整块都用桌面系表达，
+        这样"最低允许桌面下 2cm"这种话能直接写进配置，不用跟着 h 改。
+        检查完再减 h 换成固件系下发；顺序反了会把桌面上所有点都判成越界。
+        """
         self._check("x", x)
         self._check("y", y)
         self._check("z", z)
         self._check("pitch", pitch)
-        return self._cmd(f"pose {x:.1f} {y:.1f} {z:.1f} {pitch:.1f} {ms}")
+        z_fw = z - self.desk_height_cm
+        return self._cmd(f"pose {x:.1f} {y:.1f} {z_fw:.1f} {pitch:.1f} {ms}")
 
     def joint(self, base: float, shoulder: float, elbow: float, wrist: float,
               ms: int = 1500) -> list[str]:

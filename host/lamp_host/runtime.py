@@ -39,6 +39,7 @@ from .voice.audio import build_audio_source
 from .voice.nls import NlsClient
 from .voice.paraformer import NoSpeech, VoiceConnectionTimeout, configuration as paraformer_config, recognize
 from .voice.pipeline import VoicePipeline
+from .world import desk_height_cm as _desk_height_cm, to_desk_z
 
 # 需要真正下发到 ESP32 的工具。其余（vision.* / memory.*）在本地就解决了。
 _DEVICE_TOOLS = {"arm.point_at", "arm.action", "arm.home", "light.set", "light.preset"}
@@ -54,6 +55,8 @@ class Runtime:
         self._utter_lock = threading.Lock()
 
         dev = cfg.get("device", {})
+        # 桌面系→固件系的竖直偏移。视觉给出的 z 是"离桌面多高"，固件的 z 以肩轴为零点。
+        self.desk_h = _desk_height_cm(cfg)
         self.link: DeviceLink | None = None
         if connect_device:
             # 用可重连传输：ESP32 没上电时也允许上位机启动，控制功能稍后自愈
@@ -63,6 +66,7 @@ class Runtime:
                     dev.get("connect_timeout_s", 3.0), dev.get("reconnect_backoff")),
                 bounds=cfg.get("safety", {}).get("pose_bounds"),
                 cmd_timeout=dev.get("cmd_timeout_s", 5.0),
+                desk_height_cm=self.desk_h,
             )
             self.link.subscribe(self._on_device_event)
 
@@ -115,8 +119,16 @@ class Runtime:
     # ---------------- 设备事件 → 世界状态 ----------------
     def _on_device_event(self, ev: DevEvent) -> None:
         # 事件既进上下文（模型下一轮要知道刚才发生了什么），也进面板（S04）
-        self.ctx.note_event(ev.name, ev.args)
-        print(f"[evt] {ev.name} {ev.args}")
+        args = list(ev.args or [])
+        if ev.name == "arm.arrived" and len(args) >= 4:
+            # 固件报的是自己的坐标系（z 以肩轴为零点），进上下文前统一换成桌面系，
+            # 否则模型会看到"灯头在 z=-12"，而物品在 z=+9，两个数没法比较。
+            try:
+                args[2] = "%.1f" % to_desk_z(float(args[2]), self.desk_h)
+            except (TypeError, ValueError):
+                pass
+        self.ctx.note_event(ev.name, args)
+        print(f"[evt] {ev.name} {args}")
 
     # ---------------- 工具落地 ----------------
     def _find_object(self, name: str) -> dict | None:
