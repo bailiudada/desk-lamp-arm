@@ -57,5 +57,47 @@ class TestPointAt(unittest.TestCase):
         self.assertEqual(self.rt.link.calls, [(10, 2, 8, -40)])
 
 
+class TestVisionHonesty(unittest.TestCase):
+    """视觉没接进来时，报错必须说"未接入"，不能说"没看到"。
+
+    这两句对模型的效果完全不同：说"没看到"，模型会如实转述成"桌上没有杯子"——
+    而杯子就在桌上，只是视觉没接线。日志里那句报错看着还挺合理，最难查。
+    """
+
+    def setUp(self):
+        self.rt = Runtime({}, with_panel=False, connect_device=False)
+        self.rt.link = FakeLink()
+
+    def test_find_reports_not_connected_before_any_push(self):
+        ok, detail = self.rt._dispatch("vision.find", {"item": "杯子"})
+        self.assertFalse(ok)
+        self.assertIn("未接入", detail)
+        self.assertNotIn("没有 杯子", detail)
+
+    def test_find_says_missing_when_scene_is_really_empty(self):
+        self.rt.ctx.set_objects([])
+        ok, detail = self.rt._dispatch("vision.find", {"item": "杯子"})
+        self.assertFalse(ok)
+        self.assertIn("没有 杯子", detail)
+
+    def test_find_returns_coordinates_when_vision_has_data(self):
+        self.rt.ctx.set_objects([{"name": "杯子", "x": 22.0, "y": -8.0, "z": 6.0}])
+        ok, detail = self.rt._dispatch("vision.find", {"item": "杯子"})
+        self.assertTrue(ok)
+        self.assertIn("(22, -8, 6)", detail)
+
+    def test_point_at_by_name_refuses_without_vision(self):
+        ok, detail = self.rt._dispatch("arm.point_at", {"target": "杯子"})
+        self.assertFalse(ok)
+        self.assertIn("未接入", detail)
+        self.assertEqual(self.rt.link.calls, [])      # 关键：不许瞎动
+
+    def test_point_at_by_name_uses_scene_coordinates(self):
+        self.rt.ctx.set_objects([{"name": "杯子", "x": 22.0, "y": -8.0, "z": 6.0}])
+        ok, _ = self.rt._dispatch("arm.point_at", {"target": "杯子"})
+        self.assertTrue(ok)
+        self.assertEqual(self.rt.link.calls, [(22.0, -8.0, 6.0, -40)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -142,9 +142,17 @@ class Runtime:
     def _dispatch(self, name: str, a: dict) -> tuple[bool, str]:
         """返回 (成功与否, 一句话结果)。结果会回填进上下文给模型看。"""
         if name == "vision.find":
-            hit = self._find_object(a.get("item", ""))
+            item = a.get("item", "")
+            # 「没接线」和「没看到」必须分开报。混成一句的话，模型会照实转述成
+            # "桌上没有杯子"——而杯子就在桌上，只是视觉没接进主循环。日志里
+            # 那句 "✗ vision.find: 画面里没有 杯子" 看着完全合理，最难查。
+            if not self.ctx.vision_ready:
+                return False, "视觉未接入，无法查询物品位置（不是没看到，是没接线）"
+            hit = self._find_object(item)
             if not hit:
-                return False, f"画面里没有 {a.get('item', '')}"
+                return False, f"画面里没有 {item}"
+            if hit.get("x") is None or hit.get("valid") is False:
+                return False, f"看到 {item} 了，但点云不足，算不出坐标"
             return True, "在 (%.0f, %.0f, %.0f)" % (hit.get("x", 0), hit.get("y", 0),
                                                     hit.get("z", 0))
 
@@ -166,6 +174,8 @@ class Runtime:
             target = a.get("target")
             axes = ("x", "y", "z")
             if not any(axis in a for axis in axes) and target:
+                if not self.ctx.vision_ready:
+                    return False, "视觉未接入，无法按物品名定位；请给完整的 x、y、z 坐标"
                 hit = self._find_object(target)
                 if not hit:
                     return False, f"没看到 {target}，先让视觉找一下"
