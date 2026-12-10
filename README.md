@@ -1,4 +1,4 @@
-﻿# 机械臂台灯 — 软件框架
+# 机械臂台灯 — 软件框架
 
 [![CI](https://github.com/bailiudada/desk-lamp-arm/actions/workflows/ci.yml/badge.svg)](https://github.com/bailiudada/desk-lamp-arm/actions/workflows/ci.yml)
 
@@ -27,7 +27,7 @@
 ├── .gitattributes             换行符统一（源码 LF，Windows 脚本 CRLF）
 ├── .gitignore                 排除 .pio / __pycache__ / key / zip
 ├── .github/
-│   ├── workflows/ci.yml       推上来就跑三方单测（host 70 + panel 32 + firmware 28）
+│   ├── workflows/ci.yml       推上来就跑单测（host 167 + firmware 28）
 │   └── CODEOWNERS             目录归属，PR 自动找对应的人 review
 ├── .githooks/pre-commit       提交前：扫 key + 跑相关单测
 ├── esp32/                     ESP32 固件工程（完整 PlatformIO 项目，可直接 pio run）
@@ -46,13 +46,13 @@
 │   ├── lamp_host/
 │   │   ├── config/            配置唯一读取处
 │   │   ├── video/source.py    单路 RTSP 解码，多消费者
-│   │   ├── vision/base.py     检测协议 + 驼背判定（S02 填模型）
+│   │   ├── vision/            检测 + COCO-17 骨架 + 驼背 + 跟踪，demo 输出 JSON
 │   │   ├── voice/             audio.py 音频源 / nls.py 云端接口 / pipeline.py 闭环
 │   │   ├── link/device_link.py 唯一下行入口 + 断线重连
 │   │   ├── brain/             context.py 上下文 / llm.py HTTP 接口 / brain.py 契约
 │   │   ├── panel/             S04 Web 调试面板（FastAPI + WebSocket + MJPEG）
 │   │   └── runtime.py         组合根
-│   ├── tests/                 106 条基础 + 38 条面板单测（不需要硬件/key/外网）
+│   ├── tests/                 167 条单测（含视觉 37、面板 38；不需要硬件/key/外网）
 │   └── requirements.txt
 ├── tools/                     运维与调试工具（不参与运行时）
 │   ├── README.md              ← 工具索引
@@ -80,7 +80,7 @@
 
 ```mermaid
 flowchart LR
-    CAM["网络摄像头<br/>192.168.1.10<br/>RTSP 主/子码流"]
+    CAM["USB 深度摄像头<br/>Orbbec ASTRA PRO<br/>RGB + 结构光深度"]
     MIC["USB 麦克风<br/>（主）"]
     CAMAU["摄像头 PCMA 音轨<br/>（兜底）"]
 
@@ -107,7 +107,7 @@ flowchart LR
     SERVO["5× 总线舵机<br/>ID 2..6 · 115200"]
     LED["调光模块<br/>亮度 / 色温"]
 
-    CAM -->|RTSP/TCP| VID
+    CAM -->|USB| VID
     MIC --> AUD
     CAMAU --> AUD
     VID --> VIS
@@ -147,17 +147,16 @@ flowchart LR
 | ESP32 → 上位机（事件上报） | ✅ 已实现 | `EVT arm.arrived / arm.done / hunch / mode / fault / net`，只在变化时发 |
 | 灯光控制 | ✅ 已实现 | 渐变/呼吸/闪烁 + 5 组预设，调光模块协议待实测 |
 | 配置与持久化 | ✅ 已实现 | NVS 存 L4 杆长、关节 trim、默认灯态、WiFi 凭据 |
-| 视频 → 视觉（看懂画面） | ⚠️ 骨架 | `vision/base.py`：`Detector` 协议、`NullDetector`、**驼背判定 `HunchMonitor`（已实现+单测）**、像素→桌面坐标。YOLO/MediaPipe 模型待 S02 |
+| 视频 → 视觉（看懂画面） | 🟡 代码就绪 | `vision/base.py` 有 `Detector` 协议、`HunchMonitor`、像素→桌面坐标；`vision/yolo.py` + `posture.py` + `track.py` + `engine.py` + `demo.py` 已实现「YOLO11 检测 + COCO-17 骨架 + 驼背 + 稳定 id → 一段 JSON」，PC 摄像头 demo 可跑；深度相机到货后补 3D、归属与跟随 |
 | 上下文 + 决策（记住、判断、调工具） | ✅ 可用 | `brain/context.py` 世界状态由 EVT 刷新、按轮裁剪、工具结果回填；`brain/llm.py` **直接打 OpenAI 兼容 HTTP 接口**，含重试/用量/降级。**无 key 未实测** |
 | 语音（听懂人话） | ✅ 接口就绪 | `voice/nls.py` 三个真 HTTP 接口（CreateToken 签名 / 一句话识别 / 语音合成）；`voice/pipeline.py` 能量 VAD 断句 → ASR → 决策 → TTS 闭环。**无 key 未实测** |
-| 面板 | ✅ S04 已实现 | `panel/`：实时画面 + 检测框/骨架、灯光/位姿/动作控制、集中日志；144 条单测 |
+| 面板 | ✅ S04 已实现 | `panel/`：实时画面 + 检测框/骨架、灯光/位姿/动作控制、集中日志；38 条单测 |
 
-一句话：**"拉流 → 决策 → 下发 → 舵机动 → 事件回传"的管道已经铺好并且逐段可测，面板也已落地；
-剩下的是视觉模型、真实云端 key 和真机联调。**
-`runtime.py` 主循环里留了 `TODO(S02)` 检测挂载点，S04 面板已经挂上，S02 拿模型即可。
+一句话：**"拉流 → 视觉 JSON → 决策 → 下发 → 舵机动 → 事件回传"的管道已逐段可测，面板也已落地；缺的是真实云端 key、深度相机到货后的 3D/归属，以及真机联调。**
+`runtime.py` 主循环里留了 `TODO(S02)` 挂载点，S04 面板已经挂上，S02 检测/骨架已实现，只是还没接进主循环。
 
-测试：`python -m unittest discover -s tests` → **144 条全绿**（106 基础 + 38 面板），覆盖上下文、云端 HTTP（本地 mock 服务端真实发请求）、
-链路协议、断线重连、驼背判定、面板接口与渲染。全部不需要硬件、不需要 key、不需要外网。
+测试：`python -m unittest discover -s tests` → **167 条全绿**（92 基础 + 38 面板 + 37 视觉），覆盖上下文、云端 HTTP（本地 mock 服务端真实发请求）、
+链路协议、断线重连、驼背判定与视觉解析、面板接口与渲染。全部不需要硬件、不需要 key、不需要外网。
 
 固件侧验证情况：`pio run -e esp32dev` 通过（Flash 76.6% / RAM 15.7%），`pio test -e native` 28/28 全绿；
 **尚未烧录验证**（烧录时 COM10 被串口助手占用）。烧录后 `ver` 应回 `LampArm fw 0.4.0` + `OK ver`。
@@ -209,7 +208,7 @@ python -m lamp_host.runtime --no-panel
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印喂给模型的消息
-python -m unittest discover -s tests -v                       # 144 条单测全绿
+python -m unittest discover -s tests -v                       # 167 条单测全绿
 ```
 
 `--real-brain` 走百炼 `qwen-plus`，需要 `DASHSCOPE_API_KEY`；没有 key 会自动降级到 `StubBrain`，
@@ -226,20 +225,19 @@ device:
   host: 192.168.1.23      # 固件 0.4.0 起也可以写 lamp.local
   port: 8266
 camera:
+  # 旧网络摄像头已退役；新相机走 USB（UVC RGB + Orbbec 结构光深度），到货后改这里
+  uvc_index: 0
   stream_vision: "rtsp://192.168.1.10:554/user=admin&password=&channel=1&stream=1.sdp?"
 ```
 
 ### 4.3 摄像头
 
-固定 IP `192.168.1.10`，**走网线**（无线驱动不加载，已放弃）。PC 侧用 USB 网卡配 `192.168.1.100/24`。
+现用 **Orbbec ASTRA PRO**（USB 2.0 深度相机：RGB 1280×1024@30，结构光深度 0.6–8m、1m 处 ±3mm、640×480@30），
+三脚架固定在桌面外，不装在机械臂上；**安装位置与标定待定**。
 
-```bash
-python tools/camera/scan_camera.py          # 扫网段找设备
-python tools/camera/probe_rtsp.py           # 验证 RTSP 通不通、看分辨率帧率
-python tools/camera/cam_fix.py              # 调帧率/码率/锐度
-```
-
-主码流 1920×1080@25 给面板，子码流 640×360 给视觉——省 CPU 且够用。
+- 到货前：已加 `UvcSource`，用 **PC 自带摄像头** 跑 `python -m lamp_host.vision.demo`（检测 + 骨架 + 驼背 + JSON）
+- 到货后：RGB 走 UVC，深度走 Orbbec SDK（资料随相机补充），再做 RGB-D 对齐和真实三维坐标
+- 旧雄迈 XM530 网络摄像头方案**已退役**，`tools/camera/` 仅作历史存档
 
 ---
 
@@ -291,7 +289,7 @@ EVT arm.done nod
 | 编号 | 负责人 | 内容 | 状态 |
 |---|---|---|---|
 | S01 | 孙朝源 | 固件控制框架：EVT 上报、OK 哨兵、mDNS、运动学与限位 | ✅ 已完成（待烧录验证） |
-| S02 | 李泫铭 | 视觉：YOLO 物体检测 + MediaPipe 驼背识别，产出事件 | 待开工 |
+| S02 | 李泫铭 | 视觉：YOLO11 检测 + COCO-17 骨架/驼背 + JSON，产出事件 | 进行中 |
 | S03 | 李明轩 | 语音：阿里云 ASR/TTS + 百炼 `qwen-plus` 工具调用 | 待开工 |
 | S04 | 杨瑞 | 上位机 Web 调试面板（FastAPI + WebSocket + MJPEG） | ✅ 已完成 |
 | H01–H05 | 李泫铭 / 孙朝源 / 李明轩 / 陶吴辰 | 结构件、灯罩、L4 标定、接线与整机装配 | 进行中 |
@@ -323,7 +321,7 @@ EVT arm.done nod
 
 | # | 缺什么 | 归谁 | 说明 |
 |---|---|---|---|
-| 1 | **视觉模型没接** | S02 | `vision/base.py` 只给了协议和驼背判定。`Detector.detect()` 要 S02 用 YOLO 填，姿态角要 MediaPipe 出，否则灯不会跟着人/物动 |
+| 1 | **视觉还没真机验证** | S02 | `vision/` 已实现检测 + 骨架 + 驼背 + 跟踪与 JSON，PC 摄像头 demo 可跑；深度相机到货后才补 3D/归属/跟随，`runtime.py` 尚未接引擎 |
 | 2 | **所有云端 key 未实测** | S03 / 全组 | LLM、ASR、TTS 的代码是照官方文档写的，请求格式已用 mock 服务端验证，但**没有真 key 跑通过**。填 key 后第一件事是各跑一次 |
 | 3 | **固件未烧录验证** | S01 | 编译通过、单测 28/28，但 COM10 被串口助手占用，没实际烧过。烧完先敲 `ver` 看有没有 `OK ver` |
 | 4 | **L4 未重测** | H05 | 现在还是夹爪尖端的 17.70cm。灯罩装好后必须重测 + `cfg l4` + `cfg save`，否则逆解给出"数学成立、机械够不着"的解 |
