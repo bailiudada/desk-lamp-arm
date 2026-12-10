@@ -1,0 +1,9 @@
+{
+  "python.testing.unittestEnabled": true,
+  "python.testing.pytestEnabled": false,
+  "python.testing.cwd": "${workspaceFolder}/host",
+  "python.testing.unittestArgs": ["-v", "-s", "./tests", "-p", "test*.py"],
+  "python.analysis.extraPaths": ["./host"],
+  "python.terminal.activateEnvironment": false,
+  "files.encoding": "utf8"
+}

@@ -12,6 +12,15 @@ device:
   reconnect_backoff: [1, 2, 4, 8, 10]
 
 camera:
+  # 现阶段（相机未到）：PC 自带摄像头走 UVC，视觉 demo 直接读这里。
+  # 新硬件 = Orbbec ASTRA PRO：RGB 走 UVC（同样用 uvc_*），深度走 Orbbec SDK，
+  # 到货后在这里加 depth 配置（设备序列号、对齐模式、深度单位）。
+  uvc_index: 0
+  uvc_width: 640
+  uvc_height: 480
+  uvc_fps: 30
+  uvc_mjpg: true
+  # 旧网络摄像头（雄迈 XM530）已退役，下面的 RTSP 只保留给回退/历史演示。
   # 子码流给视觉（640x360，够用且省 CPU），主码流给面板看清楚
   stream_vision: "rtsp://192.168.1.10:554/user=admin&password=&channel=1&stream=1.sdp?"
   stream_panel:  "rtsp://192.168.1.10:554/user=admin&password=&channel=1&stream=0.sdp?"
@@ -80,11 +89,21 @@ panel:
   event_limit: 800
 
 vision:
-  detector: yolov8n.pt
-  conf: 0.35
-  posture_backend: mediapipe
-  hunch_angle_deg: 25   # 颈部前倾超过这个角度判为驼背
-  hunch_hold_s: 3.0     # 持续多久才触发（防抖）
+  # 检测 + 骨架 + 驼背。权重首次运行自动下载（几 MB），离线环境需提前放进 host/
+  detector: yolo11n.pt          # 物品检测；yolo11s.pt 更准但慢一点
+  pose_model: yolo11n-pose.pt   # COCO-17 骨架，直接对面板 pose.landmarks
+  device: auto                  # auto = 有 CUDA 用 GPU；也可写 cpu / 0
+  imgsz: 640
+  conf: 0.35                    # 物品检测置信度
+  pose_conf: 0.30               # 人的检测置信度
+  name_zh: true                 # COCO 类名翻中文（杯子/键盘/笔记本…）
+  include_person: false         # 人归 pose 管，不混进物品列表
+  desk_span_cm: 40              # pixel_to_desk 的桌面纵深（标定前近似）
+  desk_near_cm: 5               # 画面下沿对应的最近距离
+  hunch_angle_deg: 25           # 髋→肩前倾角超过这个判为驼背
+  hunch_hold_s: 3.0             # 持续多久才提醒（防抖）
+  hunch_cooldown_s: 30.0        # 提醒后多久不再重复
+  track_iou: 0.3                # 物品 id 跟踪的 IoU 匹配阈值
 
 safety:
   # 越界直接拒绝下发，不让 LLM 把臂甩出去
