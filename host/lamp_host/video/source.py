@@ -43,6 +43,13 @@ class RtspSource:
         self.url = url
         self.transport = transport
         self.reconnect_s = reconnect_s
+        # 本地视频文件（面板联调 / 无摄像头演示）不会自己按时间出帧，
+        # OpenCV 会以几百 fps 把文件读完并占满 GIL，面板线程被饿到 ~1fps。
+        # 只对非网络 URL 按源帧率节流；RTSP 的 read 本身就是实时的，不要动。
+        low = (url or "").lower()
+        self._is_file = bool(low) and not low.startswith(
+            ("rtsp://", "http://", "https://", "udp://", "rtmp://"))
+        self._frame_interval = 0.0
         self._want = (width, height)
         self._cap = None
         self._thread: threading.Thread | None = None
@@ -90,7 +97,9 @@ class RtspSource:
                 h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
                 fps = float(self._cap.get(cv2.CAP_PROP_FPS)) or 0.0
                 self._meta.update(width=w, height=h, fps=fps)
+                self._frame_interval = (1.0 / fps) if (self._is_file and fps > 0) else 0.0
 
+            started = time.monotonic()
             ok, img = self._cap.read()
             if not ok or img is None:
                 self._release()
@@ -106,6 +115,11 @@ class RtspSource:
                     cb(fr)
                 except Exception:
                     pass
+
+            if self._frame_interval:
+                wait = self._frame_interval - (time.monotonic() - started)
+                if wait > 0:
+                    self._stop.wait(wait)
 
     # ---------------- 对外 ----------------
     def read(self, timeout: float = 0.0) -> Frame | None:

@@ -1,4 +1,4 @@
-# lamp-host — 机械臂台灯上位机
+﻿# lamp-host — 机械臂台灯上位机
 
 PC 侧运行时。ESP32 固件工程与本目录同级（交付包里叫 `esp32/`，工作副本里是 `firmware/`，指向 `D:\Embedded\lianghua` 的目录联接）。
 
@@ -20,7 +20,7 @@ lamp_host/
 ├── voice/     I4 音频源（USB 麦主 / 摄像头 PCMA 音轨兜底）+ NLS 与百炼 Paraformer
 ├── link/      I2 调控：文本行协议，所有下行命令的唯一入口，含越界拦截
 ├── brain/     I3 认知层：context.py 管上下文、llm.py 接百炼、brain.py 定契约与工具表
-├── panel/     S03 本机 USB 联合控制台 + S04 网络面板约定
+├── panel/     S03 本机 USB 联合控制台 + S04 网络调试面板（FastAPI + WebSocket + MJPEG）
 └── runtime.py 组合根，一条命令拉起全部
 ```
 
@@ -37,13 +37,14 @@ lamp_host/
 | 上下文 | `brain/context.py` | ✅ 可用。世界状态由 `EVT` 刷新、按轮裁剪、工具结果回填、记忆 KV |
 | 决策 | `brain/llm.py` | ✅ **真 HTTP 接口**（OpenAI 兼容 `/chat/completions`），含重试、用量统计、`FallbackBrain` 降级。百炼工具调用联调见下文 |
 | 视觉 | `vision/base.py` | ⚠️ 骨架。`Detector` 协议 + `NullDetector` + **驼背判定 `HunchMonitor`（已测）** + 像素映射。YOLO/MediaPipe 待 S02 |
-| 面板 | `panel/` | ✅ S03 本机 USB 联合控制台可用，S04 网络面板待接入 |
+| 面板 | `panel/` | ✅ S03 本机 USB 联合控制台 + S04 网络调试面板（画面/检测框/骨架、灯光/位姿/动作、集中日志，38 条单测） |
 
 也就是说：**「摄像头 → 上位机 → ESP32 → 舵机」这条通路已经通了，「看懂了做什么决定」这层上下文与决策已就位，
-缺的是视觉模型（S02）和面板（S04）两块的具体实现。**
+缺的是视觉模型（S02）和真实云端 key 的现场验证；面板（S04）已经可以独立演示。**
 
 测试：`python -X utf8 -m unittest discover -s tests`，覆盖上下文、云端 HTTP（mock 服务端）、
-链路协议、断线重连、驼背判定，以及 S03 USB 控灯、控臂和联合控制台。测试不依赖硬件、密钥或外网。
+链路协议、断线重连、驼背判定、S03 USB 控灯/控臂/联合控制台，以及 S04 面板接口与渲染。
+全部测试不需要硬件、不需要 key、不需要外网。
 
 ## 上下文层怎么工作
 
@@ -60,7 +61,7 @@ note_utterance → snapshot → brain.handle → execute → note_action → not
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印组装好的 messages
-python -m unittest discover -s tests -v                       # 23 条上下文单测
+python -m unittest discover -s tests -v                       # 144 条单测（含 38 条面板）
 ```
 
 有 key 想试真模型：`set DASHSCOPE_API_KEY=sk-xxx` 然后加 `--real-brain`。
@@ -71,10 +72,25 @@ python -m unittest discover -s tests -v                       # 23 条上下文�
 ```bash
 pip install -r requirements.txt
 python -m lamp_host.runtime --no-panel        # 只跑链路，不启面板
-python -m lamp_host.runtime                   # 面板未实现时等同 --no-panel
+python -m lamp_host.runtime                   # 起链路 + 调试面板，浏览器开 :8080
 ```
 
-依赖：`opencv-python`、`numpy`、`pyyaml`；语音另需 `sounddevice`，摄像头音轨兜底需要系统里有 `ffmpeg`。
+面板默认 `http://127.0.0.1:8080`（`settings.yaml` 的 `panel` 段可改端口）。
+它和视觉共用 `rt.video`，**不会另开 RTSP**；推流默认 10fps / JPEG 70 / 最宽 960。
+
+没有机械臂也能把面板完整跑起来：
+
+```bash
+python -m lamp_host.panel.fake_device                 # 终端 A：假 ESP32（仅联调）
+python -m lamp_host.runtime --cfg config/settings.demo.yaml   # 终端 B：面板连假设备，端口 8090
+python -m lamp_host.panel.demo_feed --url http://127.0.0.1:8090   # 终端 C：模拟检测框/骨架
+```
+
+浏览器打开 `http://127.0.0.1:8090`。`settings.demo.yaml` 把设备指向本机、摄像头留空，
+不会碰真实的 ESP32 / 摄像头；真机演示仍用 `settings.yaml`。
+
+依赖：`opencv-python`、`numpy`、`pyyaml`；面板另需 `fastapi`、`uvicorn`、`websockets`、`Pillow`；
+语音另需 `sounddevice`，摄像头音轨兜底需要系统里有 `ffmpeg`。
 
 `StubBrain` 让链路在没接云端时也能跑通，S03 之前所有人都用它联调。
 
@@ -84,7 +100,7 @@ python -m lamp_host.runtime                   # 面板未实现时等同 --no-pa
 |---|---|---|
 | ESP32 | `192.168.1.23:8266` 或 `lamp.local:8266` | 当 STA 连实验室路由「玖号公寓」，DHCP 拿地址；固件 0.4.0 起注册 mDNS |
 | 摄像头 | `192.168.1.10:554` | **走网线**。PC 用 USB 网卡，同网段 `192.168.1.100/24` |
-| 面板 | `0.0.0.0:8080` | 浏览器打开（待 S04） |
+| 面板 | `0.0.0.0:8080` | 本机开 `http://127.0.0.1:8080`；局域网看改 `panel.host` 并注意无鉴权 |
 
 ESP32 **必须当 STA 连路由，不能自己开热点**——PC 只有一个无线网卡，连了 ESP32 热点就同时失去外网，阿里云的 ASR/LLM/TTS 全废。AP 模式只做离线兜底。
 
@@ -144,7 +160,7 @@ python -m lamp_host.runtime --say "把灯调暖一点" --offline --real-brain
 - **S01 孙朝源**：固件侧已完成（`EVT` 上报 + `OK` 哨兵 + mDNS）。剩余：灯罩装好后重测 L4 并 `cfg l4` + `cfg save`
 - **S02 李泫铭**：`vision/` 填 YOLO 检测 + MediaPipe 姿态，驼背持续 3s 走 `link.event("hunch")`，物体坐标走 `link.event("object", x, y, z)`
 - **S03 李明轩**：百炼实时语音、USB 控灯与控臂、模型工具调用已联调，后续接入整机链路
-- **S04 杨瑞**：`panel/` 用 FastAPI + WebSocket 订阅 `video` 和 `link`，浏览器看画面 + 敲命令 + 看事件流
+- **S04 杨瑞**：✅ 网络调试面板已完成（`panel/app.py` + `static/`），浏览器看画面/检测框/骨架、调灯光/位姿/动作、看事件流；S03 的 USB 联合控制台保留在 `panel/__main__.py` / `joint.py` / `ui/`
 
 ## S03 本轮演示
 
