@@ -214,17 +214,17 @@ class TestDeskFrame(unittest.TestCase):
         self.assertEqual(t.sent, ["pose 20.0 0.0 9.0 -40.0 1500"])
 
     def test_desk_z_is_shifted_by_height(self):
-        # 桌面上一点（z=0）在固件系是 -12.5；上位机的这层换算不许漏
-        t = FakeTransport({"pose 20.0 0.0 -12.5 -40.0 1500": ["OK pose"]})
-        link = DeviceLink(t, desk_height_cm=12.5)
+        # 桌面上一点（z=0）在固件系是 -h；上位机的这层换算不许漏
+        t = FakeTransport({"pose 20.0 0.0 -12.0 -40.0 1500": ["OK pose"]})
+        link = DeviceLink(t, desk_height_cm=12.0)
         link.pose(20, 0, 0, -40)
         self.assertTrue(link.last_ok)
-        self.assertEqual(t.sent[-1], "pose 20.0 0.0 -12.5 -40.0 1500")
+        self.assertEqual(t.sent[-1], "pose 20.0 0.0 -12.0 -40.0 1500")
 
     def test_bounds_are_in_desk_frame(self):
         # 上限 20 是"桌面以上 20cm"：25 拒；桌面 0 必须放行，不能被 z 下限吃掉
         t = FakeTransport()
-        link = DeviceLink(t, bounds={"z": [-2, 20]}, desk_height_cm=12.5)
+        link = DeviceLink(t, bounds={"z": [-2, 20]}, desk_height_cm=12.0)
         with self.assertRaises(ValueError):
             link.pose(20, 0, 25, -40)
         self.assertEqual(t.sent, [])
@@ -233,8 +233,25 @@ class TestDeskFrame(unittest.TestCase):
 
     def test_height_round_trip(self):
         from lamp_host.world import to_desk_z, to_firmware_z
-        self.assertAlmostEqual(to_firmware_z(0, 12.5), -12.5)
-        self.assertAlmostEqual(to_desk_z(-12.5, 12.5), 0.0)
+        self.assertAlmostEqual(to_firmware_z(0, 12.0), -12.0)
+        self.assertAlmostEqual(to_desk_z(-12.0, 12.0), 0.0)
+
+    def test_height_read_from_config(self):
+        from lamp_host.world import desk_height_cm
+        self.assertAlmostEqual(desk_height_cm({"world": {"desk_height_cm": 12.0}}), 12.0)
+
+    def test_height_falls_back_when_missing_or_illegal(self):
+        # 配置缺段、值缺失、值非正，都必须回落到实测兜底值，不能让主循环崩
+        from lamp_host.world import DEFAULT_DESK_HEIGHT_CM, desk_height_cm
+        self.assertAlmostEqual(desk_height_cm({}), DEFAULT_DESK_HEIGHT_CM)
+        self.assertAlmostEqual(desk_height_cm({"world": {}}), DEFAULT_DESK_HEIGHT_CM)
+        self.assertAlmostEqual(desk_height_cm({"world": {"desk_height_cm": 0}}),
+                               DEFAULT_DESK_HEIGHT_CM)
+
+    def test_default_is_the_measured_value(self):
+        # 12.0 是 2026-12-10 卷尺手测值（±0.5cm，非精密）；换底座/加垫片要连同这条一起改
+        from lamp_host.world import DEFAULT_DESK_HEIGHT_CM
+        self.assertAlmostEqual(DEFAULT_DESK_HEIGHT_CM, 12.0)
 
 
 if __name__ == "__main__":
