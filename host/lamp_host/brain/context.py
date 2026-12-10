@@ -55,6 +55,9 @@ class WorldState:
     mode: str = "idle"                 # manual / idle / follow / alert / talk
     posture: str = "unknown"           # upright / hunch / away / unknown
     objects: list[dict] = field(default_factory=list)   # [{"name","x","y","z","conf"}]
+    # 视觉最后一次推结果的时间戳。None = 视觉从未接入（不是"桌面上没东西"）。
+    # 这两件事必须分开：否则模型会把"没接线"说成"没看到"，而且日志看着完全合理。
+    vision_ts: float | None = None
     light_bri: int = 0
     light_cct: int = 50
     busy: bool = False                 # 机械臂正在执行动作
@@ -79,6 +82,9 @@ class WorldState:
                                         o.get("y", 0), o.get("z", 0))
                 for o in self.objects[:6])
             parts.append(f"桌面可见={items}")
+        elif self.vision_ts is None:
+            # 视觉没接进来。说"无"会让模型以为桌面是空的，然后对用户撒谎。
+            parts.append("桌面可见=视觉未接入（查不到任何物品坐标，别猜）")
         else:
             parts.append("桌面可见=无")
         return "；".join(parts)
@@ -113,7 +119,9 @@ def render_system_prompt(persona: str, state: WorldState,
         "2. 坐标单位是厘米，原点在底座，x 向前、y 向左、z 向上。用户明确要求指向并给出完整坐标时，调用 arm_point_at，由程序核对限位。仅查询物品位置时用 vision_find。\n"
         "3. 涉及安全（越界、会撞到人、看不懂指令）时，宁可不做，也要说清原因。\n"
         "4. 用户没让你动的时候不要主动动机械臂，只回答。\n"
-        "5. 用户要求执行动作或查询工具数据时，输出对应的工具调用。结果由上位机根据执行回执生成，调用前不要用文字宣称完成。"
+        "5. 用户要求执行动作或查询工具数据时，输出对应的工具调用。结果由上位机根据执行回执生成，调用前不要用文字宣称完成。\n"
+        "6. 工具返回失败时，把失败原因照实告诉用户（例如「视觉没接入，查不到位置」），"
+        "绝不说「好了」「已经照过去了」。宁可承认做不到，也不要编造成功。"
     )
 
     blocks.append("当前状态：" + state.to_line())
@@ -160,6 +168,12 @@ class ContextManager:
 
     def set_objects(self, objects: list[dict]) -> None:
         self.state.objects = list(objects or [])
+        self.state.vision_ts = time.time()
+
+    @property
+    def vision_ready(self) -> bool:
+        """视觉是否曾经推过结果。False 时所有查坐标的工具都该明确报"未接入"。"""
+        return self.state.vision_ts is not None
 
     def note_event(self, name: str, args: list[str] | None = None) -> None:
         """把固件 EVT 翻译成世界状态。只认认识的，其余只记 last_event。"""

@@ -32,6 +32,21 @@ class TestSystemPrompt(unittest.TestCase):
         cm.update_world(online=False)
         self.assertIn("设备=离线", cm.messages()[0]["content"])
 
+    def test_vision_not_connected_is_stated_explicitly(self):
+        """视觉从没推过结果时，不能写"桌面可见=无"——那会让模型以为桌子是空的。"""
+        cm = ContextManager()
+        self.assertFalse(cm.vision_ready)
+        text = cm.messages()[0]["content"]
+        self.assertIn("视觉未接入", text)
+        self.assertNotIn("桌面可见=无", text)
+
+    def test_empty_scene_after_push_is_plain_none(self):
+        """推过空结果才是真的"桌上没东西"，两者不能混。"""
+        cm = ContextManager()
+        cm.set_objects([])
+        self.assertTrue(cm.vision_ready)
+        self.assertIn("桌面可见=无", cm.messages()[0]["content"])
+
 
 class TestEvents(unittest.TestCase):
     def test_hunch_event_updates_posture(self):

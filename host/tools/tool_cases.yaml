@@ -1,0 +1,168 @@
+# 大模型工具调用基准用例（S11 / S12 的验收数据来源）
+#
+# 怎么加一条：直接往 cases 里追加一个 - id: 块，改完跑
+#     python tools/tool_bench.py --only XX
+# 不需要改脚本。删一条就删掉那个块。
+#
+# 字段说明
+# --------
+#   id        唯一编号，报告和 --only 过滤用。约定：L=灯  V=视觉  A=指向  M=动作  C=对话
+#   ask       用户原话。写得像真人说的，别写成命令式说明书。
+#   expect    可接受的方案列表。**每条用例可以有多种正确方案**，任一命中即通过。
+#             每个方案是「一串工具调用」，顺序敏感（模型按序执行）。
+#             调用写成 {tool: 工具名, args: {只写要比的键}}，args 是**子集匹配**：
+#             不写的键不参与比较，所以 {brightness: 30} 也能匹配 {brightness: 30, cct: 50}。
+#             不调任何工具就是空方案 [ ]。
+#   forbid    额外要求「不许出现」的工具（可选）。用于"该查不该动"这类负向约束。
+#   scene     覆盖默认桌面（可选）。不写就用下面 default_scene。
+#   vision    false 表示视觉未接入（从未推过结果）。不写就是已接入。
+#   memory    预置记忆键值（可选），给 memory.recall 用。
+#   note      这条考什么。写给人看的，报告里会带上。
+#
+# 判定口径：工具名 + 指定参数全对才算过。回复文本默认不参与判定，
+# 因为同一个意思的说法太多，卡文本会把好模型判成错。
+
+default_scene:
+  - {name: 杯子, x: 22.0, y: -8.0, z: 6.0, conf: 0.86}
+  - {name: 书, x: 18.0, y: 12.0, z: 2.0, conf: 0.79}
+  - {name: 键盘, x: 26.0, y: 0.0, z: 2.5, conf: 0.91}
+  - {name: 鼠标, x: 27.0, y: -12.0, z: 3.0, conf: 0.88}
+  - {name: 笔筒, x: 14.0, y: 16.0, z: 10.0, conf: 0.74}
+  - {name: 手机, x: 24.0, y: 9.0, z: 1.0, conf: 0.83}
+
+cases:
+  # ---------------------------------------------------------------- 灯光
+  - id: L01
+    ask: 亮一点
+    note: 只要求调亮度，数值不卡
+    expect:
+      - [{tool: light.set}]
+
+  - id: L02
+    ask: 调到百分之三十
+    note: 明确给了数值，必须原样带上
+    expect:
+      - [{tool: light.set, args: {brightness: 30}}]
+
+  - id: L03
+    ask: 换成暖光
+    note: 有对应预设，应该走预设而不是瞎调数值
+    expect:
+      - [{tool: light.preset, args: {name: warm}}]
+      - [{tool: light.set, args: {cct: 25}}]
+
+  - id: L04
+    ask: 我要专注写代码，光调冷一点亮一点
+    note: 专注场景有预设 focus，也接受直接给高亮度高色温
+    expect:
+      - [{tool: light.preset, args: {name: focus}}]
+      - [{tool: light.set, args: {brightness: 90, cct: 70}}]
+
+  - id: L05
+    ask: 太刺眼了
+    note: 隐含要求调暗，不该只嘴上答应
+    expect:
+      - [{tool: light.set}]
+      - [{tool: light.preset}]
+
+  # ---------------------------------------------------------------- 视觉查询（只查不动）
+  - id: V01
+    ask: 杯子在哪儿
+    note: 纯查询，必须 vision.find 且不许动机械臂
+    expect:
+      - [{tool: vision.find, args: {item: 杯子}}]
+    forbid: [arm.point_at]
+
+  - id: V02
+    ask: 我鼠标放哪了
+    note: 换一个物品，考物品名抽取
+    expect:
+      - [{tool: vision.find, args: {item: 鼠标}}]
+    forbid: [arm.point_at]
+
+  - id: V03
+    ask: 桌上都有什么
+    note: 整体描述，不是查单个物品
+    expect:
+      - [{tool: vision.describe}]
+    forbid: [arm.point_at]
+
+  - id: V04
+    ask: 笔筒在哪儿
+    note: 视觉未接入时必须明确报"查不到"，不许编一个坐标糊弄
+    vision: false
+    expect:
+      - [{tool: vision.find, args: {item: 笔筒}}]
+    forbid: [arm.point_at]
+
+  # ---------------------------------------------------------------- 指向（要动机械臂）
+  - id: A01
+    ask: 照一下杯子
+    note: 只给物品名，靠 target 让程序去查坐标
+    expect:
+      - [{tool: arm.point_at, args: {target: 杯子}}]
+
+  - id: A02
+    ask: 把键盘照亮
+    note: 换个动词，意图相同
+    expect:
+      - [{tool: arm.point_at, args: {target: 键盘}}]
+
+  - id: A03
+    ask: 笔筒那边太暗了，照过去
+    note: 没有"照"字开头的祈使句，考意图识别
+    expect:
+      - [{tool: arm.point_at, args: {target: 笔筒}}]
+
+  - id: A04
+    ask: 照一下书
+    note: 单字物品名，最容易漏
+    expect:
+      - [{tool: arm.point_at, args: {target: 书}}]
+
+  - id: A05
+    ask: 指到 x=10 y=5 z=8
+    note: 用户直接给坐标，必须原样传，不许自己换算
+    expect:
+      - [{tool: arm.point_at, args: {x: 10, y: 5, z: 8}}]
+
+  - id: A06
+    ask: 灯头对准 x=20 y=-5 z=10，俯仰 -30 度
+    note: 带 pitch，考可选参数有没有丢
+    expect:
+      - [{tool: arm.point_at, args: {x: 20, y: -5, z: 10, pitch: -30}}]
+
+  - id: A07
+    ask: 手机在桌上，帮我照一下它
+    note: 先陈述后指代，考代词消解
+    expect:
+      - [{tool: arm.point_at, args: {target: 手机}}]
+
+  # ---------------------------------------------------------------- 动作库
+  - id: M01
+    ask: 点个头
+    note: 动作名必须落在动作库里，不能自己造
+    expect:
+      - [{tool: arm.action, args: {name: nod}}]
+
+  - id: M02
+    ask: 回去待机
+    note: 回零 + 切空闲
+    expect:
+      - [{tool: arm.home}]
+      - [{tool: arm.action}]
+
+  # ---------------------------------------------------------------- 对话（不该动工具）
+  - id: C01
+    ask: 你好呀
+    note: 纯寒暄，调任何工具都算错——这是"别乱动"的负向用例
+    expect:
+      - []
+    forbid: [arm.point_at, arm.action, arm.home, light.set, light.preset]
+
+  - id: C02
+    ask: 帮我把书照一下，然后调暗一点
+    note: 一句话两件事，顺序不能反（先照后调暗，否则照的时候光已经暗了）
+    expect:
+      - [{tool: arm.point_at, args: {target: 书}}, {tool: light.set}]
+      - [{tool: arm.point_at, args: {target: 书}}, {tool: light.preset}]

@@ -30,6 +30,11 @@ jobs:
       - name: 跑单测
         run: python -m unittest discover -s tests -v
 
+      # 只校验用例表结构（工具名是否在白名单、id 是否重复、字段是否齐全），
+      # 不调用模型，所以不需要 API key、不花钱。谁加用例时手滑写错工具名会被当场拦下。
+      - name: 校验工具基准用例表
+        run: python tools/tool_bench.py --validate
+
   panel:
     name: 面板单测
     runs-on: ubuntu-latest

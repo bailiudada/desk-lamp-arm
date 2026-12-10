@@ -61,11 +61,30 @@ note_utterance → snapshot → brain.handle → execute → note_action → not
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印组装好的 messages
-python -m unittest discover -s tests -v                       # 144 条单测（含 38 条面板）
+python -m unittest discover -s tests -v                       # 141 条单测（含 38 条面板）
 ```
 
 有 key 想试真模型：`set DASHSCOPE_API_KEY=sk-xxx` 然后加 `--real-brain`。
 没 key、超时、限流都会抛 `BrainUnavailable`，`FallbackBrain` 捕获后只降级一次，后续直接用本地规则，不会反复打云端。
+
+## 工具调用基准（S11 正确率 / S12 token）
+
+「模型能正确调用工具」不能靠感觉验收。`tools/tool_bench.py` 读一份 YAML 用例表逐条问模型，
+比对它实际调了什么，输出两个数：**工具调用正确率** 和 **每轮 token**。
+
+```bash
+python tools/tool_bench.py --validate          # 只校验用例表，不花钱（CI 里跑的就是这条）
+python tools/tool_bench.py --all               # 跑全部 20 条，打印每条
+python tools/tool_bench.py --only A0           # 只跑 A01..A07
+python tools/tool_bench.py --json runs/bench.json
+```
+
+**加删用例只改 `tools/tool_cases.yaml`，不用动脚本。** 每条用例可以给多种正确方案（`expect` 是方案列表），
+参数按子集比较，所以 `{brightness: 30}` 也能匹配 `{brightness: 30, cct: 50}`。
+判据是「工具名 + 指定参数全对」，回复文本不参与判定——同一个意思说法太多，卡文本会把好模型判成错。
+
+`--validate` 会检查工具名是否在白名单、id 是否重复、字段是否齐全。CI 里挂了这一步，
+所以把 `arm.point_at` 手滑写成 `arm_point_at` 会被当场拦下。
 
 ## 跑起来
 
