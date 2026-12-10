@@ -15,6 +15,12 @@ venv/
 !tools/camera/logs/*.log
 host/panel/*.jpg
 
+# 视觉：YOLO 权重（首次运行自动下载）与 demo 落盘
+*.pt
+host/runs/
+runs/
+*.jsonl
+
 # 系统
 .DS_Store
 Thumbs.db
