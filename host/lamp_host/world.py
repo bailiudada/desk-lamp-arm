@@ -13,12 +13,14 @@
 其余代码只调用 ``to_firmware_z`` / ``to_desk_z``，不许自己写 ±h。
 
 ``h`` 是实测值，放在 ``settings.yaml`` 的 ``world.desk_height_cm``。
-在没测之前取默认值，宁可偏一点也要让链路跑起来——但面板上会显示"未标定"。
+2026-12-10 卷尺手测 **12.0 cm**（原占位 12.5）——**这是粗略值，估计误差 ±0.5cm**，
+肩轴中心靠肉眼定位，测不准是正常的。九点标定后若 z 残差呈系统性偏置，
+按残差均值回改这个数即可；它只平移不歪斜，不影响 x/y。
 """
 from __future__ import annotations
 
-# 占位值：底座约 9cm + 肩轴离底座顶面 3cm。实测后改 settings.yaml。
-DEFAULT_DESK_HEIGHT_CM = 12.5
+# 兜底值：settings.yaml 缺失/损坏时用 12.0（卷尺手测，±0.5cm，非精密值）。
+DEFAULT_DESK_HEIGHT_CM = 12.0
 
 FRAME_DESK = "desk"          # 对外坐标系
 FRAME_FIRMWARE = "firmware"  # 固件内部坐标系
