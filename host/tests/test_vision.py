@@ -12,9 +12,16 @@ import uuid
 from pathlib import Path
 
 from lamp_host.vision import statefile
+from lamp_host.vision.depth import (DeskCalibration, DepthFrame, Intrinsics,
+                                    camera_point, desk_point, sample_depth)
 from lamp_host.vision.scene import describe_scene, fallback_action
 from lamp_host.vision.base import (Detection, HunchMonitor, NullDetector,
                                    detections_to_ctx, pixel_to_desk)
+
+try:                                    # CI 不装 numpy，深度用例整体跳过
+    import numpy as np
+except ModuleNotFoundError:             # pragma: no cover
+    np = None
 from lamp_host.vision.posture import (estimate as posture_estimate,
                                       head_drop_ratio, torso_tilt_deg)
 from lamp_host.vision.track import BoxTracker, iou
@@ -327,6 +334,143 @@ class TestStateFile(unittest.TestCase):
             self.assertTrue(raw.endswith("\n"))
         finally:
             p.unlink(missing_ok=True)
+
+
+def _intr(fx=600.0, fy=600.0, cx=320.0, cy=240.0) -> Intrinsics:
+    return Intrinsics(fx=fx, fy=fy, cx=cx, cy=cy, width=640, height=480)
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestDepthMath(unittest.TestCase):
+    def test_sample_ignores_zero_and_far(self):
+        z = np.zeros((40, 40), dtype=np.uint16)
+        z[8:32, 8:32] = 800
+        z[12, 12] = 0            # 空洞
+        z[13, 13] = 20000        # 超量程
+        self.assertEqual(sample_depth(z, (6, 6, 34, 34)), 800.0)
+
+    def test_sample_none_when_no_valid_pixel(self):
+        self.assertIsNone(sample_depth(np.zeros((20, 20), np.uint16),
+                                       (0, 0, 20, 20)))
+        self.assertIsNone(sample_depth(None, (0, 0, 1, 1)))
+        self.assertIsNone(sample_depth(np.zeros((20, 20), np.uint16), None))
+
+    def test_deproject_known_point(self):
+        self.assertEqual(camera_point(320, 240, 1000, _intr()),
+                         (0.0, 0.0, 1000.0))
+        x, y, z = camera_point(620, 240, 1000, _intr())
+        self.assertAlmostEqual(x, 500.0)
+        self.assertAlmostEqual(y, 0.0)
+        self.assertAlmostEqual(z, 1000.0)
+
+    def test_desk_point_level_camera(self):
+        x, y, h = desk_point(320, 240, 1000, _intr(),
+                             mount_height_cm=55.0, tilt_deg=0.0)
+        self.assertAlmostEqual(x, 100.0)       # 正前方 1m
+        self.assertAlmostEqual(y, 0.0)
+        self.assertAlmostEqual(h, 55.0)        # 与光心等高
+
+    def test_desk_point_below_center_is_lower(self):
+        # 画面下沿：相机下方 400mm → 桌面高度 55-40=15cm
+        x, y, h = desk_point(320, 480, 1000, _intr(),
+                             mount_height_cm=55.0, tilt_deg=0.0)
+        self.assertAlmostEqual(h, 15.0)
+        self.assertAlmostEqual(x, 100.0)
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestDeskCalibration(unittest.TestCase):
+    PX = [(0, 0), (200, 0), (0, 200), (200, 200)]
+    CM = [(0, 0), (20, 0), (0, 20), (20, 20)]
+
+    def test_maps_quad_to_desk(self):
+        cal = DeskCalibration.from_points(self.PX, self.CM)
+        self.assertEqual(cal.to_desk(100, 100), (10.0, 10.0))
+        self.assertEqual(cal.to_desk(0, 200), (0.0, 20.0))
+        self.assertEqual(cal.to_desk(200, 0), (20.0, 0.0))
+
+    def test_save_load_roundtrip(self):
+        d = Path("runs") / f"calib_{uuid.uuid4().hex[:8]}"
+        try:
+            p = DeskCalibration.from_points(self.PX, self.CM).save(d / "calib.json")
+            cal = DeskCalibration.load(p)
+            self.assertEqual(cal.to_desk(100, 100), (10.0, 10.0))
+            self.assertIsNotNone(json.loads(p.read_text(encoding="utf-8"))["homography"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_requires_four_points(self):
+        with self.assertRaises(ValueError):
+            DeskCalibration.from_points(self.PX[:3], self.CM[:3])
+        with self.assertRaises(ValueError):
+            DeskCalibration.from_points(self.PX, self.CM[:3])
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestEngineDepth(unittest.TestCase):
+    class _Frame:
+        shape = (480, 640, 3)
+
+    class _Detector:
+        def detect(self, frame):
+            return [Detection("杯子", 0.9, box=(100, 100, 200, 200),
+                              x=21.4, y=7.8)]
+
+        def close(self):
+            pass
+
+    class _Pose:
+        def estimate(self, frame):
+            return {"angle": 8.0, "landmarks": [[100, 100, 0.9]] * 17,
+                    "box": [0, 0, 10, 10], "conf": 0.9, "keypoints": None}
+
+        def close(self):
+            pass
+
+    def _engine(self, vision: dict | None = None):
+        from lamp_host.vision.engine import VisionEngine
+        cfg = {"vision": vision or {"depth": {"mount_height_cm": 55,
+                                              "tilt_deg": 0}}}
+        return VisionEngine(cfg, detector=self._Detector(), pose=self._Pose())
+
+    def _depth(self, mm=1000):
+        return DepthFrame(np.full((480, 640), mm, dtype=np.uint16), _intr())
+
+    def test_depth_fills_height_and_distance(self):
+        p = self._engine().process(self._Frame(), now=0.0, depth=self._depth())
+        self.assertTrue(p["depth"]["available"])
+        d = p["detections"][0]
+        self.assertEqual(d["depth_mm"], 1000.0)
+        self.assertAlmostEqual(d["z"], 70.0)     # 光心下方 150mm → 55+15
+        # 没标定时 x/y 仍是 pixel_to_desk 的近似值，只有 z 用深度
+        self.assertEqual(d["x"], 21.4)
+        self.assertEqual(d["y"], 7.8)
+
+    def test_pose_gets_depth(self):
+        p = self._engine().process(self._Frame(), now=0.0, depth=self._depth())
+        self.assertEqual(p["pose"]["depth_mm"], 1000.0)
+        self.assertAlmostEqual(p["pose"]["height_cm"], 78.3, places=1)
+
+    def test_calibration_overrides_xy(self):
+        d = Path("runs") / f"calib_{uuid.uuid4().hex[:8]}"
+        try:
+            calib_path = DeskCalibration.from_points(
+                TestDeskCalibration.PX, TestDeskCalibration.CM
+            ).save(d / "calib.json")
+            eng = self._engine({"depth": {"mount_height_cm": 55, "tilt_deg": 0},
+                                "desk": {"calib": str(calib_path)}})
+            p = eng.process(self._Frame(), now=0.0, depth=self._depth())
+            det = p["detections"][0]
+            self.assertAlmostEqual(det["x"], 15.0)   # 像素 (150,150) → 15cm
+            self.assertAlmostEqual(det["y"], 15.0)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_without_depth_unchanged(self):
+        p = self._engine().process(self._Frame(), now=0.0)
+        self.assertEqual(p["depth"], {"available": False})
+        self.assertNotIn("depth_mm", p["detections"][0])
+        self.assertEqual(p["detections"][0]["z"], 0.0)
 
 
 if __name__ == "__main__":
