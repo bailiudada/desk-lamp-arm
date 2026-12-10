@@ -18,8 +18,10 @@
         {"id": 3, "name": "杯子", "conf": 0.91,
          "box": [176, 318, 252, 396],     # 像素 x1,y1,x2,y2
          "center": [214.0, 357.0],        # 像素中心
-         "x": 21.4, "y": 7.8, "z": 0.0}   # 桌面坐标 cm（z 等深度相机）
+         "x": 21.4, "y": 7.8, "z": 7.2,   # 桌面坐标 cm
+         "depth_mm": 820.4}               # 有深度相机时才有：光心到物体 mm
       ],
+      "depth": {"available": true},       # 本帧深度是否可用
       "pose": {
         "present": true, "box": [...], "conf": 0.93,
         "landmarks": [[x, y, vis] x17],   # COCO-17，面板直接画
@@ -32,6 +34,12 @@
 
 ``pose`` 为 None 表示这帧没看到人；``detections`` 里的坐标是近似值，
 标定后由 ``pixel_to_desk`` 单点替换成四点单应（不要另起一套坐标系）。
+
+深度
+----
+``process(frame, depth=DepthFrame(...))`` 传了深度时：``z`` 改成「离桌面高度 cm」
+（由安装高度 + 俯角算出），并补 ``depth_mm``；配了 ``vision.desk.calib`` 四点单应时
+x/y 也换成标定值。不传深度则行为与老版本完全一致。
 """
 from __future__ import annotations
 
@@ -40,6 +48,7 @@ from typing import Any
 
 from ..config import settings
 from .base import Detection, HunchMonitor, detections_to_ctx, pixel_to_desk
+from .depth import DepthFrame, desk_point, load_calibration, sample_depth
 from .posture import estimate as estimate_posture
 from .track import BoxTracker
 from .yolo import YoloDetector, YoloPose
@@ -83,6 +92,15 @@ class VisionEngine:
             cooldown_s=float(v.get("hunch_cooldown_s", 30.0)),
         )
 
+        d = v.get("depth", {}) or {}
+        self.depth_enabled = bool(d.get("enabled", False))
+        self.max_mm = float(d.get("max_mm", 8000.0))
+        self.mount_height_cm = float(d.get("mount_height_cm", 55.0))
+        self.tilt_deg = float(d.get("tilt_deg", 0.0))
+        self.calib_path = (v.get("desk", {}) or {}).get("calib")
+        self._calib = None
+        self._calib_loaded = False
+
     # ---------------- 单帧处理 ----------------
     def detect(self, frame) -> list[Detection]:
         """兼容 ``vision.base.Detector`` 协议。"""
@@ -96,10 +114,12 @@ class VisionEngine:
                 pass
 
     # ---------------- 主入口 ----------------
-    def process(self, frame, now: float | None = None) -> dict:
+    def process(self, frame, now: float | None = None,
+                depth: DepthFrame | None = None) -> dict:
         """跑完整链路，返回上面的 JSON 契约。
 
         没检测到人时 ``pose=None``，驼背计时清零（走开了就按坐直处理）。
+        传 ``depth``（内参已与 RGB 对齐）会补 3D 高度与真实距离。
         """
         if frame is None:
             return self._empty_payload()
@@ -123,16 +143,78 @@ class VisionEngine:
             pose["hunched"] = self.hunch.hunched
             pose["alert"] = bool(alert)
 
+        det_json = [self._det_to_json(d, i) for d, i in zip(dets, ids)]
+        if depth is not None:
+            self._enrich_depth(det_json, pose, depth)
+
         out = {
             "source": "vision",
             "ts": round(time.time(), 3),
             "frame": {"width": int(w), "height": int(h)},
-            "detections": [
-                self._det_to_json(d, i) for d, i in zip(dets, ids)
-            ],
+            "detections": det_json,
+            "depth": self._depth_json(depth),
             "pose": pose,
         }
         return out
+
+    # ---------------- 深度 ----------------
+    def _calibration(self):
+        """懒加载四点单应；配置为空/文件不存在就回退 pixel_to_desk。"""
+        if not self._calib_loaded:
+            self._calib = load_calibration(self.calib_path) if self.calib_path else None
+            self._calib_loaded = True
+        return self._calib
+
+    def _enrich_depth(self, det_json: list[dict], pose: dict | None,
+                      depth: DepthFrame) -> None:
+        calib = self._calibration()
+        for item in det_json:
+            if not item.get("box"):
+                continue
+            z_mm = sample_depth(depth.depth_mm, item["box"], max_mm=self.max_mm)
+            if z_mm is None:
+                continue                        # 金属/玻璃空洞：保留老近似值
+            u, v = item["center"]
+            x, y, height = desk_point(
+                u, v, z_mm, depth.intr,
+                mount_height_cm=self.mount_height_cm, tilt_deg=self.tilt_deg)
+            item["depth_mm"] = round(z_mm, 1)
+            item["z"] = height
+            if calib is not None:
+                try:
+                    item["x"], item["y"] = calib.to_desk(u, v)
+                except ValueError:
+                    pass
+        if pose and pose.get("landmarks"):
+            u, v = self._pose_center(pose["landmarks"])
+            if u is not None:
+                z_mm = sample_depth(depth.depth_mm,
+                                    (u - 8, v - 8, u + 8, v + 8),
+                                    max_mm=self.max_mm, min_valid=1)
+                if z_mm is not None:
+                    _, _, height = desk_point(
+                        u, v, z_mm, depth.intr,
+                        mount_height_cm=self.mount_height_cm, tilt_deg=self.tilt_deg)
+                    pose["depth_mm"] = round(z_mm, 1)
+                    pose["height_cm"] = height
+
+    @staticmethod
+    def _pose_center(landmarks: list) -> tuple[float | None, float | None]:
+        """肩+髋的可见中点：比取头部更稳（低头/抬头时骨架也大致跟着躯干）。"""
+        pts = [landmarks[i][:2] for i in (5, 6, 11, 12)
+               if i < len(landmarks) and landmarks[i][2] > 0.3]
+        if not pts:
+            return None, None
+        return (sum(p[0] for p in pts) / len(pts),
+                sum(p[1] for p in pts) / len(pts))
+
+    @staticmethod
+    def _depth_json(depth: DepthFrame | None) -> dict:
+        if depth is None:
+            return {"available": False}
+        i = depth.intr
+        return {"available": True, "fx": i.fx, "fy": i.fy,
+                "cx": i.cx, "cy": i.cy}
 
     def _det_to_json(self, d: Detection, det_id: int) -> dict:
         box = list(d.box) if d.box else None
@@ -156,7 +238,7 @@ class VisionEngine:
     def _empty_payload(self) -> dict:
         return {"source": "vision", "ts": round(time.time(), 3),
                 "frame": {"width": 0, "height": 0},
-                "detections": [], "pose": None}
+                "detections": [], "depth": {"available": False}, "pose": None}
 
 
 def desk_xy(px: float, py: float, frame_w: int, frame_h: int,

@@ -105,6 +105,19 @@ vision:
   hunch_cooldown_s: 30.0        # 提醒后多久不再重复
   track_iou: 0.3                # 物品 id 跟踪的 IoU 匹配阈值
 
+  # ——— 深度（Orbbec Astra Pro 已到货；SDK 装好、探针能看到设备后再开）———
+  depth:
+    enabled: false              # 只决定 demo 要不要开深度流；process(depth=...) 不看它
+    source: orbbec              # orbbec | none
+    device_serial: null         # null = 第一台；有多台时填序列号
+    mount_height_cm: 55.0       # 相机光心到桌面的高度，量完改
+    tilt_deg: 35.0              # 光轴相对水平向下俯的角度
+    max_mm: 8000                # 超过这个距离当无效（Astra Pro 标称 0.6–8m）
+
+  # 桌面四点标定（tools/calibrate_desk.py 生成）。不填则用 desk_span_cm 线性近似
+  desk:
+    calib: null                 # 例如 config/desk_calib.json（相对 host/ 运行目录）
+
 safety:
   # 越界直接拒绝下发，不让 LLM 把臂甩出去
   pose_bounds:
