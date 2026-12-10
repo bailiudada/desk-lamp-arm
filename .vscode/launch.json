@@ -1,0 +1,44 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "视觉 Demo（窗口 + 摄像头）",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "lamp_host.vision.demo",
+      "cwd": "${workspaceFolder}/host",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "视觉 Demo（每秒覆盖写 runs/state.json）",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "lamp_host.vision.demo",
+      "args": ["--state", "runs/state.json", "--state-every", "1.0"],
+      "cwd": "${workspaceFolder}/host",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "视觉→云端决策→回传 PC（读 runs/state.json）",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}/host/vision_brain_demo.py",
+      "args": ["--interval", "5"],
+      "cwd": "${workspaceFolder}/host",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    },
+    {
+      "name": "视觉单元测试（tests.test_vision）",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "unittest",
+      "args": ["tests.test_vision", "-v"],
+      "cwd": "${workspaceFolder}/host",
+      "console": "integratedTerminal",
+      "justMyCode": false
+    }
+  ]
+}
