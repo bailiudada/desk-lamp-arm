@@ -66,6 +66,9 @@ class DashScopeBrain:
         self.temperature = float(cfg.get("temperature", 0.6))
         self.timeout_s = float(cfg.get("timeout_s", 8.0))
         self.max_tokens = cfg.get("max_tokens")
+        # qwen3 系列默认带思考链，实测工具调用慢一倍（本次基准均耗时 4.8s → 关闭后 1.0s）。
+        # None = 不发送该字段（兼容 qwen-plus 等老模型）；显式 false 才关思考。
+        self.enable_thinking = cfg.get("enable_thinking")
         default_host = dashscope_host(os.environ.get("DASHSCOPE_WORKSPACE_ID", "").strip())
         self._base = (cfg.get("base_url") or f"https://{default_host}/compatible-mode/v1").rstrip("/")
         if not re.fullmatch(
@@ -168,6 +171,8 @@ class DashScopeBrain:
         }
         if self.max_tokens:
             payload["max_tokens"] = int(self.max_tokens)
+        if self.enable_thinking is not None:
+            payload["enable_thinking"] = bool(self.enable_thinking)
 
         last: BrainUnavailable | None = None
         for attempt in range(2):                       # 限流/网关抖动重试一次

@@ -98,21 +98,26 @@ cases:
   # ---------------------------------------------------------------- 指向（要动机械臂）
   - id: A01
     ask: 照一下杯子
-    note: 只给物品名，靠 target 让程序去查坐标
+    note: 只给物品名；让程序查坐标或用场景里已有的坐标都算对
     expect:
       - [{tool: arm.point_at, args: {target: 杯子}}]
+      - [{tool: arm.point_at, args: {x: 22.0, y: -8.0, z: 6.0}}]
 
   - id: A02
     ask: 把键盘照亮
-    note: 换个动词，意图相同
+    note: 换个动词；"照亮"可以理解为顺手调亮，也可以只指向
     expect:
       - [{tool: arm.point_at, args: {target: 键盘}}]
+      - [{tool: arm.point_at, args: {x: 26.0, y: 0.0, z: 2.5}}]
+      - [{tool: light.set}, {tool: arm.point_at, args: {target: 键盘}}]
+      - [{tool: light.set}, {tool: arm.point_at, args: {x: 26.0, y: 0.0, z: 2.5}}]
 
   - id: A03
     ask: 笔筒那边太暗了，照过去
     note: 没有"照"字开头的祈使句，考意图识别
     expect:
       - [{tool: arm.point_at, args: {target: 笔筒}}]
+      - [{tool: arm.point_at, args: {x: 14.0, y: 16.0, z: 10.0}}]
 
   - id: A04
     ask: 照一下书
@@ -134,9 +139,10 @@ cases:
 
   - id: A07
     ask: 手机在桌上，帮我照一下它
-    note: 先陈述后指代，考代词消解
+    note: 先陈述后指代，考代词消解；target 或直接给坐标都算对
     expect:
       - [{tool: arm.point_at, args: {target: 手机}}]
+      - [{tool: arm.point_at, args: {x: 24.0, y: 9.0, z: 1.0}}]
 
   # ---------------------------------------------------------------- 动作库
   - id: M01
@@ -166,3 +172,5 @@ cases:
     expect:
       - [{tool: arm.point_at, args: {target: 书}}, {tool: light.set}]
       - [{tool: arm.point_at, args: {target: 书}}, {tool: light.preset}]
+      - [{tool: arm.point_at, args: {x: 18.0, y: 12.0, z: 2.0}}, {tool: light.set}]
+      - [{tool: arm.point_at, args: {x: 18.0, y: 12.0, z: 2.0}}, {tool: light.preset}]
