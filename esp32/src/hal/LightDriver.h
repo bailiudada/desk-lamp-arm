@@ -26,6 +26,9 @@ class LightDriver {
 
     /** 该驱动是否真的连上了硬件 */
     virtual bool present() const = 0;
+    virtual void poll(uint32_t now) { (void)now; }
+    virtual bool hasRing() const { return false; }
+    virtual bool confirm(const char*, uint8_t, uint8_t) { return false; }
 
     virtual void setBrightness(uint8_t percent) = 0;
     virtual void setColorTemp(uint8_t percent) = 0;
@@ -90,6 +93,33 @@ class UartLightDriver : public LightDriver {
    private:
     bool present_ = false;
     void encode(uint8_t brightness, uint8_t cct);
+};
+
+/** ESP32-C3 LampSerial，经 UART2 控制。普通渐变不等待串口回执。 */
+class RingLightDriver : public LightDriver {
+   public:
+    bool begin() override;
+    bool present() const override;
+    void poll(uint32_t now) override;
+    bool hasRing() const override { return true; }
+    bool confirm(const char* mode, uint8_t brightness, uint8_t cct) override;
+    void apply(uint8_t brightness, uint8_t cct) override;
+    void setBrightness(uint8_t percent) override { apply(percent, color_temp_); }
+    void setColorTemp(uint8_t percent) override { apply(brightness_, percent); }
+
+   private:
+    uint32_t nextId();
+    bool send(uint32_t id, const char* mode, uint8_t brightness, uint8_t cct);
+    uint32_t readAck();
+    char mode_[10] = "custom";
+    char reply_[24] = {};
+    uint8_t used_ = 0;
+    bool overflow_ = false;
+    bool seen_ = false;
+    uint32_t id_ = 0;
+    uint32_t probe_ = 0;
+    uint32_t last_probe_ = 0;
+    uint32_t last_ack_ = 0;
 };
 
 /**

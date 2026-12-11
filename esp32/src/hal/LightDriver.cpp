@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include <stdio.h>
+#include <string.h>
 
 #include "../BoardConfig.h"
 
@@ -58,6 +60,87 @@ bool UartLightDriver::sendRaw(const uint8_t* data, uint8_t len) {
     if (!data || len == 0) return false;
     Serial2.write(data, len);
     return true;
+}
+
+bool RingLightDriver::begin() {
+    Serial2.begin(115200, SERIAL_8N1, PIN_LIGHT_RX, PIN_LIGHT_TX);
+    return true;
+}
+
+bool RingLightDriver::present() const {
+    return seen_ && millis() - last_ack_ < 2500;
+}
+
+uint32_t RingLightDriver::nextId() {
+    if (++id_ == 0) ++id_;
+    return id_;
+}
+
+bool RingLightDriver::send(uint32_t id, const char* mode, uint8_t bri, uint8_t cct) {
+    char frame[48];
+    int len = snprintf(frame, sizeof(frame), "RING %lu %s %u %u\n",
+                       (unsigned long)id, mode, (unsigned)bri, (unsigned)(100 - cct));
+    return len > 0 && len < (int)sizeof(frame) && Serial2.availableForWrite() >= len
+        && Serial2.write((const uint8_t*)frame, len) == (size_t)len;
+}
+
+uint32_t RingLightDriver::readAck() {
+    while (Serial2.available()) {
+        const int ch = Serial2.read();
+        if (ch == '\n') {
+            reply_[used_] = '\0';
+            used_ = 0;
+            const bool valid = !overflow_;
+            overflow_ = false;
+            unsigned long id;
+            char extra;
+            if (valid && sscanf(reply_, "ACK %lu %c", &id, &extra) == 1 && id != 0) return id;
+        } else if (ch != '\r') {
+            if (used_ < sizeof(reply_) - 1) reply_[used_++] = (char)ch;
+            else overflow_ = true;
+        }
+    }
+    return 0;
+}
+
+void RingLightDriver::poll(uint32_t now) {
+    for (uint32_t ack; (ack = readAck()) != 0;) {
+        if (ack == probe_) {
+            seen_ = true;
+            last_ack_ = now;
+        }
+    }
+    if (now - last_probe_ >= 1000) {
+        last_probe_ = now;
+        probe_ = nextId();
+        // 发送当前状态可在灯板复位或线缆恢复后重新同步。
+        send(probe_, mode_, brightness_, color_temp_);
+    }
+}
+
+void RingLightDriver::apply(uint8_t bri, uint8_t cct) {
+    brightness_ = bri;
+    color_temp_ = cct;
+    send(0, mode_, bri, cct);
+}
+
+bool RingLightDriver::confirm(const char* mode, uint8_t bri, uint8_t cct) {
+    if (strlen(mode) >= sizeof(mode_)) return false;
+    const uint32_t id = nextId();
+    if (!send(id, mode, bri, cct)) return false;
+    const uint32_t start = millis();
+    do {
+        if (readAck() == id) {
+            strcpy(mode_, mode);
+            brightness_ = bri;
+            color_temp_ = cct;
+            seen_ = true;
+            last_ack_ = millis();
+            return true;
+        }
+        delay(1);
+    } while (millis() - start < 45);
+    return false;
 }
 
 /* ============================================================

@@ -28,6 +28,7 @@ class LightController {
 
     /** 直接给数值目标 */
     void setTarget(uint8_t brightness, uint8_t cct);
+    bool setConfirmed(uint8_t brightness, uint8_t cct, const char* scene = nullptr);
 
     /** 按预设切换；Keep 不产生任何变化 */
     bool preset(LightPreset p);
@@ -43,6 +44,7 @@ class LightController {
     uint8_t targetColorTemp() const { return target_cct_; }
     uint8_t outputBrightness() const { return out_bri_; }
     bool present() const { return driver_ && driver_->present(); }
+    bool ringReady() const { return driver_ && driver_->hasRing() && driver_->present(); }
 
    private:
     LightDriver* driver_ = nullptr;
@@ -52,6 +54,7 @@ class LightController {
     uint8_t out_cct_ = 40;
 
     bool breathing_ = false;
+    bool ring_scene_ = false;
     uint32_t breathe_ms_ = 0;
     uint32_t flash_until_ms_ = 0;
     uint32_t flash_start_ms_ = 0;

@@ -67,7 +67,7 @@ class LampApp {
 
     /* ---------------- 灯光 ---------------- */
 
-    void setLight(uint8_t brightness, uint8_t cct);
+    bool setLight(uint8_t brightness, uint8_t cct, const char* scene = nullptr);
     bool lightPreset(LightPreset p) { return light_.preset(p); }
 
     /* ---------------- 参数 ---------------- */

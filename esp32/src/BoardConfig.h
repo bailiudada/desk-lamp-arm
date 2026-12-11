@@ -46,9 +46,12 @@
 #define LIGHT_DRIVER_NONE 0
 #define LIGHT_DRIVER_I2C 1
 #define LIGHT_DRIVER_UART 2
+#define LIGHT_DRIVER_RING 3
 
 /** 当前选用的驱动：外购串口调光模块。模块未接也不影响其它功能。 */
+#ifndef LIGHT_DRIVER
 #define LIGHT_DRIVER LIGHT_DRIVER_UART
+#endif
 
 /* ===================== 网络 ===================== */
 
