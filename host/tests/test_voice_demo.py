@@ -36,6 +36,15 @@ class VoiceDemoTests(unittest.TestCase):
         self.write(dict(self.item, n_points=9))
         self.assertIsNone(read_detections(self.path)[0]["z"])
 
+    def test_insufficient_point_cloud_is_reported_without_motion(self):
+        self.write(dict(self.item, n_points=9))
+        reply, result = self.demo.turn("把杯子照一下")
+        self.assertIn("有效点云不足", reply)
+        self.assertFalse(result["tools_ok"])
+        context = self.brain.handle.call_args.args[1]
+        self.assertIn("杯子(坐标不可用)", context.history[0]["content"])
+        self.runtime.execute.assert_not_called()
+
     def test_motion_aims_from_above_using_current_visual_measurement(self):
         self.write(self.item)
         reply, result = self.demo.turn("把杯子照一下")

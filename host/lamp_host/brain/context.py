@@ -77,11 +77,15 @@ class WorldState:
         if not self.online:
             parts.append("设备=离线（只能给建议，不能动）")
         if self.objects:
-            items = "；".join(
-                "%s(%.0f,%.0f,%.0f)" % (o.get("name", "?"), o.get("x", 0),
-                                        o.get("y", 0), o.get("z", 0))
-                for o in self.objects[:6])
-            parts.append(f"桌面可见={items}")
+            items = []
+            for obj in self.objects[:6]:
+                name = obj.get("name", "?")
+                xyz = (obj.get("x", 0), obj.get("y", 0), obj.get("z", 0))
+                if obj.get("valid") is False or None in xyz:
+                    items.append(f"{name}(坐标不可用)")
+                else:
+                    items.append("%s(%.0f,%.0f,%.0f)" % (name, *xyz))
+            parts.append("桌面可见=" + "；".join(items))
         elif self.vision_ts is None:
             # 视觉没接进来。说"无"会让模型以为桌面是空的，然后对用户撒谎。
             parts.append("桌面可见=视觉未接入（查不到任何物品坐标，别猜）")
