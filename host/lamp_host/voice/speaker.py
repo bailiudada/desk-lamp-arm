@@ -1,11 +1,67 @@
-"""Use the Windows Chinese voice and the selected system playback device."""
+"""Play a natural Mandarin voice with a local Windows fallback."""
 
 import base64
+import io
+import json
 import os
 import queue
 import subprocess
 import threading
 import time
+import uuid
+import wave
+
+from .paraformer import configuration, frame, open_websocket
+
+_CLOUD_WAIT = 1.35
+_SAMPLE_RATE = 24000
+
+
+def _cosyvoice_wav(text, timeout):
+    import websocket
+
+    deadline = time.monotonic() + timeout
+    task = uuid.uuid4().hex
+    pcm = bytearray()
+    try:
+        ws = open_websocket(websocket, *configuration(), timeout=timeout)
+        try:
+            parameters = dict(text_type="PlainText", voice="longwan_v3", format="pcm",
+                              sample_rate=_SAMPLE_RATE, volume=48, rate=0.96, pitch=1)
+            ws.send(frame("run-task", task, dict(task_group="audio", task="tts",
+                          function="SpeechSynthesizer", model="cosyvoice-v3-flash",
+                          parameters=parameters, input={})))
+            while (remaining := deadline - time.monotonic()) > 0:
+                ws.settimeout(remaining)
+                message = ws.recv()
+                if not message:
+                    return None
+                if isinstance(message, bytes):
+                    pcm.extend(message)
+                    continue
+                event = json.loads(message).get("header", {}).get("event")
+                if event == "task-started":
+                    ws.send(frame("continue-task", task, {"input": {"text": text}}))
+                    ws.send(frame("finish-task", task, {"input": {}}))
+                elif event == "task-failed":
+                    return None
+                elif event == "task-finished":
+                    break
+            else:
+                return None
+        finally:
+            ws.shutdown()
+    except websocket.WebSocketException:
+        return None
+    if not pcm or len(pcm) % 2:
+        return None
+    data = io.BytesIO()
+    with wave.open(data, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(_SAMPLE_RATE)
+        audio.writeframes(pcm)
+    return data.getvalue()
 
 
 _SYNTHESIZE = r"""
@@ -33,9 +89,12 @@ while ($null -ne ($line = [Console]::ReadLine())) {
 
 
 class WindowsSpeaker:
-    def __init__(self):
+    def __init__(self, *, natural=False):
         self._proc = None
         self._answers = queue.Queue()
+        self._natural = natural
+        self._cloud_busy = threading.Lock()
+        self.last_source = "windows"
 
     def __enter__(self):
         if os.name != "nt":
@@ -79,10 +138,38 @@ class WindowsSpeaker:
             raise RuntimeError("Windows 中文语音合成失败")
         return base64.b64decode(reply, validate=True)
 
-    def speak(self, text):
+    def _prepare_audio(self, text, cloud_deadline):
+        self.last_source = "windows"
+        timeout = _CLOUD_WAIT
+        if cloud_deadline is not None:
+            timeout = min(timeout, cloud_deadline - time.monotonic())
+        if not self._natural or timeout <= 0.1 or not self._cloud_busy.acquire(blocking=False):
+            return self.synthesize(text)
+
+        result = queue.Queue(maxsize=1)
+
+        def generate():
+            try:
+                result.put(_cosyvoice_wav(text, timeout))
+            except (ImportError, OSError, RuntimeError, ValueError):
+                result.put(None)
+            finally:
+                self._cloud_busy.release()
+
+        threading.Thread(target=generate, daemon=True).start()
+        try:
+            audio = result.get(timeout=timeout)
+        except queue.Empty:
+            audio = None
+        if audio:
+            self.last_source = "cosyvoice"
+            return audio
+        return self.synthesize(text)
+
+    def speak(self, text, *, cloud_deadline=None):
         import winsound
 
-        audio = self.synthesize(text)
+        audio = self._prepare_audio(text, cloud_deadline)
         started = time.monotonic()
         winsound.PlaySound(audio, winsound.SND_MEMORY)
         return started

@@ -179,9 +179,11 @@ def main(argv=None):
     if args.count < 1:
         parser.error("--count 至少为 1")
 
-    with WindowsSpeaker() as speaker:
+    with WindowsSpeaker(natural=not args.offline) as speaker:
         if args.speaker_test:
             speaker.speak("您好，机械臂台灯的扬声器已准备好。")
+            voice_name = "龙婉" if speaker.last_source == "cosyvoice" else "Windows 本地普通话"
+            print(f"试音音色：{voice_name}", flush=True)
             return 0
         if args.choose_arm_port and not args.arm_port:
             from serial.tools.list_ports import comports
@@ -237,7 +239,8 @@ def run(demo, speaker, args):
                         if isinstance(exc, NoSpeech):
                             print("本轮没有识别到完整口令。")
                         else:
-                            speaker.speak("语音识别暂不可用，可以输入文字继续。")
+                            speaker.speak("语音识别暂不可用，可以输入文字继续。",
+                                          cloud_deadline=time.monotonic())
                             text = input("文字口令（回车跳过本轮）：").strip()
                 elif text is None:
                     text = input("文字口令：").strip()
@@ -247,9 +250,10 @@ def run(demo, speaker, args):
                     reply, info = demo.turn(text)
                     row.update(info, text=text, reply=reply)
                     print(f"[{number}/{total}] {text} → {reply}", flush=True)
-                    audio_start = speaker.speak(reply)
+                    cloud_deadline = None if speech_end is None else speech_end + 2.65
+                    audio_start = speaker.speak(reply, cloud_deadline=cloud_deadline)
                     delay = None if speech_end is None else round((audio_start - speech_end) * 1000)
-                    row.update(audio_submitted=True, speech_to_play_ms=delay)
+                    row.update(audio_submitted=True, speech_to_play_ms=delay, tts_source=speaker.last_source)
                     row["software_pass"] = bool(info["target"] and info["tools_ok"] and
                                                 delay is not None and 0 <= delay <= 3000)
                     accepted += row["software_pass"]

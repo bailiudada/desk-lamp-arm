@@ -4,10 +4,11 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from lamp_host.brain.brain import Plan, ToolCall
 from lamp_host.brain.context import ContextManager
+from lamp_host.voice.speaker import WindowsSpeaker
 from lamp_host.voice_demo import VoiceDemo, illumination_pose, read_detections
 
 
@@ -91,3 +92,27 @@ class VoiceDemoTests(unittest.TestCase):
         self.brain.handle.return_value = Plan(reply="你好，我能帮你控制这盏灯。")
         reply, _ = self.demo.turn("你能做什么")
         self.assertEqual(reply, self.brain.handle.return_value.reply)
+
+
+class SpeakerTests(unittest.TestCase):
+    @patch.object(WindowsSpeaker, "synthesize", return_value=b"local wav")
+    @patch("lamp_host.voice.speaker._cosyvoice_wav", return_value=b"cloud wav")
+    def test_cloud_voice_and_local_fallback(self, cloud, local):
+        speaker = WindowsSpeaker(natural=True)
+        self.assertEqual(speaker._prepare_audio("开灯", None), b"cloud wav")
+        self.assertEqual(speaker.last_source, "cosyvoice")
+        local.assert_not_called()
+
+        cloud.side_effect = OSError("offline")
+        speaker = WindowsSpeaker(natural=True)
+        self.assertEqual(speaker._prepare_audio("开灯", None), b"local wav")
+        self.assertEqual(speaker.last_source, "windows")
+        local.assert_called_once_with("开灯")
+
+    @patch.object(WindowsSpeaker, "synthesize", return_value=b"local wav")
+    @patch("lamp_host.voice.speaker._cosyvoice_wav")
+    def test_deadline_and_offline_skip_cloud(self, cloud, local):
+        self.assertEqual(WindowsSpeaker(natural=True)._prepare_audio("开灯", time.monotonic() - 1),
+                         b"local wav")
+        self.assertEqual(WindowsSpeaker()._prepare_audio("开灯", None), b"local wav")
+        cloud.assert_not_called()

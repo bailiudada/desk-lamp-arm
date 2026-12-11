@@ -90,21 +90,21 @@ def frame(action, task_id, payload):
                        "payload": payload})
 
 
-def open_websocket(websocket, url, key):
+def open_websocket(websocket, url, key, *, timeout=5):
     endpoint = urlsplit(url)
     host = endpoint.hostname or ""
     if not (host == dashscope_host() or re.fullmatch(r"[a-z0-9-]+\.cn-beijing\.maas\.aliyuncs\.com", host)):
         raise ValueError("语音识别仅允许阿里云百炼地址")
     if url != f"wss://{host}/api-ws/v1/inference":
         raise ValueError("百炼语音 WebSocket 地址格式无效")
-    tcp = connect_ipv4((host, 443), timeout=5)
+    tcp = connect_ipv4((host, 443), timeout=timeout)
     try:
         tls = ssl.create_default_context().wrap_socket(tcp, server_hostname=host)
     except OSError:
         tcp.close()
         raise
     try:
-        return websocket.create_connection(url, socket=tls, timeout=5, redirect_limit=0,
+        return websocket.create_connection(url, socket=tls, timeout=timeout, redirect_limit=0,
                                            header={"Authorization": f"Bearer {key}"})
     except (OSError, websocket.WebSocketException):
         tls.close()
