@@ -65,6 +65,7 @@ class DashScopeBrain:
         self.model = cfg.get("model", "qwen-plus")
         self.temperature = float(cfg.get("temperature", 0.6))
         self.timeout_s = float(cfg.get("timeout_s", 8.0))
+        self.retry = bool(cfg.get("retry", True))
         self.max_tokens = cfg.get("max_tokens")
         default_host = dashscope_host(os.environ.get("DASHSCOPE_WORKSPACE_ID", "").strip())
         self._base = (cfg.get("base_url") or f"https://{default_host}/compatible-mode/v1").rstrip("/")
@@ -170,14 +171,14 @@ class DashScopeBrain:
             payload["max_tokens"] = int(self.max_tokens)
 
         last: BrainUnavailable | None = None
-        for attempt in range(2):                       # 限流/网关抖动重试一次
+        for attempt in range(1 + self.retry):           # 默认限流/网关抖动重试一次
             try:
                 data = self._post(payload)
                 self.last_usage = data.get("usage") or {}
                 return self._parse(data)
             except BrainUnavailable as exc:
                 last = exc
-                if not exc.retryable or attempt == 1:
+                if not exc.retryable or attempt == int(self.retry):
                     raise
                 time.sleep(0.5)
         raise last or BrainUnavailable("未知失败")

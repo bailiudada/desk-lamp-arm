@@ -1,0 +1,272 @@
+"""第三周联调：百炼听写、桌面坐标、主控回执和 Windows 本地播报。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+import time
+
+from .brain.brain import Plan, ToolCall
+from .config import settings
+from .link.lamp_usb import _BREATH_MODES, _MODE_SETTINGS, parse_lamp_command
+from .runtime import Runtime
+from .voice.paraformer import NoSpeech, VoiceConnectionTimeout, configuration, recognize
+from .voice.speaker import WindowsSpeaker
+
+
+def read_detections(path: Path, now: float | None = None) -> list[dict] | None:
+    """Only accept recent, calibrated desk coordinates in the agreed cm schema."""
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        stamp = payload["ts"]
+        detections = payload["detections"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    now = time.time() if now is None else now
+    if (type(stamp) not in (int, float) or not -0.5 <= now - stamp <= 2.5
+            or not isinstance(detections, list)):
+        return None
+    objects = []
+    for item in detections:
+        if not isinstance(item, dict) or item.get("frame") != "desk" or item.get("unit") != "cm":
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        xyz = [item.get(axis) for axis in "xyz"]
+        valid = (item.get("valid") is True and type(item.get("n_points")) is int
+                 and item["n_points"] >= 30 and all(
+                     type(v) in (float, int) and math.isfinite(v) for v in xyz))
+        objects.append(dict(zip("xyz", xyz if valid else (None,) * 3), name=name.strip(), valid=valid))
+    return objects if objects or not detections else None
+
+
+def illumination_pose(target: dict) -> dict | None:
+    """指向物体上表面。固件 pose 接收灯头出光口的位置。"""
+    radius = math.hypot(target["x"], target["y"])
+    pitch, clearance = -70, 8
+    setback = clearance / math.tan(math.radians(-pitch))
+    if radius <= setback:
+        return None
+    scale = 1 - setback / radius
+    return {"x": target["x"] * scale, "y": target["y"] * scale,
+            "z": target["z"] + clearance, "pitch": pitch}
+
+
+class VoiceDemo:
+    def __init__(self, runtime: Runtime, state: Path, enable_motion: bool):
+        self.runtime = runtime
+        self.state = state
+        self.enable_motion = enable_motion
+        self.brightness, self.cct, self.scene = 0, 50, None
+
+    def _refresh(self):
+        ctx = self.runtime.ctx
+        objects = read_detections(self.state)
+        if objects is None:
+            ctx.state.objects = []
+            ctx.state.vision_ts = None
+        else:
+            ctx.set_objects(objects)
+
+    def _lamp(self, args):
+        mode = args.get("mode")
+        if mode is not None:
+            default, warmth = _MODE_SETTINGS[mode]
+            brightness, cct = args.get("brightness", default), 100 - warmth
+        else:
+            brightness = args.get("brightness", self.brightness + args.get("brightness_step", 0))
+            cct = 100 - args["cct"] if "cct" in args else self.cct - args.get("cct_step", 0)
+            if brightness > 0 and "cct" not in args and "cct_step" not in args:
+                if self.scene in _BREATH_MODES:
+                    return "呼吸灯使用固定亮度，请先换一个灯效。", False
+                mode = self.scene
+        brightness, cct = max(0, min(100, brightness)), max(0, min(100, cct))
+        link = self.runtime.link
+        if mode:
+            link.light_mode(mode, brightness)
+        else:
+            link.light(brightness, cct)
+        if not link.last_ok:
+            return "机械臂主控没有收到灯板确认。", False
+        self.brightness, self.cct, self.scene = brightness, cct, mode
+        return ("灯板确认已关灯。" if brightness == 0 else f"灯板确认，亮度百分之{brightness}。"), True
+
+    def turn(self, text):
+        rt = self.runtime
+        self._refresh()
+        ctx = rt.ctx
+        ctx.note_utterance(text)
+        asks_point = any(word in text for word in ("照", "指向", "打光"))
+        asks_find = any(word in text for word in ("在哪", "位置", "坐标", "找一下"))
+        target_request = asks_point or asks_find
+        lamp = None
+        negative = re.search(r"不要|别|不用|取消|不想|禁止|停止", text)
+        if not target_request and not negative:
+            try:
+                lamp = parse_lamp_command(text)
+            except ValueError:
+                pass
+        if negative:
+            reply = "请说出一条明确的操作指令。"
+            info = {"source": "local", "tools_ok": False, "target": target_request}
+        elif lamp is not None:
+            reply, confirmed = self._lamp(lamp)
+            info = {"source": "local_lamp", "tools_ok": confirmed, "target": False}
+        else:
+            plan = rt.brain.handle(text, ctx.snapshot(text))
+            source = "local" if rt.brain.primary is None or rt.brain.degraded else "dashscope"
+            self._refresh()  # 云请求耗时期间可能有了新帧，也可能已经掉线。
+            if target_request:
+                target_tools = {"arm.point_at", "vision.find"} if asks_point else {"vision.find"}
+                if source == "dashscope" and not any(call.name in target_tools for call in plan.calls):
+                    source = "local_target"
+                reply, confirmed = self._target(text, asks_point)
+            else:
+                # 自然对话可以播报模型原话。执行类命令必须走明确的控灯或物体指向路径。
+                confirmed = False
+                reply = ("请明确说明想调哪种灯光，或要照哪个物品。" if plan.calls else
+                         plan.reply or "请再说一次。")
+            info = {"source": source, "tools_ok": confirmed, "target": target_request}
+        ctx.note_reply(reply)
+        return reply, info
+
+    def _target(self, text: str, point: bool):
+        rt = self.runtime
+        if not rt.ctx.vision_ready:
+            return "暂时没有新的标定深度坐标。", False
+        named = [obj for obj in rt.ctx.state.objects if obj["name"] in text]
+        if len(named) != 1:
+            return "请指定画面中唯一一个物品。", False
+        target = named[0]
+        name = target["name"]
+        if not target["valid"]:
+            return f"看到了{name}，有效点云不足。", False
+        calls = [ToolCall("vision.find", {"item": name})]
+        if point and self.enable_motion:
+            pose = illumination_pose(target)
+            if pose is None:
+                return f"{name}太靠近底座，无法留出照射空间。", False
+            calls.append(ToolCall("arm.point_at", pose))
+        notes = rt.execute(Plan(calls=calls))
+        if not notes or any(note.startswith("✗") for note in notes):
+            return f"{name}的指令未确认，请检查坐标、位姿和连接。", False
+        if point and not self.enable_motion:
+            return f"已找到{name}，本轮没有启用机械臂运动。", False
+        if point:
+            return f"机械臂已接受照射{name}的指令。", True
+        x, y, z = (target[axis] for axis in "xyz")
+        return f"{name}的桌面坐标是{x:.1f}、{y:.1f}、{z:.1f}厘米。", True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cfg")
+    parser.add_argument("--arm-port", help="机械臂主控串口；省略时用设置中的 TCP")
+    parser.add_argument("--choose-arm-port", action="store_true", help="显示串口并选择机械臂主控")
+    parser.add_argument("--mic", type=int)
+    parser.add_argument("--state", type=Path, default=Path("runs/state.json"))
+    parser.add_argument("--count", type=int, default=20)
+    parser.add_argument("--log", type=Path, default=Path("runs/voice-acceptance.jsonl"))
+    parser.add_argument("--enable-motion", action="store_true")
+    parser.add_argument("--offline", action="store_true", help="离线文字输入和本地播报")
+    parser.add_argument("--say", help="用文字只测试一轮")
+    parser.add_argument("--speaker-test", action="store_true", help="只测试 Windows 当前输出")
+    args = parser.parse_args(argv)
+    if args.count < 1:
+        parser.error("--count 至少为 1")
+
+    with WindowsSpeaker() as speaker:
+        if args.speaker_test:
+            speaker.speak("您好，机械臂台灯的扬声器已准备好。")
+            return 0
+        if args.choose_arm_port and not args.arm_port:
+            from serial.tools.list_ports import comports
+
+            ports = sorted(port for port in comports() if not port.hwid.startswith("BTHENUM"))
+            if not ports:
+                parser.error("没有串口，请先接机械臂主控的 USB 数据线")
+            for number, port in enumerate(ports, 1):
+                print(f"{number}. {port.device}  {port.description}")
+            choice = input("输入机械臂主控串口的序号：").strip()
+            if not choice.isascii() or not choice.isdigit() or not 1 <= int(choice) <= len(ports):
+                parser.error("无效的串口序号")
+            args.arm_port = ports[int(choice) - 1].device
+        cfg = settings.load(args.cfg)
+        device = cfg.setdefault("device", {})
+        device.update(connect_timeout_s=0.6, cmd_timeout_s=0.5)
+        if args.arm_port:
+            device["serial_port"] = args.arm_port
+        cfg.setdefault("brain", {}).update(timeout_s=0.9, retry=False, max_tokens=120)
+        rt = Runtime(cfg, with_panel=False, stub_brain=args.offline)
+        try:
+            status = rt.link.status()
+            if not rt.link.last_ok:
+                raise RuntimeError("主控未返回版本兼容的状态回执，请核对端口和固件")
+            if not rt.link.ring_ready():
+                time.sleep(1.0)
+                if not rt.link.ring_ready():
+                    raise RuntimeError("未收到板间回执，请检查两块板的固件、供电和三根杜邦线")
+            demo = VoiceDemo(rt, args.state, args.enable_motion)
+            demo.brightness, demo.cct = status.light_bri, status.light_cct
+            return run(demo, speaker, args)
+        finally:
+            rt.shutdown()
+
+
+def run(demo, speaker, args):
+    args.log.parent.mkdir(parents=True, exist_ok=True)
+    total = 1 if args.say is not None else args.count
+    accepted = 0
+    with args.log.open("a", encoding="utf-8") as log:
+        session = time.time_ns()
+        for number in range(1, total + 1):
+            speech_end = None
+            text = args.say
+            row = {"session": session, "trial": number}
+            try:
+                if text is None and not args.offline:
+                    try:
+                        with recognize(configuration(), args.mic, manual_submit=False) as result:
+                            text, _, speech_end = result
+                    except (VoiceConnectionTimeout, NoSpeech, RuntimeError) as exc:
+                        row["asr_error"] = str(exc)
+                        if isinstance(exc, NoSpeech):
+                            print("本轮没有识别到完整口令。")
+                        else:
+                            speaker.speak("语音识别暂不可用，可以输入文字继续。")
+                            text = input("文字口令（回车跳过本轮）：").strip()
+                elif text is None:
+                    text = input("文字口令：").strip()
+                if text and text.strip(" 。！？!?，,") in ("退出", "结束演示"):
+                    break
+                if text:
+                    reply, info = demo.turn(text)
+                    row.update(info, text=text, reply=reply)
+                    print(f"[{number}/{total}] {text} → {reply}", flush=True)
+                    audio_start = speaker.speak(reply)
+                    delay = None if speech_end is None else round((audio_start - speech_end) * 1000)
+                    row.update(audio_submitted=True, speech_to_play_ms=delay)
+                    row["software_pass"] = bool(info["target"] and info["tools_ok"] and
+                                                delay is not None and 0 <= delay <= 3000)
+                    accepted += row["software_pass"]
+            except (OSError, RuntimeError, ValueError) as exc:
+                row["error"] = str(exc)
+                print(f"[{number}/{total}] {exc}", flush=True)
+            row.setdefault("software_pass", False)
+            log.write(json.dumps(row, ensure_ascii=False) + "\n")
+            log.flush()
+    print(f"软件判据通过 {accepted}/{total}。实机出声和动作以现场录屏为准。记录：{args.log}")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except (KeyboardInterrupt, EOFError):
+        raise SystemExit(130) from None
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None

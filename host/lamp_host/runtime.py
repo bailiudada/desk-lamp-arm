@@ -32,7 +32,7 @@ from .brain.context import DEFAULT_PERSONA, ContextManager
 from .brain.llm import DashScopeBrain, FallbackBrain
 from .config import settings
 from .link.arm_usb import ARM_MOVES, UsbArm, parse_arm_motion
-from .link.device_link import DeviceLink, Event as DevEvent, ReconnectingTcpTransport
+from .link.device_link import DeviceLink, Event as DevEvent, ReconnectingTcpTransport, SerialTransport
 from .link.lamp_usb import UsbLamp, parse_lamp_command
 from .video.source import RtspSource
 from .voice.audio import build_audio_source
@@ -59,11 +59,13 @@ class Runtime:
         self.desk_h = _desk_height_cm(cfg)
         self.link: DeviceLink | None = None
         if connect_device:
+            serial_port = dev.get("serial_port")
             # 用可重连传输：ESP32 没上电时也允许上位机启动，控制功能稍后自愈
-            self.link = DeviceLink(
-                ReconnectingTcpTransport(
+            transport = (SerialTransport(serial_port) if serial_port else ReconnectingTcpTransport(
                     dev.get("host", "192.168.1.23"), dev.get("port", 8266),
-                    dev.get("connect_timeout_s", 3.0), dev.get("reconnect_backoff")),
+                    dev.get("connect_timeout_s", 3.0), dev.get("reconnect_backoff")))
+            self.link = DeviceLink(
+                transport,
                 bounds=cfg.get("safety", {}).get("pose_bounds"),
                 cmd_timeout=dev.get("cmd_timeout_s", 5.0),
                 desk_height_cm=self.desk_h,

@@ -11,3 +11,4 @@ arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc esp32c3/LampSerial
 ```
 
 机械臂使用另一块 ESP32 主控，源码与构建入口见 [机械臂主控工程](../esp32/README.md)。
+第三周由机械臂 UART2 控灯，接线和验收见 [第三周现场联调](../docs/第三周现场联调.md)。
