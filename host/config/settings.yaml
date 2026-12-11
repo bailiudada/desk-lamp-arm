@@ -70,7 +70,15 @@ voice:
 
 brain:
   provider: aliyun      # 阿里百炼 DashScope
-  model: qwen-plus
+  # 2026-12-11 起用 qwen3.7-flash-2026-07-15。
+  # 密钥绝不写在这里：用 Windows DPAPI 存在本机 %LOCALAPPDATA%\S03_VoiceControl\dashscope.key，
+  # 由 paraformer.local_key() 读取；环境变量 DASHSCOPE_API_KEY 优先。
+  # 注意：工作区专属密钥在「工作区专属端点」会 403，必须走标准兼容端点。
+  model: qwen3.7-flash-2026-07-15
+  base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  # qwen3 系列默认带思考链；关掉后实测工具调用耗时减半，20 条正确率不变。
+  # 老模型（如 qwen-plus）不认这个字段，换模型时改成 null。
+  enable_thinking: false
   timeout_s: 8.0
   max_turns: 6          # 上下文保留最近几轮，超出的压成一句摘要
   max_chars: 6000       # 上下文硬上限，防止 token 烧穿

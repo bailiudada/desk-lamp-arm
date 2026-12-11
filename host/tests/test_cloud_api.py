@@ -138,6 +138,22 @@ class TestLlmHttp(MockServerCase):
         self.assertEqual(plan.calls[0].name, "arm.home")
         self.assertEqual(plan.calls[0].args, {})
 
+    def test_enable_thinking_is_forwarded_when_configured(self):
+        _Mock.routes["/v1/chat/completions"] = (200, "application/json", json.dumps({
+            "choices": [{"message": {"content": "好"}}],
+        }).encode())
+        brain = DashScopeBrain({"api_key": "sk-test", "enable_thinking": False})
+        brain.handle("亮一点", ContextManager().snapshot("亮一点"))
+        sent = json.loads(_Mock.requests[-1]["body"])
+        self.assertIs(sent["enable_thinking"], False)
+
+    def test_enable_thinking_absent_by_default(self):
+        _Mock.routes["/v1/chat/completions"] = (200, "application/json", json.dumps({
+            "choices": [{"message": {"content": "好"}}],
+        }).encode())
+        self._brain().handle("亮一点", ContextManager().snapshot("亮一点"))
+        self.assertNotIn("enable_thinking", json.loads(_Mock.requests[-1]["body"]))
+
     def test_http_error_raises_unavailable_with_detail(self):
         _Mock.routes["/v1/chat/completions"] = (401, "application/json", json.dumps({
             "error": {"code": "InvalidApiKey", "message": "Invalid API-key provided."},
