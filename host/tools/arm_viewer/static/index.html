@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>机械臂 3D 调试器</title>
+<style>
+  :root{--bg:#0f1420;--panel:rgba(20,27,42,.93);--line:#2b3752;--fg:#e8edf7;--muted:#9aa8c0;--ok:#4ade80;--bad:#f87171;--warn:#fbbf24}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--fg);font-family:"Segoe UI","Microsoft YaHei",sans-serif;overflow:hidden}
+  #c{position:fixed;inset:0;width:100%;height:100%;cursor:grab}
+  #c.dragging{cursor:grabbing}
+  .panel{position:fixed;top:16px;left:16px;width:352px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;backdrop-filter:blur(8px);font-size:13px;line-height:1.55}
+  h1{font-size:15px;font-weight:600;margin:0 0 4px}
+  .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
+  label{display:inline-block;width:52px;color:var(--muted)}
+  input{width:58px;background:#101827;border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:4px 6px;font-family:monospace}
+  .row{margin:5px 0}
+  button{background:#2563eb;color:#fff;border:0;border-radius:7px;padding:7px 12px;cursor:pointer;font-size:12.5px;margin:9px 6px 4px 0}
+  button.ghost{background:#334155}
+  button:disabled{opacity:.45;cursor:not-allowed}
+  button:hover:not(:disabled){filter:brightness(1.15)}
+  .out{margin-top:9px;padding:9px 10px;background:#101827;border:1px solid var(--line);border-radius:8px;font-family:monospace;font-size:11.5px;white-space:pre-wrap;max-height:270px;overflow:auto}
+  .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+  .legend{position:fixed;right:16px;top:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-size:11.5px;color:var(--muted)}
+  .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;vertical-align:middle}
+  .note{position:fixed;left:16px;bottom:14px;color:var(--muted);font-size:11.5px}
+  #mode{margin-top:8px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;font-size:11.5px}
+</style>
+<script type="importmap">
+{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div class="panel">
+  <h1>机械臂 3D 调试器</h1>
+  <div class="sub">桌面系 D：x 前 / y 左 / z 上，cm，z=0 是桌面。<br>h=<span id="h">12.0</span>，固件系 W 的 z 比 D 低 h。</div>
+  <div class="sub" id="live" style="padding:6px 8px;border:1px solid var(--line);border-radius:7px">状态：连接中…</div>
+  <div id="mode">读取运行模式…</div>
+
+  <div class="row" style="margin-top:10px"><label>x</label><input id="x" value="15"><label>y</label><input id="y" value="0"></div>
+  <div class="row"><label>z</label><input id="z" value="15"><label>pitch</label><input id="p" value="-30"></div>
+  <div class="sub" style="margin:6px 0 0">拖动粉色模型的<b>黄色末端球</b>设定目标：默认沿屏幕平面，按住 Shift 只沿桌面水平面。</div>
+
+  <button id="check">校验目标</button>
+  <button id="send">生成并下发</button>
+  <button id="sync" class="ghost">对齐到实际姿态</button>
+  <div class="out" id="out">等待输入…</div>
+</div>
+
+<div class="legend">
+  <div><span class="sw" style="background:#60a5fa"></span>实际姿态（串口实时，蓝色）</div>
+  <div><span class="sw" style="background:#f472b6"></span>目标姿态（可拖拽预览，粉色）</div>
+  <div><span class="sw" style="background:#4ade80"></span>安全限位框</div>
+  <div><span class="sw" style="background:#fbbf24"></span>目标点（拖它）</div>
+  <div id="conn" style="margin-top:6px">未连接</div>
+</div>
+
+<div class="note">蓝轴 = 桌面系 D　·　灰轴 = 固件系 W（原点在桌面上方 h）　·　拖拽空白处旋转 / 滚轮缩放</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+const L1=2.89,L2=10.43,L3=8.90,L4=17.70;
+const LIM={base:[-90,90],shoulder:[0,180],elbow:[-90,90],wrist:[-90,90]};
+const D2R=Math.PI/180,R2D=180/Math.PI;
+const $=id=>document.getElementById(id);
+let H=12.0;
+const CFG={allow_motion:false,h:12.0,bounds:{x:[5,35],y:[-25,25],z:[-2,20],pitch:[-80,0]}};
+
+const renderer=new THREE.WebGLRenderer({canvas:$('c'),antialias:true});
+renderer.setPixelRatio(devicePixelRatio);
+const scene=new THREE.Scene(); scene.background=new THREE.Color(0x0f1420);
+const camera=new THREE.PerspectiveCamera(45,innerWidth/innerHeight,.1,1000);
+camera.position.set(78,58,86);
+const controls=new OrbitControls(camera,$('c'));
+controls.target.set(15,10,0); controls.update();
+scene.add(new THREE.AmbientLight(0xffffff,.65));
+const dl=new THREE.DirectionalLight(0xffffff,.8); dl.position.set(30,60,40); scene.add(dl);
+
+function axis(len,color,origin){
+  const g=new THREE.Group();
+  g.add(new THREE.ArrowHelper(new THREE.Vector3(1,0,0),origin,len,color,len*.08,len*.04));
+  g.add(new THREE.ArrowHelper(new THREE.Vector3(0,1,0),origin,len,color,len*.08,len*.04));
+  g.add(new THREE.ArrowHelper(new THREE.Vector3(0,0,1),origin,len,color,len*.08,len*.04));
+  scene.add(g);
+}
+axis(42,0x60a5fa,new THREE.Vector3(0,0,0));
+axis(14,0x94a3b8,new THREE.Vector3(0,H,0));
+const grid=new THREE.GridHelper(100,20,0x334155,0x1f2b40); grid.position.y=0; scene.add(grid);
+const bounds=new THREE.Mesh(new THREE.BoxGeometry(30,22,50),
+  new THREE.MeshBasicMaterial({color:0x4ade80,wireframe:true,transparent:true,opacity:.16}));
+bounds.position.set(20,9,0); scene.add(bounds);
+
+// three 坐标 (x,y,z) = (x_D, z_D, y_D)：three 的 y 是竖直方向
+function fk(j){
+  const b=j.base*D2R,s=j.shoulder*D2R,e=j.elbow*D2R,w=j.wrist*D2R,a=s+e+w;
+  const pts=[];
+  const add=(r,z)=>pts.push(new THREE.Vector3(r*Math.cos(b),z+H,r*Math.sin(b)));
+  add(0,0);                                                     // W 原点（肩轴基准，桌面上方 h）
+  add(L2*Math.cos(s),L1+L2*Math.sin(s));                         // 肩关节起要叠 L1
+  add(L2*Math.cos(s)+L3*Math.cos(s+e),L1+L2*Math.sin(s)+L3*Math.sin(s+e));
+  const r=L2*Math.cos(s)+L3*Math.cos(s+e)+L4*Math.cos(a);
+  const z=L1+L2*Math.sin(s)+L3*Math.sin(s+e)+L4*Math.sin(a);
+  add(r,z);
+  return pts;
+}
+function inverse(p){
+  if(![p.x,p.y,p.z,p.pitch].every(Number.isFinite)) return {status:'INVALID_INPUT'};
+  const a=p.pitch*D2R,rad=Math.hypot(p.x,p.y);
+  const base=Math.atan2(p.y,p.x)*R2D;
+  const aa=rad-L4*Math.cos(a),bb=p.z-L1-L4*Math.sin(a);
+  const cosE=(aa*aa+bb*bb-L2*L2-L3*L3)/(2*L2*L3);
+  if(cosE>1) return {status:'OUT_OF_REACH'};
+  if(cosE<-1) return {status:'TOO_CLOSE'};
+  const e=-Math.acos(cosE);
+  const s=Math.atan2(bb,aa)-Math.atan2(L3*Math.sin(e),L2+L3*Math.cos(e));
+  const w=a-s-e;
+  const j={base:base,shoulder:s*R2D,elbow:e*R2D,wrist:w*R2D};
+  for(const k of Object.keys(LIM)) if(j[k]<LIM[k][0]||j[k]>LIM[k][1]) return {status:k.toUpperCase()+'_LIMIT',joints:j};
+  return {status:'OK',joints:j,achieved:p.pitch};
+}
+function nearest(p){
+  const exact=inverse(p);
+  if(exact.status==='OK'||exact.status==='INVALID_INPUT') return exact;
+  for(let d=1;d<=90.001;d+=1){
+    for(const sign of [1,-1]){
+      const q={...p,pitch:p.pitch+sign*d};
+      if(q.pitch<-90||q.pitch>0) continue;
+      const r=inverse(q); if(r.status==='OK') return r;
+    }
+  }
+  return exact;
+}
+
+// 两份模型各自持有 mesh，逐帧更新而不是重建几何体，才能平滑动画
+const UP=new THREE.Vector3(0,1,0);
+function makeArm(color,opacity){
+  const g=new THREE.Group(),segs=[],nodes=[];
+  const mat=new THREE.MeshStandardMaterial({color,transparent:opacity<1,opacity});
+  for(let i=0;i<3;i++){
+    const m=new THREE.Mesh(new THREE.CylinderGeometry(.75,.75,1,10),mat); g.add(m); segs.push(m);
+  }
+  for(let i=0;i<4;i++){
+    const s=new THREE.Mesh(new THREE.SphereGeometry(1.05,12,8),mat); g.add(s); nodes.push(s);
+  }
+  scene.add(g);
+  return {
+    g,
+    update(j){
+      const p=fk(j);
+      nodes.forEach((n,i)=>n.position.copy(p[i]));
+      segs.forEach((m,i)=>{
+        const dir=new THREE.Vector3().subVectors(p[i+1],p[i]),len=dir.length();
+        m.position.copy(p[i]).addScaledVector(dir,.5);
+        m.quaternion.setFromUnitVectors(UP,dir.normalize());
+        m.scale.set(1,len,1);
+      });
+    }
+  };
+}
+const armCur=makeArm(0x60a5fa,1),armTgt=makeArm(0xf472b6,.72);
+const targetSphere=new THREE.Mesh(new THREE.SphereGeometry(1.6,16,12),
+  new THREE.MeshStandardMaterial({color:0xfbbf24,emissive:0x5a3b00}));
+scene.add(targetSphere);
+
+const START={base:0,shoulder:115.7,elbow:-88.5,wrist:-76.2};
+let curJoints={...START},desiredJoints={...START},lastTarget=null;
+armCur.update(curJoints);armTgt.update(START);
+targetSphere.position.set(15,15,0);
+
+function clamp(v,k){const b=CFG.bounds[k];return Math.min(b[1],Math.max(b[0],v));}
+function setTargetFromThree(p){
+  // three (x,y,z) -> D (x, z, y)
+  const x=clamp(p.x,'x'),y=clamp(p.z,'y'),z=clamp(p.y,'z');
+  $('x').value=x.toFixed(1);$('y').value=y.toFixed(1);$('z').value=z.toFixed(1);
+  solve(false);
+}
+function setTarget(j,x,y,z){
+  armTgt.update(j);lastTarget={...j};
+  targetSphere.position.set(x,z,y);
+}
+
+// ---------- 拖拽粉色模型 ----------
+const ray=new THREE.Raycaster(),ndc=new THREE.Vector2(),plane=new THREE.Plane();
+const hit=new THREE.Vector3(),offset=new THREE.Vector3(),normal=new THREE.Vector3();
+let dragging=false;
+function setRay(e){
+  const r=$('c').getBoundingClientRect();
+  ndc.set(((e.clientX-r.left)/r.width)*2-1,-((e.clientY-r.top)/r.height)*2+1);
+  ray.setFromCamera(ndc,camera);
+}
+$('c').addEventListener('pointerdown',e=>{
+  setRay(e);
+  const hits=ray.intersectObjects([targetSphere,...armTgt.g.children],false);
+  if(!hits.length) return;                      // 没点中目标模型 -> 交给 OrbitControls 旋转
+  dragging=true;controls.enabled=false;$('c').classList.add('dragging');
+  $('c').setPointerCapture(e.pointerId);
+  if(e.shiftKey) normal.set(0,1,0);            // 水平面拖动
+  else camera.getWorldDirection(normal).negate(); // 面向相机的平面
+  plane.setFromNormalAndCoplanarPoint(normal,targetSphere.position);
+  offset.copy(ray.ray.intersectPlane(plane,hit)?hit.sub(targetSphere.position):new THREE.Vector3());
+});
+$('c').addEventListener('pointermove',e=>{
+  if(!dragging) return;
+  setRay(e);
+  if(ray.ray.intersectPlane(plane,hit)) setTargetFromThree(hit.clone().sub(offset));
+});
+function endDrag(e){
+  if(!dragging) return;
+  dragging=false;controls.enabled=true;$('c').classList.remove('dragging');
+  try{$('c').releasePointerCapture(e.pointerId);}catch(_){}
+}
+$('c').addEventListener('pointerup',endDrag);
+$('c').addEventListener('pointercancel',endDrag);
+
+// ---------- 求解 / 下发 ----------
+function solve(sendMode=false){
+  const x=+$('x').value,y=+$('y').value,z=+$('z').value,p=clamp(+$('p').value,'pitch');
+  $('p').value=p;
+  const w={x,y,z:z-H,pitch:p};
+  const r=nearest(w),ok=r.status==='OK';
+  let s='桌面系 D: ('+x+', '+y+', '+z+') pitch '+p+'\n';
+  s+='固件系 W: ('+x+', '+y+', '+(z-H).toFixed(1)+')\n';
+  s+='逆解: <span class="'+(ok?'ok':'bad')+'">'+r.status+'</span>\n';
+  if(r.joints){
+    const q=r.joints;
+    s+='joints: '+[q.base,q.shoulder,q.elbow,q.wrist].map(v=>v.toFixed(1)).join(' / ')+'\n';
+    s+='实际 pitch: '+(r.achieved!==undefined?r.achieved.toFixed(1):'-')+'\n';
+  }
+  const cmd='pose '+x.toFixed(1)+' '+y.toFixed(1)+' '+(z-H).toFixed(1)+' '+p+' 1500';
+  s+='\n串口命令（W 系）:\n'+cmd;
+  if(r.achieved!==undefined&&Math.abs(r.achieved-p)>0.5)
+    s+='\n注意：俯仰退让到 '+r.achieved.toFixed(1)+'°，固件 pose 只接受 -90~0°。';
+  if(ok) setTarget(r.joints,x,y,z);
+  else {targetSphere.position.set(x,z,y);
+        targetSphere.material.color.setHex(0xf87171);}
+  if(ok) targetSphere.material.color.setHex(0xfbbf24);
+  $('send').disabled=!ok;
+  $('out').innerHTML=s;
+  if(sendMode&&ok) send(cmd,x,y,z,p);
+  return {ok,cmd};
+}
+async function send(cmd,x,y,z,p){
+  if(!CFG.allow_motion){
+    $('out').innerHTML+='\n\n<span class="warn">只读模式：命令已生成，未下发。</span>\n'+
+      '要真的运动，启动服务时加 <b>--allow-motion</b>。';
+    return;
+  }
+  $('send').disabled=true;
+  $('out').innerHTML+='\n\n<span class="warn">正在下发…</span>';
+  try{
+    const r=await fetch('/api/move',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({x,y,z,pitch:p,ms:1500})});
+    const d=await r.json();
+    let s='\n\n<span class="'+(r.ok?'ok':'bad')+'">'+(r.ok?'已下发':'下发失败')+'</span> '+cmd;
+    if(d.error) s+='\n'+d.error;
+    if(d.reply) s+='\n回执: '+d.reply.slice(0,4).join(' | ');
+    s+='\n等待 EVT arm.arrived（蓝色模型会实时跟随）…';
+    $('out').innerHTML=s;
+  }catch(e){$('out').innerHTML+='\n<span class="bad">请求失败: '+e+'</span>';}
+  setTimeout(()=>{$('send').disabled=false;},1800);
+}
+$('check').onclick=()=>solve(false);
+$('send').onclick=()=>solve(true);
+$('sync').onclick=()=>{
+  const p=fk(desiredJoints)[4];
+  setTargetFromThree(p);$('p').value=(desiredJoints.shoulder+desiredJoints.elbow+desiredJoints.wrist).toFixed(1);
+  solve(false);
+};
+
+// ---------- 实时状态 ----------
+function connect(){
+  const proto=location.protocol==='https:'?'wss:':'ws:';
+  const ws=new WebSocket(proto+'//'+location.host+'/ws');
+  ws.onopen=()=>{$('conn').innerHTML='<span class="ok">已连接</span>';};
+  ws.onmessage=e=>{
+    const m=JSON.parse(e.data);
+    if(m.joints){
+      desiredJoints={...m.joints};              // 逐帧插值，蓝色模型平滑动画
+      const p=m.pose||{};
+      let s='<span class="ok">● '+m.source+'</span> · '+m.state+' · '+
+        'W('+(p.x??0).toFixed(1)+', '+(p.y??0).toFixed(1)+', '+(p.z??0).toFixed(1)+') pitch '+(p.pitch??0).toFixed(1)+
+        ' · ik='+m.ik;
+      if(m.last_event){const v=m.last_event;
+        s+='<br><span class="muted">到达 W('+v.x.toFixed(1)+', '+v.y.toFixed(1)+', '+v.z.toFixed(1)+') p '+v.pitch.toFixed(1)+'</span>';}
+      $('live').innerHTML=s;
+    }
+  };
+  ws.onclose=()=>{$('conn').innerHTML='<span class="bad">断开，2s 后重连</span>';setTimeout(connect,2000);};
+  ws.onerror=()=>ws.close();
+}
+connect();
+fetch('/api/config').then(r=>r.json()).then(c=>{
+  Object.assign(CFG,c);H=c.h||12.0;$('h').textContent=H.toFixed(1);
+  $('mode').innerHTML=CFG.allow_motion
+    ?'<span class="warn">运动模式</span>：点「生成并下发」会让真机移动到粉色预览位置'
+    :'<span class="ok">只读模式</span>：只生成命令；加 --allow-motion 才能下发';
+  solve(false);
+}).catch(()=>{$('mode').textContent='模式未知（按只读处理）';solve(false);});
+
+function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight,false);}
+addEventListener('resize',resize);resize();solve(false);
+function animate(){
+  requestAnimationFrame(animate);controls.update();
+  let moved=false;
+  for(const k of ['base','shoulder','elbow','wrist']){
+    const d=desiredJoints[k]-curJoints[k];
+    if(Math.abs(d)>0.02){curJoints[k]+=d*.18;moved=true;}
+    else curJoints[k]=desiredJoints[k];
+  }
+  if(moved) armCur.update(curJoints);
+  renderer.render(scene,camera);
+}
+animate();
+
+// 本地自动化调试用的只读钩子（CDP 端到端验证拖拽/下发）
+window.__armViewer={
+  values:()=>({x:+$('x').value,y:+$('y').value,z:+$('z').value,pitch:+$('p').value}),
+  targetScreen:()=>{
+    const v=targetSphere.position.clone().project(camera),r=$('c').getBoundingClientRect();
+    return {x:r.left+(v.x+1)/2*r.width,y:r.top+(1-v.y)/2*r.height};
+  },
+  solve:()=>solve(false),send:()=>solve(true),cfg:()=>CFG
+};
+
+let err=false;
+addEventListener('error',()=>{if(!err){err=true;$('out').textContent='three.js 加载失败：请检查网络后刷新。';}});
+</script>
+</body>
+</html>

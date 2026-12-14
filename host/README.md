@@ -61,11 +61,28 @@ note_utterance → snapshot → brain.handle → execute → note_action → not
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印组装好的 messages
-python -m unittest discover -s tests -v                       # 141 条单测（含 38 条面板）
+python -m unittest discover -s tests -v                       # 200 条单测（含 38 条面板、17 条 3D 调试器）
 ```
 
 有 key 想试真模型：`set DASHSCOPE_API_KEY=sk-xxx` 然后加 `--real-brain`。
 没 key、超时、限流都会抛 `BrainUnavailable`，`FallbackBrain` 捕获后只降级一次，后续直接用本地规则，不会反复打云端。
+
+## 机械臂 3D 调试器（`tools/arm_viewer/`）
+
+下发坐标前先看目标够不够得着，运动中看实际关节与位姿。**只绑 127.0.0.1，不联网；默认只读，只有显式加 `--allow-motion` 才能下发运动命令。**
+
+```bash
+pip install fastapi uvicorn pyserial        # 仅查看器需要，CI 不装
+python -m tools.arm_viewer --port COM10     # 连真机，自动开浏览器（只读）
+python -m tools.arm_viewer --port COM10 --allow-motion   # 允许页面下发
+python -m tools.arm_viewer --no-serial      # 无设备时用实机回读值演示
+```
+
+蓝色模型是串口实时回读（连续动画），粉色是**可拖拽的目标预览**：拖末端黄球设定位置，
+页面自动减 `h=12.0` 转固件系并跑逆解，显示关节角、可达状态和**实际 pitch**
+（`pose` 只接受 −90~0°，请求值可能被退让）。加 `--allow-motion` 后点「生成并下发」
+即可让真机移动到预览位置；不加则只打印命令。`tools/arm_viewer/README.md`
+里有运动学单一真源与只读开关的约束。
 
 ## 工具调用基准（S11 正确率 / S12 token）
 
