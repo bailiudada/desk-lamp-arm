@@ -229,11 +229,10 @@ bool LampApp::postEvent(EventType type, float v1, float v2, float v3) {
 
 /* ==================== 灯光 ==================== */
 
-bool LampApp::setLight(uint8_t brightness, uint8_t cct, const char* scene) {
-    if (brightness > 100 || cct > 100 || !light_.setConfirmed(brightness, cct, scene)) return false;
+void LampApp::setLight(uint8_t brightness, uint8_t cct) {
+    light_.setTarget(brightness, cct);
     cfg_.light_bri = brightness;
     cfg_.light_cct = cct;
-    return true;
 }
 
 /* ==================== 参数 ==================== */
