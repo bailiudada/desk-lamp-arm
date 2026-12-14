@@ -31,8 +31,6 @@ param(
     [switch]$Test,
     [switch]$Upload,
     [string]$Port = "COM3",
-    [ValidateSet("esp32dev", "esp32dev-ring")]
-    [string]$Environment = "esp32dev",
     [string]$BuildDir = "D:\Embedded\lianghua"
 )
 
@@ -102,13 +100,13 @@ Set-Content -Path (Join-Path $BuildDir "_BUILD_DIR.txt") -Value $warning -Encodi
 Push-Location $BuildDir
 try {
     if ($Upload) {
-        Write-Host "[build] pio run -e $Environment -t upload --upload-port $Port" -ForegroundColor Cyan
+        Write-Host "[build] pio run -e esp32dev -t upload --upload-port $Port" -ForegroundColor Cyan
         Write-Host "        (make sure no serial monitor is holding the port)" -ForegroundColor DarkGray
-        pio run -e $Environment -t upload --upload-port $Port
+        pio run -e esp32dev -t upload --upload-port $Port
     }
     else {
-        Write-Host "[build] pio run -e $Environment" -ForegroundColor Cyan
-        pio run -e $Environment
+        Write-Host "[build] pio run -e esp32dev" -ForegroundColor Cyan
+        pio run -e esp32dev
     }
     exit $LASTEXITCODE
 }

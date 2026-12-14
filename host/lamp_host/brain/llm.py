@@ -65,7 +65,6 @@ class DashScopeBrain:
         self.model = cfg.get("model", "qwen-plus")
         self.temperature = float(cfg.get("temperature", 0.6))
         self.timeout_s = float(cfg.get("timeout_s", 8.0))
-        self.retry = bool(cfg.get("retry", True))
         self.max_tokens = cfg.get("max_tokens")
         # qwen3 系列默认带思考链，实测工具调用慢一倍（本次基准均耗时 4.8s → 关闭后 1.0s）。
         # None = 不发送该字段（兼容 qwen-plus 等老模型）；显式 false 才关思考。
@@ -176,14 +175,14 @@ class DashScopeBrain:
             payload["enable_thinking"] = bool(self.enable_thinking)
 
         last: BrainUnavailable | None = None
-        for attempt in range(1 + self.retry):           # 默认限流/网关抖动重试一次
+        for attempt in range(2):                       # 限流/网关抖动重试一次
             try:
                 data = self._post(payload)
                 self.last_usage = data.get("usage") or {}
                 return self._parse(data)
             except BrainUnavailable as exc:
                 last = exc
-                if not exc.retryable or attempt == int(self.retry):
+                if not exc.retryable or attempt == 1:
                     raise
                 time.sleep(0.5)
         raise last or BrainUnavailable("未知失败")
