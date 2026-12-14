@@ -170,12 +170,12 @@ void CommandService::onSetJoints(const Frame& f) {
 }
 
 void CommandService::onSetLight(const Frame& f) {
-    if (f.payloadLen() < 2) {
+    if (f.payloadLen() < 2 || f.payload[0] > 100 || f.payload[1] > 100) {
         replyStatus(CMD_SET_LIGHT, ArmResult::InvalidArg);
         return;
     }
-    app_->setLight(f.payload[0], f.payload[1]);
-    replyStatus(CMD_SET_LIGHT, ArmResult::Ok);
+    replyStatus(CMD_SET_LIGHT, app_->setLight(f.payload[0], f.payload[1])
+                                ? ArmResult::Ok : ArmResult::NotReady);
 }
 
 void CommandService::onAction(const Frame& f) {
@@ -436,6 +436,8 @@ void CommandService::printHelp() {
     textLine(" home [T]                回机械零点");
     textLine(" stop                    立即停止");
     textLine(" light BRI CCT           亮度/色温 0..100");
+    textLine(" lightmode NAME BRI      ESP32-C3 灯效及亮度 0..100");
+    textLine(" ringstatus              ESP32-C3 板间回执检查");
     textLine(" actions                 动作表");
     textLine(" action NAME             播动作：home/nod/shake/look_l/look_r/look_c/");
     textLine("                         alert/greet/sigh/sleep/breathe/near");
@@ -506,6 +508,12 @@ void CommandService::handleTextImpl(char* line) {
 
     if (!strcmp(op, "status")) {
         textStatus();
+        return;
+    }
+
+    if (!strcmp(op, "ringstatus")) {
+        if (app_->light().ringReady()) textLine("ESP32-C3 UART 回执有效");
+        else textFail("未检测到 ESP32-C3 UART 回执");
         return;
     }
 
@@ -628,16 +636,25 @@ void CommandService::handleTextImpl(char* line) {
         return;
     }
 
-    if (!strcmp(op, "light")) {
-        if (n < 3) {
-            textFail("用法: light BRI CCT  (0..100)");
+    const bool scene = !strcmp(op, "lightmode");
+    if (scene || !strcmp(op, "light")) {
+        auto percent = [](const char* p) -> int {
+            if (!p) return -1;
+            char* end;
+            const long value = strtol(p, &end, 10);
+            return end != p && !*end && value >= 0 && value <= 100 ? (int)value : -1;
+        };
+        const int bri = percent(tok[scene ? 2 : 1]);
+        const int cct = scene ? app_->light().targetColorTemp() : percent(tok[2]);
+        if (n != 3 || bri < 0 || cct < 0 || (scene && strlen(tok[1]) > 7)) {
+            textFail(scene ? "用法: lightmode NAME BRI (0..100)" : "用法: light BRI CCT (0..100)");
             return;
         }
-        const float bri = num(1, 0.0f);
-        const float cct = num(2, 0.0f);
-        app_->setLight((uint8_t)(bri < 0 ? 0 : (bri > 100 ? 100 : bri)),
-                       (uint8_t)(cct < 0 ? 0 : (cct > 100 ? 100 : cct)));
-        textLine("light bri=%.0f cct=%.0f%s", bri, cct,
+        if (!app_->setLight((uint8_t)bri, (uint8_t)cct, scene ? tok[1] : nullptr)) {
+            textFail("灯板未确认，请检查 UART 接线、灯板程序及灯效名称");
+            return;
+        }
+        textLine("light bri=%d cct=%d%s", bri, cct,
                  app_->light().present() ? "" : "  (调光模块未接入)");
         return;
     }

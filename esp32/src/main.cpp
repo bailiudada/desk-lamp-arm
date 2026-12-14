@@ -31,6 +31,8 @@ BusServo g_bus;
 I2cLightDriver g_light_driver;
 #elif LIGHT_DRIVER == LIGHT_DRIVER_UART
 UartLightDriver g_light_driver;
+#elif LIGHT_DRIVER == LIGHT_DRIVER_RING
+RingLightDriver g_light_driver;
 #else
 NullLightDriver g_light_driver;
 #endif
@@ -87,6 +89,9 @@ void setup() {
     // 参数 → 硬件 → 位姿对齐 → 网络，顺序都在 LampApp 里
     g_app.setLog(&g_out);
     g_app.begin();
+#if LIGHT_DRIVER == LIGHT_DRIVER_RING
+    g_app.setMode(Mode::Manual);
+#endif
 
     printBanner();
     g_service.printHelp();

@@ -1,5 +1,6 @@
 #include <Adafruit_NeoPixel.h>
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -7,6 +8,8 @@ constexpr uint8_t kExternalPin = 1;
 constexpr uint8_t kBootPin = 9;
 constexpr uint8_t kPixelPin = 3;
 constexpr uint8_t kPixelCount = 24;
+constexpr uint8_t kArmRxPin = 6;
+constexpr uint8_t kArmTxPin = 7;
 constexpr uint32_t kDebounceMs = 25;
 constexpr uint32_t kSceneFrameMs = 25;
 
@@ -96,9 +99,13 @@ uint8_t preset = 0;
 LampState state = kPresets[0];
 uint32_t sceneStartedAt = 0;
 uint32_t sceneFrameAt = 0;
-char line[48];
-size_t used = 0;
-bool overflow = false;
+HardwareSerial armSerial(1);
+struct LineInput {
+  char line[48];
+  size_t used = 0;
+  bool overflow = false;
+};
+LineInput usbInput, armInput;
 
 uint8_t scaleChannel(uint8_t white, uint8_t warm) {
   const uint32_t mixed = white * (100 - state.warmth) + warm * state.warmth;
@@ -155,7 +162,7 @@ void reply(const char *kind) {
                 unsigned(state.warmth));
 }
 
-void handleLine() {
+void handleUsbLine(char *line) {
   if (strcmp(line, "GET") == 0) {
     reply("STATE");
     return;
@@ -208,12 +215,59 @@ void handleLine() {
   Serial.println("LAMP ERR");
 }
 
+void handleArmLine(const char *line) {
+  unsigned long id;
+  char name[10], extra;
+  unsigned brightness, warmth;
+  if (sscanf(line, "RING %lu %9s %u %u %c", &id, name, &brightness, &warmth, &extra) != 4 ||
+      brightness > 100 || warmth > 100) return;
+
+  const LampMode *mode = nullptr;
+  if (strcmp(name, "custom") != 0) {
+    for (const LampMode &candidate : kModes) {
+      if (strcmp(name, candidate.name) == 0) {
+        mode = &candidate;
+        break;
+      }
+    }
+    if (mode == nullptr) return;
+  }
+  const uint32_t now = millis();
+  if (state.mode != mode || state.brightness != brightness || state.warmth != warmth) {
+    if (state.mode != mode || (state.brightness == 0 && brightness != 0)) sceneStartedAt = now;
+    state = {uint8_t(brightness), uint8_t(warmth), mode};
+    showLamp(now);
+  }
+  if (id != 0) armSerial.printf("ACK %lu\n", id);
+}
+
+void readInput(Stream &port, LineInput &input, bool fromArm) {
+  while (port.available() > 0) {
+    const int ch = port.read();
+    if (ch == '\n') {
+      if (input.overflow) {
+        if (!fromArm) Serial.println("LAMP ERR");
+      } else if (input.used > 0) {
+        input.line[input.used] = '\0';
+        if (fromArm) handleArmLine(input.line);
+        else handleUsbLine(input.line);
+      }
+      input.used = 0;
+      input.overflow = false;
+    } else if (ch != '\r') {
+      if (ch < 32 || ch > 126 || input.used >= sizeof(input.line) - 1) input.overflow = true;
+      else if (!input.overflow) input.line[input.used++] = char(ch);
+    }
+  }
+}
+
 void setup() {
   externalInput.begin();
   bootButton.begin();
   ring.begin();
   showLamp(millis());
   Serial.begin(115200);
+  armSerial.begin(115200, SERIAL_8N1, kArmRxPin, kArmTxPin);
 }
 
 void loop() {
@@ -229,24 +283,7 @@ void loop() {
     showLamp(now);
   }
 
-  while (Serial.available() > 0) {
-    const int ch = Serial.read();
-    if (ch == '\n') {
-      if (overflow) {
-        Serial.println("LAMP ERR");
-      } else if (used > 0) {
-        line[used] = '\0';
-        handleLine();
-      }
-      used = 0;
-      overflow = false;
-    } else if (ch != '\r') {
-      if (ch < 32 || ch > 126 || used >= sizeof(line) - 1) {
-        overflow = true;
-      } else if (!overflow) {
-        line[used++] = char(ch);
-      }
-    }
-  }
+  readInput(Serial, usbInput, false);
+  readInput(armSerial, armInput, true);
   delay(1);
 }

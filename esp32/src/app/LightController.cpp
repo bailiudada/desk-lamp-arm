@@ -31,6 +31,7 @@ uint8_t approach(uint8_t current, uint8_t target, uint8_t step) {
 
 void LightController::begin(LightDriver* driver, uint8_t brightness, uint8_t cct) {
     driver_ = driver;
+    if (driver_) driver_->begin();
     target_bri_ = brightness > 100 ? 100 : brightness;
     target_cct_ = cct > 100 ? 100 : cct;
     out_bri_ = 0;  // 上电从灭开始，避免接通瞬间闪一下
@@ -48,6 +49,21 @@ void LightController::push(uint8_t bri, uint8_t cct) {
 void LightController::setTarget(uint8_t brightness, uint8_t cct) {
     target_bri_ = brightness > 100 ? 100 : brightness;
     target_cct_ = cct > 100 ? 100 : cct;
+}
+
+bool LightController::setConfirmed(uint8_t bri, uint8_t cct, const char* scene) {
+    if (!driver_ || !driver_->hasRing()) {
+        if (scene) return false;
+        setTarget(bri, cct);
+        return true;
+    }
+    if (!driver_->confirm(scene ? scene : "custom", bri, cct)) return false;
+    setTarget(bri, cct);
+    out_bri_ = bri;
+    out_cct_ = cct;
+    ring_scene_ = scene != nullptr;
+    flash_times_ = 0;
+    return true;
 }
 
 bool LightController::preset(LightPreset p) {
@@ -74,6 +90,7 @@ void LightController::flash(uint8_t times) {
 
 void LightController::update(uint32_t now) {
     if (!driver_) return;
+    driver_->poll(now);
 
     /* ---- 1) 提醒闪烁优先：占用整帧输出，不再走渐变 ---- */
     if (flash_times_ > 0) {
@@ -104,7 +121,7 @@ void LightController::update(uint32_t now) {
         uint8_t cct = next_cct;
 
         /* ---- 3) 呼吸叠加：只调制亮度，不改色温 ---- */
-        if (breathing_ && target_bri_ > 0) {
+        if (breathing_ && !ring_scene_ && target_bri_ > 0) {
             breathe_ms_ += kRampPeriodMs;
             const float phase = (float)(breathe_ms_ % (uint32_t)kBreathPeriodMs) / kBreathPeriodMs;
             const float wave = sinf(phase * 6.2831853f);  // -1..1
