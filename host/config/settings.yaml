@@ -24,10 +24,9 @@ device:
   reconnect_backoff: [1, 2, 4, 8, 10]
 
 camera:
-  # 现阶段（相机未到）：PC 自带摄像头走 UVC，视觉 demo 直接读这里。
-  # 新硬件 = Orbbec ASTRA PRO：RGB 走 UVC（同样用 uvc_*），深度走 Orbbec SDK，
-  # 到货后在这里加 depth 配置（设备序列号、对齐模式、深度单位）。
-  uvc_index: 0
+  # 现用 Orbbec ASTRA PRO：彩色（RGB）走 UVC（uvc_*），深度走 OpenNI2（vision.depth）。
+  # PC 自带摄像头也能跑 demo（--camera 1，或改成对应的序号/设备名）。
+  uvc_index: astra           # 按 DirectShow 设备名解析（astra/orbbec）；插拔后序号会变，别写死数字
   uvc_width: 640
   uvc_height: 480
   uvc_fps: 30
@@ -129,6 +128,8 @@ vision:
   # payload 里 mode=approx。深度接上后 mode=depth，坐标才可用于照准。
   depth:
     enabled: false
+    backend: openni2            # openni2 = Astra Pro 老款（OpenNI 协议）；orbbec_sdk = pyorbbecsdk2 新设备
+    openni2_dir: null           # null = 读 OPENNI2_REDIST；否则填 …\OpenNI2\Redist
     serial: ""                  # ASTRA PRO 序列号，多台相机时锁定同一台
     calib: "calib/latest_T.json"  # 4×4 外参产物，相机一移动就重标
     min_points: 30              # 框内有效点少于此值判 sparse，坐标返回 null

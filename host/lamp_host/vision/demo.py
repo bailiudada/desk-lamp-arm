@@ -29,6 +29,7 @@ from ..config import settings
 from ..video.source import UvcSource
 from .engine import VisionEngine
 from .statefile import write_state
+from .aiview import to_ai_snapshot
 
 # COCO-17 骨架连线（0 鼻, 1/2 眼, 3/4 耳, 5/6 肩, 7/8 肘, 9/10 腕,
 # 11/12 髋, 13/14 膝, 15/16 踝）
@@ -88,8 +89,8 @@ def draw(frame, payload: dict, fps: float) -> None:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="S02 视觉 demo（UVC 摄像头 + YOLO）")
     ap.add_argument("--cfg", default=None, help="settings.yaml 路径")
-    ap.add_argument("--camera", default="0",
-                    help="摄像头序号（0/1）或 OpenCV 能识别的字符串")
+    ap.add_argument("--camera", default="astra",
+                    help="摄像头序号（0/1）、设备名片段（如 astra/auto）或 OpenCV 字符串；插拔后序号会变，默认按名字找 Astra")
     ap.add_argument("--width", type=int, default=0)
     ap.add_argument("--height", type=int, default=0)
     ap.add_argument("--fps", type=float, default=30.0)
@@ -104,6 +105,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="每秒整份覆盖写这个 JSON 文件（给其他进程轮询最新状态）")
     ap.add_argument("--state-every", type=float, default=1.0,
                     help="--state 的覆盖间隔（秒）")
+    ap.add_argument("--ai-state", default=None,
+                    help="给大模型看的最新场景快照（scene_v1）每 --ai-every 秒覆盖写")
+    ap.add_argument("--ai-jsonl", default=None,
+                    help="把 scene_v1 快照追加写 JSONL（历史，喂线上 AI）")
+    ap.add_argument("--ai-every", type=float, default=2.0,
+                    help="--ai-state/--ai-jsonl 的写入间隔（秒，默认 2）")
     ap.add_argument("--overlay-url", default=None,
                     help="把结果推到面板，如 http://127.0.0.1:8080")
     ap.add_argument("--duration", type=float, default=0.0, help="跑几秒后退出（0=一直跑）")
@@ -125,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
     cam_h = a.height or 480
     src = UvcSource(a.camera, width=cam_w, height=cam_h, fps=a.fps)
     src.open()
-    first = src.read(timeout=5.0)
+    first = src.read(timeout=25.0)  # DSHOW 冷启动+MJPG 重协商可达十几秒
     if first is None:
         print(f"[vision] 打不开摄像头 {a.camera!r}。"
               "检查占用、换 --camera 1，或用 Windows 相机 App 试一眼。")
@@ -140,6 +147,15 @@ def main(argv: list[str] | None = None) -> int:
     if state_path:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"[vision] 最新状态每 {a.state_every:g} 秒覆盖写到 {state_path}")
+    ai_state = Path(a.ai_state) if a.ai_state else None
+    ai_log = Path(a.ai_jsonl) if a.ai_jsonl else None
+    for _p in (ai_state, ai_log):
+        if _p:
+            _p.parent.mkdir(parents=True, exist_ok=True)
+    if ai_state:
+        print(f"[vision] AI 场景快照每 {a.ai_every:g} 秒覆盖写到 {ai_state}")
+    if ai_log:
+        print(f"[vision] AI 场景快照每 {a.ai_every:g} 秒追加写到 {ai_log}")
 
     print(f"[vision] 摄像头 {a.camera} 已打开 {first.image.shape[1]}x{first.image.shape[0]}，"
           f"模型 {v.get('detector', 'yolo11n.pt')} / {v.get('pose_model', 'yolo11n-pose.pt')}，"
@@ -149,10 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     last_print = 0.0
     last_overlay = 0.0
     last_state = 0.0
+    last_ai = 0.0
     fps = 0.0
     n = 0
     try:
-        with (open(out_path, "a", encoding="utf-8") if out_path else _NullCtx()) as fh:
+        with (open(out_path, "a", encoding="utf-8") if out_path else _NullCtx()) as fh, \
+                (open(ai_log, "a", encoding="utf-8") if ai_log else _NullCtx()) as fh_ai:
             while True:
                 t0 = time.monotonic()
                 if a.duration and t0 - start >= a.duration:
@@ -176,6 +194,18 @@ def main(argv: list[str] | None = None) -> int:
                     except OSError as exc:   # 被别的程序锁住时不要拖垮 demo
                         print(f"[vision] 写 {state_path} 失败：{exc}，后续不再尝试")
                         state_path = None
+                if (ai_state or ai_log) and time.monotonic() - last_ai >= a.ai_every:
+                    last_ai = time.monotonic()
+                    snap = to_ai_snapshot(payload)
+                    if ai_log:
+                        fh_ai.write(json.dumps(snap, ensure_ascii=False) + "\n")
+                        fh_ai.flush()
+                    if ai_state:
+                        try:
+                            write_state(ai_state, snap, indent=2)
+                        except OSError as exc:
+                            print(f"[vision] 写 {ai_state} 失败：{exc}，后续不再尝试")
+                            ai_state = None
                 if a.overlay_url and time.monotonic() - last_overlay >= 0.1:
                     last_overlay = time.monotonic()
                     _post_overlay(a.overlay_url, payload)

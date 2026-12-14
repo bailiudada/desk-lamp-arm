@@ -3,39 +3,49 @@
 这是 S02 的主入口。demo 和 runtime 都只跟它打交道，不直接碰 ultralytics：
 
     engine = VisionEngine(cfg)
-    payload = engine.process(frame)      # 完整 JSON（给面板 / 上下文 / 日志 / LLM）
-    objs = engine.detect(frame)          # 兼容 vision.base.Detector 协议
+    payload = engine.process(frame)                  # 无深度：mode=approx
+    payload = engine.process(frame, depth=depth)     # 有深度：mode=depth
 
 输出契约（``payload``）
------------------------
+----------------------
 ::
 
     {
       "source": "vision",
       "ts": 1765...,                  # epoch 秒
       "frame": {"width": 640, "height": 480},
+      "depth": {"available": true, "mode": "depth"},
       "detections": [
         {"id": 3, "name": "杯子", "conf": 0.91,
-         "box": [176, 318, 252, 396],     # 像素 x1,y1,x2,y2
-         "center": [214.0, 357.0],        # 像素中心
-         "x": 21.4, "y": 7.8, "z": 0.0}   # 桌面坐标 cm（z 等深度相机）
+         "box": [176, 318, 252, 396], "center": [214.0, 357.0],
+         "frame": "desk", "unit": "cm",     # 坐标系/单位：见 docs/坐标系规范.md
+         "x": 21.4, "y": 7.8, "z": 7.2,     # 桌面坐标 cm（无效时三者都是 null）
+         "n_points": 128, "valid": true, "reason": null,
+         "mode": "depth"}                    # depth | approx
       ],
       "pose": {
         "present": true, "box": [...], "conf": 0.93,
-        "landmarks": [[x, y, vis] x17],   # COCO-17，面板直接画
-        "angle": 31.2,                    # 前倾角（喂 HunchMonitor 的那个）
-        "status": "hunch" | "upright" | "unknown",
-        "hunched": true,                  # HunchMonitor 当前是否在计时
-        "alert": false                    # 本帧是否触发提醒（过了 3s 持续 + 冷却）
+        "landmarks": [[x, y, vis] x17],
+        "angle": 31.2, "status": "hunch" | "upright" | "unknown",
+        "hunched": true, "alert": false,
+        "depth_mm": 812.0                   # 只有 depth+calib 且躯干可见时才有
       }
     }
 
-``pose`` 为 None 表示这帧没看到人；``detections`` 里的坐标是近似值，
-标定后由 ``pixel_to_desk`` 单点替换成四点单应（不要另起一套坐标系）。
+规则（按 docs/坐标系规范.md，评审 bailiudada 要求）：
+
+* ``valid`` = 这条坐标能否直接用于控制机械臂。为 false 时 ``x/y/z`` 必须是 null，
+  ``reason`` 说明原因：``no_depth`` / ``sparse`` / ``no_calib`` / ``low_conf``。
+* 有深度、已标定：``x/y`` 取框内有效点云中位数，``z`` 取 90 分位（物体上表面），
+  ``n_points`` 是参与计算的点数，少于 ``vision.depth.min_points`` 判 ``sparse``。
+* 有深度、没标定：没有可信坐标，全部 null（``reason=no_calib``）。
+* 没深度：沿用 ``pixel_to_desk`` 的近似坐标、``mode=approx``、``n_points=0``；
+  只够"大概指个方向"，不应拿去闭环控制。
 """
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from ..config import settings
@@ -45,12 +55,28 @@ from .track import BoxTracker
 from .yolo import YoloDetector, YoloPose
 
 
+def measurement_fields(x=None, y=None, z=None, *, n_points: int = 0,
+                       mode: str = "approx", reason: str | None = None,
+                       frame: str = "desk", unit: str = "cm") -> dict:
+    """按规范拼一条检测的坐标字段。纯 Python，CI（不装 numpy）也能测。"""
+    valid = x is not None and y is not None and z is not None
+    if not valid and reason is None:
+        reason = "no_depth"
+    if valid:
+        reason = None
+        x, y, z = round(float(x), 1), round(float(y), 1), round(float(z), 1)
+    return {"x": x, "y": y, "z": z, "n_points": int(n_points),
+            "valid": bool(valid), "reason": reason,
+            "frame": frame, "unit": unit, "mode": mode}
+
+
 class VisionEngine:
     """检测 + 骨架 + 驼背 + 跟踪，一个实例可以跨帧持有状态（id/计时）。"""
 
     def __init__(self, cfg: dict | None = None, detector: Any = None,
                  pose: Any = None, tracker: BoxTracker | None = None):
-        v = settings.get(cfg or {}, "vision", {}) or {}
+        cfg = cfg or {}
+        v = settings.get(cfg, "vision", {}) or {}
         self.cfg = v
         self.conf = float(v.get("conf", 0.35))
         self.threshold = float(v.get("hunch_angle_deg", 25.0))
@@ -83,6 +109,14 @@ class VisionEngine:
             cooldown_s=float(v.get("hunch_cooldown_s", 30.0)),
         )
 
+        d = v.get("depth", {}) or {}
+        self.depth_enabled = bool(d.get("enabled", False))
+        self.min_points = int(d.get("min_points", 30))
+        self.max_mm = float(d.get("max_range_cm", 120.0)) * 10.0
+        self.calib_file = d.get("calib") or ""
+        self._calib = None
+        self._calib_loaded = False
+
     # ---------------- 单帧处理 ----------------
     def detect(self, frame) -> list[Detection]:
         """兼容 ``vision.base.Detector`` 协议。"""
@@ -96,18 +130,21 @@ class VisionEngine:
                 pass
 
     # ---------------- 主入口 ----------------
-    def process(self, frame, now: float | None = None) -> dict:
+    def process(self, frame, now: float | None = None,
+                depth: Any = None) -> dict:
         """跑完整链路，返回上面的 JSON 契约。
 
-        没检测到人时 ``pose=None``，驼背计时清零（走开了就按坐直处理）。
+        ``depth`` 是 ``vision.depth.DepthFrame``（与 RGB 已对齐）。传了深度但
+        ``calib`` 文件不存在时，检测坐标全部 null 并标 ``reason=no_calib``，
+        不会假装有测量值。
         """
         if frame is None:
             return self._empty_payload()
 
+        mode = "depth" if depth is not None else "approx"
         h, w = frame.shape[:2]
         dets = self.detector.detect(frame)
 
-        # 先跟踪拿稳定 id，再拼 JSON
         boxes = [d.box or (0, 0, 0, 0) for d in dets]
         ids = self.tracker.update([(b, d.name) for b, d in zip(boxes, dets)])
 
@@ -123,31 +160,90 @@ class VisionEngine:
             pose["hunched"] = self.hunch.hunched
             pose["alert"] = bool(alert)
 
-        out = {
+        calib = self._calibration() if depth is not None else None
+        det_json = [self._det_to_json(d, i, depth, calib)
+                    for d, i in zip(dets, ids)]
+        if depth is not None and calib is not None and pose:
+            self._pose_depth(pose, depth, calib)
+
+        return {
             "source": "vision",
             "ts": round(time.time(), 3),
             "frame": {"width": int(w), "height": int(h)},
-            "detections": [
-                self._det_to_json(d, i) for d, i in zip(dets, ids)
-            ],
+            "detections": det_json,
+            "depth": {"available": depth is not None, "mode": mode},
             "pose": pose,
         }
-        return out
 
-    def _det_to_json(self, d: Detection, det_id: int) -> dict:
+    # ---------------- 深度 ----------------
+    def _calibration(self):
+        """懒加载 4×4 外参；找不到就返回 None（坐标会标 no_calib）。"""
+        if not self._calib_loaded:
+            self._calib_loaded = True
+            self._calib = None
+            if self.calib_file:
+                from .depth import Calib
+                for cand in self._calib_candidates():
+                    if cand.is_file():
+                        self._calib = Calib.load(cand)
+                        break
+        return self._calib
+
+    def _calib_candidates(self) -> list[Path]:
+        p = Path(self.calib_file)
+        here = Path(__file__).resolve().parents[2]      # host/
+        return [p, here / p, Path.cwd() / p]
+
+    def _det_to_json(self, d: Detection, det_id: int,
+                     depth: Any, calib: Any) -> dict:
         box = list(d.box) if d.box else None
-        center = [round((box[0] + box[2]) / 2.0, 1),
-                  round((box[1] + box[3]) / 2.0, 1)] if box else None
-        return {
-            "id": int(det_id),
-            "name": d.name,
-            "conf": round(float(d.conf), 3),
-            "box": box,
-            "center": center,
-            "x": round(float(d.x), 1),
-            "y": round(float(d.y), 1),
-            "z": round(float(d.z), 1),
-        }
+        center = ([round((box[0] + box[2]) / 2.0, 1),
+                   round((box[1] + box[3]) / 2.0, 1)] if box else None)
+        item = {"id": int(det_id), "name": d.name,
+                "conf": round(float(d.conf), 3), "box": box, "center": center}
+
+        if depth is None or box is None:
+            # 没深度：pixel_to_desk 近似，mode=approx；只够指个大概方向
+            item.update(measurement_fields(d.x, d.y, 0.0, n_points=0,
+                                           mode="approx"))
+        elif calib is None:
+            from .depth import sample_depth
+            _, n = sample_depth(depth.depth_mm, box, max_mm=self.max_mm)
+            item.update(measurement_fields(None, None, None, n_points=n,
+                                           mode="depth", reason="no_calib"))
+        else:
+            m = calib.measure_box(
+                depth.depth_mm, box, intr=depth.intr,
+                min_points=self.min_points, max_mm=self.max_mm)
+            m.update({"frame": "desk", "unit": "cm", "mode": "depth"})
+            item.update(m)
+        return item
+
+    def _pose_depth(self, pose: dict, depth: Any, calib: Any) -> None:
+        u, v = self._pose_center(pose.get("landmarks") or [])
+        if u is None:
+            return
+        from .depth import sample_depth
+        z_mm, _ = sample_depth(depth.depth_mm, (u - 12, v - 12, u + 12, v + 12),
+                               max_mm=self.max_mm, step=2)
+        if z_mm is None:
+            return
+        desk = calib.to_desk(u, v, z_mm, depth.intr)
+        if desk is None:
+            return
+        pose["depth_mm"] = round(z_mm, 1)
+        pose["desk"] = {"x": desk[0], "y": desk[1], "z": desk[2],
+                        "frame": "desk", "unit": "cm"}
+
+    @staticmethod
+    def _pose_center(landmarks: list) -> tuple[float | None, float | None]:
+        """肩+髋的可见中点：比取头部更稳（低头/抬头时骨架也大致跟着躯干）。"""
+        pts = [landmarks[i][:2] for i in (5, 6, 11, 12)
+               if i < len(landmarks) and landmarks[i][2] > 0.3]
+        if not pts:
+            return None, None
+        return (sum(p[0] for p in pts) / len(pts),
+                sum(p[1] for p in pts) / len(pts))
 
     def to_ctx(self, dets: list[Detection]) -> list[dict]:
         """转 ``ContextManager.set_objects()`` 的形状（只保留 name/conf/x/y/z）。"""
@@ -156,7 +252,9 @@ class VisionEngine:
     def _empty_payload(self) -> dict:
         return {"source": "vision", "ts": round(time.time(), 3),
                 "frame": {"width": 0, "height": 0},
-                "detections": [], "pose": None}
+                "detections": [],
+                "depth": {"available": False, "mode": "approx"},
+                "pose": None}
 
 
 def desk_xy(px: float, py: float, frame_w: int, frame_h: int,
@@ -165,4 +263,4 @@ def desk_xy(px: float, py: float, frame_w: int, frame_h: int,
     return pixel_to_desk(px, py, frame_w, frame_h, span_cm=span_cm, near_cm=near_cm)
 
 
-__all__ = ["VisionEngine", "desk_xy", "estimate_posture"]
+__all__ = ["VisionEngine", "desk_xy", "estimate_posture", "measurement_fields"]

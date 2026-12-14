@@ -11,10 +11,18 @@ import unittest
 import uuid
 from pathlib import Path
 
-from lamp_host.vision import statefile
+from lamp_host.vision import measurement_fields, statefile
 from lamp_host.vision.scene import describe_scene, fallback_action
 from lamp_host.vision.base import (Detection, HunchMonitor, NullDetector,
                                    detections_to_ctx, pixel_to_desk)
+
+try:                                    # CI 不装 numpy，深度用例整体跳过
+    import numpy as np
+    from lamp_host.vision.depth import (Calib, DepthFrame, Intrinsics,
+                                        camera_point, sample_depth)
+except ModuleNotFoundError:             # pragma: no cover
+    np = None
+    Calib = DepthFrame = Intrinsics = camera_point = sample_depth = None
 from lamp_host.vision.posture import (estimate as posture_estimate,
                                       head_drop_ratio, torso_tilt_deg)
 from lamp_host.vision.track import BoxTracker, iou
@@ -327,6 +335,316 @@ class TestStateFile(unittest.TestCase):
             self.assertTrue(raw.endswith("\n"))
         finally:
             p.unlink(missing_ok=True)
+
+
+def _intr(fx=600.0, fy=600.0, cx=320.0, cy=240.0) -> Intrinsics:
+    return Intrinsics(fx=fx, fy=fy, cx=cx, cy=cy, width=640, height=480)
+
+
+def _scale_T(s=0.1, t=(0.0, 0.0, 0.0)):
+    """相机 mm → 桌面 cm 的最简外参：等比缩放 + 平移。"""
+    return np.array([[s, 0, 0, t[0]], [0, s, 0, t[1]],
+                     [0, 0, s, t[2]], [0, 0, 0, 1.0]])
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestDepthSampling(unittest.TestCase):
+    def test_returns_median_and_count(self):
+        z = np.zeros((40, 40), dtype=np.uint16)
+        z[8:32, 8:32] = 800
+        z[12, 12] = 0                       # 空洞
+        z[13, 13] = 20000                   # 超量程
+        med, n = sample_depth(z, (6, 6, 34, 34))
+        self.assertEqual(med, 800.0)
+        self.assertGreater(n, 0)
+        self.assertLess(n, 24 * 24)         # 0 和超量程都被剔掉
+
+    def test_none_when_no_valid_pixel(self):
+        self.assertEqual(sample_depth(np.zeros((20, 20), np.uint16),
+                                      (0, 0, 20, 20)), (None, 0))
+        self.assertEqual(sample_depth(None, (0, 0, 1, 1)), (None, 0))
+        self.assertEqual(sample_depth(np.zeros((20, 20), np.uint16),
+                                      None), (None, 0))
+
+    def test_camera_point_known(self):
+        self.assertEqual(camera_point(320, 240, 1000, _intr()),
+                         (0.0, 0.0, 1000.0))
+        x, y, _ = camera_point(620, 240, 1000, _intr())
+        self.assertAlmostEqual(x, 500.0)
+        self.assertAlmostEqual(y, 0.0)
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestCalib(unittest.TestCase):
+    def _calib(self) -> Calib:
+        return Calib(_scale_T(), desk_height_cm=12.0)
+
+    def test_to_desk_subtracts_height(self):
+        self.assertEqual(self._calib().to_desk(320, 240, 1000, _intr()),
+                         (0.0, 0.0, 88.0))          # 100cm - h
+
+    def test_from_points_recovers_transform(self):
+        # pd 是 T 输出（含 z_world=100），to_desk 再减 h=12 → 88
+        pd = [(0.0, 0.0, 100.0), (20.0, 0.0, 100.0),
+              (0.0, 10.0, 100.0), (20.0, 10.0, 100.0)]
+        pc = [(x / 0.1, y / 0.1, 1000.0) for x, y, _ in pd]
+        cal = Calib.from_points(pc, pd, desk_height_cm=12.0)
+        self.assertLess(cal.residual_mm["mean"], 1.0)
+        self.assertEqual(cal.to_desk(320, 240, 1000, _intr()), (0.0, 0.0, 88.0))
+
+    def test_from_points_rejects_bad_residual(self):
+        pd = [(0.0, 0.0, 100.0), (20.0, 0.0, 100.0),
+              (0.0, 10.0, 100.0), (20.0, 10.0, 156.0)]   # 第 4 点偏 56mm
+        pc = [(x / 0.1, y / 0.1, 1000.0) for x, y, _ in pd]
+        with self.assertRaises(ValueError):
+            Calib.from_points(pc, pd, desk_height_cm=12.0)
+
+    def test_requires_four_points(self):
+        with self.assertRaises(ValueError):
+            Calib.from_points([(0, 0, 1000)] * 3, [(0, 0, 100)] * 3)
+
+    def test_measure_box_valid(self):
+        z = np.zeros((480, 640), dtype=np.uint16)
+        z[100:200, 100:200] = 1000
+        out = self._calib().measure_box(z, (100, 100, 200, 200), intr=_intr())
+        self.assertTrue(out["valid"])
+        self.assertIsNone(out["reason"])
+        self.assertGreaterEqual(out["n_points"], 30)
+        self.assertEqual(out["z"], 88.0)            # 1000mm*0.1 - 12
+        self.assertLess(out["x"], 0.0)              # 中心在 cx=320 左侧
+
+    def test_measure_box_sparse(self):
+        z = np.full((480, 640), 1000, dtype=np.uint16)
+        out = self._calib().measure_box(z, (10, 10, 18, 18), intr=_intr())
+        self.assertFalse(out["valid"])
+        self.assertEqual(out["reason"], "sparse")
+        self.assertIsNone(out["x"])
+        self.assertIsNone(out["z"])
+
+    def test_measure_box_no_depth(self):
+        out = self._calib().measure_box(np.zeros((480, 640), np.uint16),
+                                        (100, 100, 200, 200), intr=_intr())
+        self.assertEqual(out["reason"], "no_depth")
+        self.assertEqual(out["n_points"], 0)
+
+    def test_save_load_roundtrip(self):
+        d = Path("runs") / f"calib_{uuid.uuid4().hex[:8]}"
+        try:
+            p = self._calib().save(d / "latest_T.json")
+            cal = Calib.load(p)
+            self.assertEqual(cal.to_desk(320, 240, 1000, _intr()), (0.0, 0.0, 88.0))
+            self.assertIn("T", json.loads(p.read_text(encoding="utf-8")))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestMeasurementFields(unittest.TestCase):
+    """纯 Python：CI 不装 numpy 也必须跑到这几条（评审要求）。"""
+
+    def test_valid_rounds_and_tags(self):
+        f = measurement_fields(1.24, -2.0, 3.35, n_points=42)
+        self.assertEqual((f["x"], f["y"], f["z"]), (1.2, -2.0, 3.4))
+        self.assertTrue(f["valid"])
+        self.assertIsNone(f["reason"])
+        self.assertEqual((f["frame"], f["unit"], f["mode"]),
+                         ("desk", "cm", "approx"))
+
+    def test_invalid_nulls_and_keeps_reason(self):
+        f = measurement_fields(None, 1.0, None, n_points=3, reason="sparse")
+        self.assertFalse(f["valid"])
+        self.assertIsNone(f["x"])
+        self.assertIsNone(f["z"])
+        self.assertEqual(f["reason"], "sparse")
+
+    def test_default_reason_is_no_depth(self):
+        self.assertEqual(measurement_fields()["reason"], "no_depth")
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestEngineDepth(unittest.TestCase):
+    class _Frame:
+        shape = (480, 640, 3)
+
+    class _Detector:
+        def detect(self, frame):
+            return [Detection("杯子", 0.9, box=(100, 100, 200, 200),
+                              x=21.4, y=7.8)]
+
+        def close(self):
+            pass
+
+    class _Pose:
+        def estimate(self, frame):
+            return {"angle": 8.0, "landmarks": [[100, 100, 0.9]] * 17,
+                    "box": [0, 0, 10, 10], "conf": 0.9, "keypoints": None}
+
+        def close(self):
+            pass
+
+    def _engine(self, calib=None):
+        from lamp_host.vision.engine import VisionEngine
+        eng = VisionEngine({}, detector=self._Detector(), pose=self._Pose())
+        if calib is not None:
+            eng._calib = calib
+            eng._calib_loaded = True
+        return eng
+
+    def _depth(self, mm=1000):
+        return DepthFrame(np.full((480, 640), mm, dtype=np.uint16), _intr())
+
+    def test_calibrated_gives_valid_desk_coords(self):
+        p = self._engine(Calib(_scale_T(), 12.0)).process(
+            self._Frame(), now=0.0, depth=self._depth())
+        self.assertEqual(p["depth"], {"available": True, "mode": "depth"})
+        d = p["detections"][0]
+        self.assertTrue(d["valid"])
+        self.assertEqual(d["mode"], "depth")
+        self.assertEqual((d["frame"], d["unit"]), ("desk", "cm"))
+        self.assertAlmostEqual(d["z"], 88.0)
+        self.assertGreaterEqual(d["n_points"], 30)
+
+    def test_pose_gets_desk_point(self):
+        p = self._engine(Calib(_scale_T(), 12.0)).process(
+            self._Frame(), now=0.0, depth=self._depth())
+        self.assertEqual(p["pose"]["depth_mm"], 1000.0)
+        self.assertEqual(p["pose"]["desk"]["frame"], "desk")
+        self.assertAlmostEqual(p["pose"]["desk"]["z"], 88.0, places=1)
+
+    def test_depth_without_calib_is_null(self):
+        p = self._engine().process(self._Frame(), now=0.0, depth=self._depth())
+        d = p["detections"][0]
+        self.assertFalse(d["valid"])
+        self.assertIsNone(d["x"])
+        self.assertIsNone(d["y"])
+        self.assertIsNone(d["z"])
+        self.assertEqual(d["reason"], "no_calib")
+        self.assertGreater(d["n_points"], 0)
+
+    def test_approx_without_depth(self):
+        p = self._engine().process(self._Frame(), now=0.0)
+        d = p["detections"][0]
+        self.assertEqual(p["depth"], {"available": False, "mode": "approx"})
+        self.assertEqual(d["mode"], "approx")
+        self.assertTrue(d["valid"])
+        self.assertEqual((d["x"], d["y"], d["z"]), (21.4, 7.8, 0.0))
+        self.assertEqual(d["n_points"], 0)
+
+
+class TestOpenNIBackend(unittest.TestCase):
+    def test_missing_dll_raises_actionable_error(self):
+        from lamp_host.vision.openni2 import OniCamera, find_dll
+        if find_dll() is not None:
+            self.skipTest("本机已装 OpenNI2，跳过缺失路径")
+        with self.assertRaises(RuntimeError) as ctx:
+            OniCamera().open()
+        self.assertIn("OpenNI2.dll", str(ctx.exception))
+        self.assertIn("OPENNI2_REDIST", str(ctx.exception))
+
+
+class TestAiSnapshot(unittest.TestCase):
+    def test_empty_payload(self):
+        from lamp_host.vision.aiview import VERSION, to_ai_snapshot
+        s = to_ai_snapshot(None)
+        self.assertEqual(s["v"], VERSION)
+        self.assertEqual(s["objects"], [])
+        self.assertEqual(s["count"], 0)
+        self.assertFalse(s["person"]["present"])
+        self.assertEqual(s["frame"], {"w": None, "h": None})
+        self.assertFalse(s["truncated"])
+
+    def test_objects_center_pixel_norm_and_pos(self):
+        from lamp_host.vision.aiview import to_ai_snapshot
+        payload = {
+            "ts": 1000.0, "frame": {"width": 640, "height": 480},
+            "detections": [
+                {"id": 1, "name": "手机", "conf": 0.812,
+                 "box": [200, 100, 260, 200], "center": [230.0, 150.0],
+                 "x": 12.3, "y": -4.5, "z": 0.0, "valid": True,
+                 "mode": "approx", "reason": None},
+                {"id": 2, "name": "书", "conf": 0.5,
+                 "box": [0, 0, 100, 100], "center": None,
+                 "x": None, "y": None, "z": None, "valid": False,
+                 "mode": "depth", "reason": "no_calib"},
+            ],
+            "pose": None,
+        }
+        s = to_ai_snapshot(payload)
+        self.assertEqual(s["count"], 2)
+        o = s["objects"][0]
+        self.assertEqual(o["name"], "手机")
+        self.assertEqual(o["center_px"], [230.0, 150.0])
+        self.assertAlmostEqual(o["center_norm"][0], 0.359, delta=1e-3)
+        self.assertAlmostEqual(o["center_norm"][1], 0.3125, delta=1e-3)
+        self.assertEqual(o["pos_cm"], [12.3, -4.5, 0.0])
+        self.assertAlmostEqual(o["conf"], 0.812)
+        self.assertTrue(o["valid"])
+        self.assertFalse(s["truncated"])
+        # center 缺省时退回框中心
+        o2 = s["objects"][1]
+        self.assertEqual(o2["center_px"], [50.0, 50.0])
+        self.assertAlmostEqual(o2["center_norm"][0], 0.078, delta=1e-3)
+        self.assertAlmostEqual(o2["center_norm"][1], 0.104, delta=1e-3)
+        self.assertIsNone(o2["pos_cm"])
+        self.assertFalse(o2["valid"])
+        self.assertEqual(o2["reason"], "no_calib")
+
+    def test_person_skeleton_and_posture(self):
+        from lamp_host.vision.aiview import SKELETON_ORDER, to_ai_snapshot
+        lms = [[0.0, 0.0, 0.0] for _ in range(17)]
+        lms[5] = [320.0, 240.0, 0.9]   # left_shoulder
+        lms[6] = [320.0, 240.0, 0.9]
+        lms[11] = [320.0, 300.0, 0.8]
+        lms[12] = [320.0, 300.0, 0.8]
+        payload = {
+            "ts": 1000.0, "frame": {"width": 640, "height": 480},
+            "detections": [],
+            "pose": {"present": True, "box": [200, 100, 440, 380],
+                     "conf": 0.93, "landmarks": lms, "angle": 31.24,
+                     "status": "hunch", "hunched": True, "alert": False,
+                     "desk": {"x": 10.0, "y": 0.0, "z": 5.5}},
+        }
+        s = to_ai_snapshot(payload)
+        p = s["person"]
+        self.assertTrue(p["present"])
+        self.assertEqual(p["posture"], "hunch")
+        self.assertTrue(p["hunch"])
+        self.assertFalse(p["alert"])
+        self.assertEqual(p["lean_deg"], 31.2)
+        self.assertEqual(p["center_px"], [320.0, 270.0])   # 肩+髋中点
+        self.assertAlmostEqual(p["center_norm"][0], 0.5, delta=1e-3)
+        self.assertAlmostEqual(p["center_norm"][1], 0.5625, delta=1e-3)
+        self.assertEqual(p["pos_cm"], [10.0, 0.0, 5.5])
+        self.assertEqual(len(p["skeleton"]), 17)
+        self.assertEqual(p["skeleton"][5], [0.5, 0.5, 0.9])
+        self.assertEqual(s["skeleton_order"], list(SKELETON_ORDER))
+
+    def test_truncates_objects_and_serializes_utf8(self):
+        import json
+        from lamp_host.vision.aiview import to_ai_snapshot
+        payload = {"frame": {"width": 640, "height": 480},
+                   "detections": [{"name": f"物品{i}", "box": [0, 0, 10, 10]}
+                                  for i in range(5)], "pose": None}
+        s = to_ai_snapshot(payload, max_objects=2)
+        self.assertEqual(s["count"], 5)
+        self.assertTrue(s["truncated"])
+        self.assertEqual(len(s["objects"]), 2)
+        text = json.dumps(s, ensure_ascii=False)
+        self.assertIn("物品0", text)
+        self.assertIn('"v": "scene_v1"', text)
+
+
+    def test_legacy_payload_without_valid_key_is_approx_valid(self):
+        from lamp_host.vision.aiview import to_ai_snapshot
+        payload = {"frame": {"width": 640, "height": 480},
+                   "detections": [{"name": "瓶子", "conf": 0.8,
+                                   "box": [297, 121, 332, 206],
+                                   "x": 31.4, "y": 0.3, "z": 0.0}],
+                   "pose": None}
+        o = to_ai_snapshot(payload)["objects"][0]
+        self.assertEqual(o["pos_cm"], [31.4, 0.3, 0.0])
+        self.assertTrue(o["valid"])
+        self.assertEqual(o["mode"], "approx")
+        self.assertIsNone(o["reason"])
 
 
 if __name__ == "__main__":

@@ -91,7 +91,7 @@
 │   │   ├── tool_bench.py          LLM 工具调用基准
 │   │   └── tool_cases.yaml        基准用例
 │   ├── docs/02-接口契约.md        模块接口与协议契约
-│   └── tests/                     235 条单元测试
+│   └── tests/                     259 条单元测试
 ├── tools/
 │   ├── build_firmware.ps1         主控固件同步到纯英文路径后编译/烧录
 │   ├── camera/                    旧网络摄像头历史存档
@@ -287,7 +287,7 @@ flowchart LR
 cd host
 pip install -r requirements.txt
 
-python -m unittest discover -s tests          # 235 条，应全绿
+python -m unittest discover -s tests          # 259 条，应全绿
 python -m lamp_host.runtime --say "亮一点" --offline --dump
 python -X utf8 -m lamp_host.voice_demo --speaker-test
 python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline --say "把灯开到百分之三十"
@@ -295,11 +295,13 @@ python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline --say "把灯�
 
 `--real-brain` 走百炼 `qwen3.7-flash-2026-07-15`；密钥读取顺序：配置 `brain.api_key` → 环境变量 `DASHSCOPE_API_KEY` → 本机 DPAPI 加密密钥 `%LOCALAPPDATA%\S03_VoiceControl\dashscope.key`。没有密钥时自动降级到本地规则。
 
-视觉输出：
+视觉输出（检测/骨架 + AI 场景快照；深度探针见 `tools/phone_probe.py`）：
 
 ```bash
 cd host
-python -m lamp_host.vision.demo --state runs/state.json
+python -m lamp_host.vision.demo --camera astra --state runs/state.json
+python -m lamp_host.vision.demo --ai-state runs/ai_scene.json --ai-every 2.0
+python tools/phone_probe.py --target 手机 --color-index astra
 ```
 
 面板与 3D 调试器：
@@ -337,12 +339,12 @@ arduino-cli upload -p COM12 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
 
 | 项目 | 状态 |
 |---|---|
-| 上位机测试 | 235 条全部通过（无硬件、无 key、无外网） |
+| 上位机测试 | 259 条全部通过（无硬件、无 key、无外网） |
 | 主控固件 | `pio test -e native` 30/30；`esp32dev` 编译成功 |
 | 灯板固件 | Arduino 编译成功（Flash ~20%） |
 | 语音链路软件 | 在线识别/本地口令/播报/控灯/查坐标/照射流程已实现并有单测与模拟主控验证 |
 | 离线语音识别 | 代码与测试保留，但模型未随仓库提供；放入 `host/models/...` 并安装 `sherpa-onnx` 后可用 |
-| 深度视觉 | 主视觉当前输出近似坐标（`z=0`），只用于查询；深度接入与标定仍待完成 |
+| 深度视觉 | 深度已接通（OpenNI2，Astra Pro 640×480@30，实测有效点约 88%），`detections[]` 输出 `frame/unit/x/y/z/n_points/valid/reason/mode`；4×4 外参 T 标定、RGB-D 对齐与 runtime 挂载待完成，未标定前 `mode=approx` 仅可查询 |
 | 主控 `voice.appkey` | 为空，主 `runtime.py` 的 NLS 语音链路默认关闭；第三周 `voice_demo` 使用百炼流式接口与本机密钥 |
 | 灯光回执 | 主控串口 `OK light` 仅表示已发帧，灯板无回执 |
 | 真机标定 | L4 默认 17.70 cm 仍为夹爪尖端值；灯罩装好后需 `cfg l4` 实测并重标 |
