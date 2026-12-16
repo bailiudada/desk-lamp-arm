@@ -24,6 +24,39 @@ class Transport(Protocol):
     def close(self) -> None: ...
 
 
+class SerialTransport:
+    """机械臂主控的 USB 串口使用与 TCP 相同的文本协议。"""
+
+    def __init__(self, port: str):
+        import serial
+
+        self._serial = serial.Serial(port=None, baudrate=115200, timeout=0.03, write_timeout=0.2)
+        self._serial.dtr = self._serial.rts = False
+        self._serial.port = port
+        self._serial.open()
+        self._buf = bytearray()
+
+    def send_line(self, line: str) -> None:
+        self._serial.write((line + "\n").encode("utf-8"))
+
+    def read_line(self, timeout: float) -> str | None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            end = self._buf.find(b"\n")
+            if end >= 0:
+                line = bytes(self._buf[:end])
+                del self._buf[:end + 1]
+                return line.decode("utf-8", "replace").rstrip("\r")
+            self._serial.timeout = min(0.03, max(0.0, deadline - time.monotonic()))
+            self._buf.extend(self._serial.read(min(4096, self._serial.in_waiting or 1)))
+            if len(self._buf) > 8192:
+                self._buf.clear()
+        return None
+
+    def close(self) -> None:
+        self._serial.close()
+
+
 class TcpTransport:
     """连 ESP32 的 8266 端口。构造即连接，失败直接抛——适合一次性脚本。"""
 

@@ -36,11 +36,35 @@ import urllib.request
 from typing import Any
 
 from ..cloud import cloud_open, dashscope_host
+from ..link.lamp_usb import _parse_exact
+from ..link.utterance import control_text
+from ..voice.lamp import FOCUS_REQUEST
 from ..voice.paraformer import local_key
 from .brain import TOOL_SCHEMAS, Plan, ToolCall, api_name_to_tool
 
 # 这些状态码值得重试一次：限流和网关抖动，等半秒往往就过了
 _RETRYABLE = {429, 500, 502, 503, 504}
+
+
+def _tool_choice(utterance: str) -> str | dict:
+    """只为明确的单项调光请求指定工具，避免模型在正文里模拟调用。"""
+    if re.search(r"[?？]", utterance):
+        return "auto"
+    try:
+        text = control_text(utterance)
+        if FOCUS_REQUEST.fullmatch(text):
+            name = "light_preset"
+        else:
+            args = _parse_exact(text)
+            if args.get("mode") in ("warm", "night") and len(args) == 1:
+                name = "light_preset"
+            elif "brightness_step" in args or set(args) == {"brightness"}:
+                name = "light_set"
+            else:
+                return "auto"
+    except ValueError:
+        return "auto"
+    return {"type": "function", "function": {"name": name}}
 
 
 class BrainUnavailable(RuntimeError):
@@ -166,7 +190,7 @@ class DashScopeBrain:
             "model": self.model,
             "messages": messages,
             "tools": TOOL_SCHEMAS,
-            "tool_choice": "auto",
+            "tool_choice": _tool_choice(utterance),
             "temperature": self.temperature,
         }
         if self.max_tokens:
