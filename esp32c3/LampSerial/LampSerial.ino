@@ -7,6 +7,12 @@ constexpr uint8_t kExternalPin = 1;
 constexpr uint8_t kBootPin = 9;
 constexpr uint8_t kPixelPin = 3;
 constexpr uint8_t kPixelCount = 24;
+constexpr uint8_t kArmRxPin = 6;   // 接机械臂主控 GPIO32（UART2 TX）
+constexpr uint8_t kArmTxPin = 7;   // 接机械臂主控 GPIO33（UART2 RX，可选）
+constexpr uint32_t kArmBaud = 9600;
+constexpr uint8_t kLightHeader1 = 0xA5;
+constexpr uint8_t kLightHeader2 = 0x5A;
+constexpr uint8_t kLightCmdSet = 0x01;
 constexpr uint32_t kDebounceMs = 25;
 constexpr uint32_t kSceneFrameMs = 25;
 
@@ -99,6 +105,14 @@ uint32_t sceneFrameAt = 0;
 char line[48];
 size_t used = 0;
 bool overflow = false;
+
+// 机械臂主控的 UART2 调光帧（与主控 LightDriver 的协议一致）：
+//   A5 5A 04 01 BRI CCT SUM，SUM = (0x01 + BRI + CCT) & 0xFF，9600 8N1
+HardwareSerial armSerial(1);
+uint8_t armStep = 0;
+uint8_t armCmd = 0;
+uint8_t armBrightness = 0;
+uint8_t armColorTemp = 0;
 
 uint8_t scaleChannel(uint8_t white, uint8_t warm) {
   const uint32_t mixed = white * (100 - state.warmth) + warm * state.warmth;
@@ -208,12 +222,81 @@ void handleLine() {
   Serial.println("LAMP ERR");
 }
 
+void applyArmLight(uint8_t brightness, uint8_t colorTemp, uint32_t now) {
+  // 主控的 CCT：0 = 最暖，100 = 最冷；灯板的 warmth：0 = 白光，100 = 暖光
+  const uint8_t warmth = 100 - colorTemp;
+  if (state.mode == nullptr && state.brightness == brightness && state.warmth == warmth) return;
+  state = {brightness, warmth, nullptr};
+  sceneStartedAt = now;
+  showLamp(now);
+}
+
+void resetArmFrame(uint8_t byte) {
+  armStep = byte == kLightHeader1 ? 1 : 0;
+}
+
+void pollArmLight(uint32_t now) {
+  while (armSerial.available() > 0) {
+    const int raw = armSerial.read();
+    if (raw < 0) break;
+    const uint8_t byte = uint8_t(raw);
+    switch (armStep) {
+      case 0:
+        if (byte == kLightHeader1) armStep = 1;
+        break;
+      case 1:
+        if (byte == kLightHeader2) armStep = 2;
+        else resetArmFrame(byte);
+        break;
+      case 2:
+        if (byte == 0x04) armStep = 3;
+        else resetArmFrame(byte);
+        break;
+      case 3:
+        if (byte == kLightCmdSet) {
+          armCmd = byte;
+          armStep = 4;
+        } else {
+          resetArmFrame(byte);
+        }
+        break;
+      case 4:
+        if (byte <= 100) {
+          armBrightness = byte;
+          armStep = 5;
+        } else {
+          resetArmFrame(byte);
+        }
+        break;
+      case 5:
+        if (byte <= 100) {
+          armColorTemp = byte;
+          armStep = 6;
+        } else {
+          resetArmFrame(byte);
+        }
+        break;
+      case 6: {
+        const uint8_t sum = (armCmd + armBrightness + armColorTemp) & 0xFF;
+        const bool valid = byte == sum;
+        resetArmFrame(byte);
+        if (valid) applyArmLight(armBrightness, armColorTemp, now);
+        break;
+      }
+      default:
+        armStep = 0;
+        break;
+    }
+  }
+}
+
 void setup() {
   externalInput.begin();
   bootButton.begin();
   ring.begin();
   showLamp(millis());
   Serial.begin(115200);
+  armSerial.begin(kArmBaud, SERIAL_8N1, kArmRxPin, kArmTxPin);
 }
 
 void loop() {
@@ -228,6 +311,8 @@ void loop() {
              now - sceneFrameAt >= kSceneFrameMs) {
     showLamp(now);
   }
+
+  pollArmLight(now);
 
   while (Serial.available() > 0) {
     const int ch = Serial.read();
