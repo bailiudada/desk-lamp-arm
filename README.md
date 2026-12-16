@@ -4,87 +4,38 @@
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB)
 ![PlatformIO](https://img.shields.io/badge/PlatformIO-ESP32-orange)
 
-> 一盏**会自己转头的台灯**：桌面台灯形态的五轴机械臂，加上一台独立摄像头、语音交互与视觉理解。
-> 你说"把灯照向我的笔记本"，它听懂、看准、转过去；你低头太久，它自己抬起来提醒你。
+桌面台灯形态的五轴机械臂，配独立摄像头、ESP32-C3 圆环灯板和 PC 上位机：能听懂语音、查询桌面物品坐标、控制灯光明暗冷暖与场景灯效，并把灯头指向目标。
 
-仓库：<https://github.com/bailiudada/desk-lamp-arm>（公开）　协作规范：[`docs/Git协作规范.md`](docs/Git协作规范.md)
+仓库只包含**两个固件工程**：
+
+| 固件 | 位置 | 构建方式 | 职责 |
+|---|---|---|---|
+| 机械臂主控 | `esp32/` | PlatformIO `esp32dev` | 舵机运动、安全限位、动作库、灯光控制、WiFi/串口协议 |
+| 圆环灯板 | `esp32c3/LampSerial/` | Arduino（Arduino-ESP32 2.0.12） | 24 颗 NeoPixel 静态调光与 8 种场景灯效 |
+
+机械臂只维护 `esp32dev` 一版，灯板只维护 `LampSerial` 一版。
 
 ---
 
-## 1. 项目概况
+## 1. 项目组成
 
-### 1.1 这是什么
-
-一个**把台灯做成机械臂**的作品。整机由三部分组成，各管一段，互不越界：
-
-| 部分 | 是什么 | 管什么 |
+| 部分 | 硬件/运行位置 | 说明 |
 |---|---|---|
-| **机械本体** | 五轴总线舵机机械臂（原六轴，夹爪已拆）+ 3D 打印灯罩 | 转、俯仰、腕部自转，末端出光 |
-| **双固件** | ESP32 主机（运动控制）+ ESP32-C3 灯板（24 颗 NeoPixel） | **实时与安全**：逆解、限位、渐变、断连回零 |
-| **上位机** | PC 上的 Python 运行时 | **感知与决策**：视频、视觉、语音、大模型、调试面板 |
+| 机械本体 | ESP32-WROOM-32 + 5 个总线舵机（ID 2–6） | 五轴：底座、肩、肘、腕俯仰、腕转；末端灯罩出光 |
+| 主控固件 | `esp32/` | 实时与安全：逆解、限位、轨迹流式下发、动作库、行为规则、灯光渐变 |
+| 灯板固件 | `esp32c3/LampSerial/` | 24 颗 NeoPixel 灯环：亮度/色温混光 + 8 种灯效（呼吸、彩虹、海洋、警示等） |
+| 上位机 | `host/`（PC，Python） | 视觉、语音、大模型、控制链路、Web 面板、3D 调试器、第三周联调入口 |
 
-它不是一个"语音音箱加个灯"，也不是"机械臂摆着看"。核心追求是**闭环**：看见 → 理解 → 决策 → 动作 → 反馈，
-并且这个闭环要在断电重启、网络断掉、云端不可用之后仍然能活下来。
+数据流：
 
-### 1.2 三个核心能力
-
-**① 听懂人话，直接动手**
-不是关键词匹配，是让 `qwen-plus` 做工具调用：一句话进上下文层，模型输出结构化 Plan（`arm.point_at` / `light.set` /
-`arm.action` / `vision.find`），由 `DeviceLink` 校验越界后下发。回答是口语化的，因为配置里写了人格，不是模板拼接。
-
-**② 看得懂桌面**
-YOLO11n 检测桌面物品（杯子、笔记本、键盘……COCO 类名已翻中文）+ YOLO11n-pose 出 COCO-17 骨架。
-两路合成一帧 JSON：每个物品带框、中心点、稳定 `id`、桌面坐标；人带十七个关键点和「髋→肩前倾角」。
-驼背不是一帧就报警，是**角度 + 持续 3 秒 + 30 秒冷却**的状态机，髋部不可见就返回 `None` 而不是误报。
-
-**③ 断了也能活**
-这是设计底线，不是兜底口号。PC 拔掉、路由炸了、云端欠费，机械臂仍然：保持最后位姿、按键切灯、
-本地驼背规则照常提醒、超时自动回零。**固件不依赖 PC 才能算通过验收。**
-
-### 1.3 能演示成什么样（目标场景）
-
-| 场景 | 链路 |
-|---|---|
-| 语音调灯 | "亮一点，暖一些" → VAD 断句 → ASR → LLM → `light.set 70 40` → 渐变执行 → TTS 回一句 |
-| 语音指物 | "照一下我的杯子" → `vision.find` 查上下文里的物品表 → 命中坐标 → `arm.point_at` → `EVT arm.arrived` |
-| 驼背提醒 | 骨架前倾 >25° 持续 3s → 本地判定 → `EVT hunch` → 灯头抬起 + 红色警示 → 上位机念一句提醒 |
-| 面板调试 | 浏览器看实时画面 + 检测框 + 骨架 + 灯光/位姿状态，滑杆改参数即时下发 |
-
-### 1.4 技术栈
-
-| 层 | 选型 |
-|---|---|
-| 运动控制 | ESP32-WROOM-32 / PlatformIO / C++（运动学库纯 C++，可在 PC 上 `pio test -e native`） |
-| 灯板 | ESP32-C3 / Arduino / Adafruit NeoPixel 1.12.0 |
-| 视觉 | Python / Ultralytics YOLO11n + YOLO11n-pose / OpenCV |
-| 语音 | 阿里云智能语音交互（NLS ASR/TTS）为主，百炼 Paraformer（本地密钥）备选 |
-| 决策 | 阿里百炼 DashScope `qwen-plus`（OpenAI 兼容 HTTP，不依赖 SDK） |
-| 上位机 | Python 3.10+ / FastAPI + WebSocket + MJPEG |
-| 通信 | 文本行协议 over TCP 8266（`OK/ERR` 哨兵 + `EVT` 主动上报）/ USB 串口 |
-
-### 1.5 现在的状态（2026-12-10，第二周收尾）
-
-**第二周 5 项任务 4 项完成，唯一缺口是视觉的位置输出。**
-
-> 模块级都通了，**接缝还没验过**。`runtime.py` 主循环里视觉仍是 `TODO(S02)` 挂载点，
-> 也就是说"语音 → 决策 → 动作"这条链已经能跑，"视觉 → 决策"还在用 demo 进程单独验证。
-> 下一阶段的核心不是加功能，是**把五个模块串成一条竖线跑一次，并留下证据（录屏 + 日志）**。
-
-测试基线：`python -m unittest discover -s tests` → **235 条全绿**（含 38 条面板 + 37 条视觉 + 23 条 3D 调试器 + 语音播报/离线口令链路），
-全部不需要硬件、不需要 key、不需要外网。固件 `pio test -e native` → **28/28**。
-
-### 1.6 团队
-
-| 成员 | GitHub | 负责 |
-|---|---|---|
-| 孙朝源 | `bailiudada` | `esp32/` 固件、上位机骨架、仓库维护 |
-| 李泫铭 | `Ashy-stars` | `host/lamp_host/vision/` 视觉 |
-| 李明轩 | `bayleighp248` | `host/lamp_host/voice/`、`brain/`、ESP32-C3 灯板 |
-| 杨瑞 | `Jamjamljy` | `host/lamp_host/panel/` 面板 |
-| 陶吴辰 | `colintao` | 结构件、装配、`docs/硬件与接线.md` |
-
-新人从 [`快速上手.md`](快速上手.md) 开始，10 分钟跑通上位机（不需要硬件）。
-想确认自己该改哪，看 [`docs/分工与任务.md`](docs/分工与任务.md)。
+```
+麦克风 → 上位机 ASR → 上下文/大模型或本地口令解析 → 设备命令
+                                     ↓
+                      机械臂主控（TCP 8266 / USB 串口 115200）
+                        ├─ 总线舵机 UART1 115200 → ID 2..6
+                        └─ 灯板 UART2 9600（GPIO32/33）→ C3 灯板
+摄像头 → 上位机视觉 → runs/state.json → 语音/决策查询 → 回复/播报/控制
+```
 
 ---
 
@@ -92,49 +43,69 @@ YOLO11n 检测桌面物品（杯子、笔记本、键盘……COCO 类名已翻�
 
 ```
 台灯项目框架/
-├── README.md                  ← 本文件：项目概况、架构、完成度、快速开始
-├── 快速上手.md                 ← 新人入口：环境准备、三步跑通、目录导航
-├── 打开联合测试.cmd             ← S03 USB 联合控制台一键启动（Windows）
-├── .github/
-│   ├── workflows/ci.yml       推上来就跑：上位机 167 + 面板 + 固件 28
-│   └── CODEOWNERS             目录归属，PR 自动找对应的人 review
-├── esp32/                     机械臂主控固件（完整 PlatformIO 工程）
-│   ├── README.md              ← 引脚、协议、命令表、标定、编译烧录
-│   ├── src/                   main.cpp + app/ comm/ hal/ + BoardConfig.h
-│   ├── lib/core/              运动学、关节映射、动作库、行为规则（纯 C++，可 PC 跑测）
-│   ├── test/test_core/        28 条单元测试
-│   └── tools/serial_cli.py    串口/TCP 命令行调试工具
-├── esp32c3/                   圆环灯板固件（Arduino，LampSerial.ino）
-├── host/                      上位机（Python 3.10+）
-│   ├── README.md              ← 分层、完成度、地址、云端接口、S03 演示说明
-│   ├── docs/02-接口契约.md     ← 四接口契约 + 命令表 + EVT 表，改接口先改这里
-│   ├── config/settings.yaml   ← 唯一配置源（地址、阈值、provider 全在这里）
+├── README.md                     本文件
+├── 快速上手.md                    新环境安装与运行入口
+├── 打开第三周联调.cmd              Windows 一键联调菜单（试音/试灯/查坐标/20 轮/离线语音）
+├── 打开联合测试.cmd               S03 本机 USB 联合控制台入口
+├── esp32/                         机械臂主控固件（PlatformIO）
+│   ├── platformio.ini             esp32dev + native 两个环境
+│   ├── README.md                  主控架构、引脚、协议、命令表、标定
+│   ├── lib/core/                  纯 C++ 控制核心（PC 可测）
+│   │   ├── Kinematics.*           正/逆运动学、关节硬限位、L4 参数
+│   │   ├── JointMap.*             关节角与舵机位置换算
+│   │   ├── MotionPlanner.*        协调运动规划、流式帧节拍
+│   │   ├── ActionLibrary.*        命名动作关键帧
+│   │   ├── BehaviorRules.*        模式/联动状态机
+│   │   └── LightPreset.h          灯光预设表
+│   ├── src/
+│   │   ├── main.cpp               初始化、双通道输入分流、5ms 主循环
+│   │   ├── BoardConfig.h          引脚、串口、端口、版本号
+│   │   ├── app/                   LampApp、ArmController、LightController、
+│   │   │                          ActionRunner、ConfigStore、EventReporter
+│   │   ├── comm/                  CommandService、HostLink、NetLink、FrameCodec
+│   │   └── hal/                   BusServo、LightDriver（UART/I2C/空实现）
+│   ├── test/test_core/            Unity 单元测试（30 条）
+│   └── tools/serial_cli.py        串口/TCP 调试工具
+├── esp32c3/
+│   ├── LampSerial/LampSerial.ino  灯板 Arduino 固件
+│   └── README.md                  灯板引脚、帧协议、灯效参数、编译
+├── host/                          上位机（Python 3.10+）
+│   ├── README.md                  上位机结构、语音链路、配置、运行
+│   ├── requirements.txt           Python 依赖
+│   ├── config/
+│   │   ├── settings.yaml          默认配置（设备、视觉、语音、大脑、面板、安全限位）
+│   │   └── settings.demo.yaml     本机演示配置（假设备/端口 8090）
 │   ├── lamp_host/
-│   │   ├── video/source.py    UVC 采集 / RTSP 回退，单路解码多消费者
-│   │   ├── vision/            检测 + COCO-17 骨架 + 驼背 + 跟踪 → 一帧 JSON
-│   │   ├── voice/             audio 音频源 / nls 云端接口 / paraformer / pipeline 闭环
-│   │   ├── brain/             context 上下文 / llm HTTP / brain 工具契约
-│   │   ├── link/              DeviceLink 唯一下行入口 + USB 灯板/机械臂演示通道
-│   │   ├── panel/             S04 Web 面板（app.py）+ S03 USB 联合控制台（__main__.py）
-│   │   └── runtime.py         组合根：一条命令拉起全部
-│   ├── vision_demo.py         视觉 demo 入口（VS Code 右键即可跑）
-│   ├── vision_brain_demo.py   视觉 JSON → qwen-plus → 动作，回传 PC
-│   └── tests/                 235 条单测
-├── tools/                     运维与调试工具（不参与运行时）
-│   ├── build_firmware.ps1     同步到英文路径再编译（中文路径编译必挂，靠它绕）
-│   └── camera/                雄迈 XM530 历史存档：配网、取流、协议探测
-├── docs/                      团队文档
-│   ├── 坐标系规范.md           **坐标口径唯一出处**：三个坐标系、4×4 外参、物体 schema、标定 SOP
-│   ├── Git协作规范.md          分支模型、提交规范、目录归属
-│   ├── 分工与任务.md           谁改哪些文件、验收标准、并行不打架的边界
-│   ├── 硬件与接线.md           引脚表、舵机 ID、L4 标定、IP 与网段
-│   ├── 排障手册.md             按症状查，全是实际踩过的坑
-│   ├── S03_工作成果与测试记录.md
+│   │   ├── runtime.py             组合根：设备连接 + 上下文 + 大脑 + 语音 + 面板
+│   │   ├── world.py               桌面系 ↔ 固件系换算
+│   │   ├── cloud.py               阿里云地址与 IPv4/HTTPS 连接封装
+│   │   ├── link/                  DeviceLink、SerialTransport、USB 灯板/机械臂演示通道
+│   │   ├── brain/                 ContextManager、DashScopeBrain/FallbackBrain、StubBrain、工具契约
+│   │   ├── voice/                 audio、nls、paraformer、pipeline、speaker、offline、lamp
+│   │   ├── voice_demo.py          第三周语音联调入口（说话→查坐标→回复→播报/控制）
+│   │   ├── vision/                YOLO 检测/骨架/驼背/跟踪、state.json 输出、scene
+│   │   ├── panel/                 S04 Web 面板 + S03 USB 联合控制台
+│   │   └── video/source.py        UVC / RTSP 视频源
+│   ├── tools/
+│   │   ├── arm_viewer/            机械臂 3D 预览与受控下发（FastAPI + three.js）
+│   │   ├── tool_bench.py          LLM 工具调用基准
+│   │   └── tool_cases.yaml        基准用例
+│   ├── docs/02-接口契约.md        模块接口与协议契约
+│   └── tests/                     235 条单元测试
+├── tools/
+│   ├── build_firmware.ps1         主控固件同步到纯英文路径后编译/烧录
+│   ├── camera/                    旧网络摄像头历史存档
+│   └── README.md
+├── docs/
+│   ├── 第三周现场联调.md          整机联调、接线、语音链路验收流程
+│   ├── S03_工作成果与测试记录.md  语音与大模型模块说明与验证
+│   ├── 硬件与接线.md              引脚、供电、舵机、连杆、标定
+│   ├── 坐标系规范.md              桌面系/固件系/相机系与物体 schema
+│   ├── 排障手册.md                常见故障排查
+│   ├── 分工与任务.md              成员分工、文件边界、验收命令
+│   ├── Git协作规范.md             分支与提交约定
 │   └── 参考材料索引.md
-└── 参考/                      原始资料
-    ├── 基础要求.txt            任务书原文
-    ├── 迭代计划/               三份 xlsx（含 H01–H05 硬件任务）
-    └── python-dvr/            雄迈 DVRIP 协议库 + 官方协议 PDF（摄像头部分的历史依据）
+└── 参考/                          任务书与历史资料
 ```
 
 ---
@@ -143,277 +114,255 @@ YOLO11n 检测桌面物品（杯子、笔记本、键盘……COCO 类名已翻�
 
 ```mermaid
 flowchart LR
-    CAM["USB 摄像头<br/>Orbbec ASTRA PRO / PC 自带"]
-    MIC["USB 麦克风<br/>（主）"]
-
-    subgraph PC["上位机 PC · 感知与决策"]
-        direction TB
-        VID["video/<br/>单路解码·多消费者"]
-        VIS["vision/<br/>检测·骨架·驼背·跟踪"]
-        AUD["voice/<br/>VAD · ASR · TTS"]
-        CTX["brain/context<br/>世界状态·裁剪·回填"]
-        BRN["brain/llm<br/>qwen-plus 工具调用"]
-        LNK["link/DeviceLink<br/>唯一下行入口·越界拒绝"]
-        PNL["panel/<br/>Web 面板 :8080"]
-        RT["runtime.py<br/>组合根"]
-    end
-
-    subgraph ESP["ESP32 主机 · 实时与安全"]
-        direction TB
-        CMD["CommandService<br/>文本命令 + OK/ERR"]
-        MOT["ArmController<br/>逆解·限位·到位"]
-        ACT["ActionRunner<br/>非阻塞关键帧"]
-        LGT["LightController<br/>渐变·呼吸·闪"]
-        EVT["EventReporter<br/>EVT 上报"]
-    end
-
-    subgraph C3["ESP32-C3 · 灯板"]
-        NP["24× NeoPixel<br/>8 种灯效"]
-    end
-
-    SERVO["5× 总线舵机<br/>ID 2..6 · 115200"]
-
-    CAM -->|USB| VID
-    MIC --> AUD
-    VID --> VIS
-    VIS -->|物体/姿态 JSON| CTX
-    AUD -->|识别文本| CTX
-    CTX -->|快照 messages| BRN
-    BRN -->|Plan 工具调用| LNK
-    LNK -->|执行结果回填| CTX
-    VID --> PNL
-    LNK --> PNL
-    LNK <-->|"TCP 8266 / lamp.local"| CMD
-    CMD --> MOT --> SERVO
-    CMD --> ACT --> SERVO
-    CMD --> LGT
-    MOT -.-> EVT -.->|"EVT 行"| LNK
-    ACT -.-> EVT
-    LGT -.-> EVT
-    LNK <-->|"USB 串口 115200"| NP
-    RT --- VID
+    MIC["麦克风"] --> ASR["语音识别<br/>Paraformer / 本地口令"]
+    CAM["摄像头"] --> VIS["视觉<br/>YOLO 检测 + 骨架/驼背"]
+    VIS --> STATE[("runs/state.json")]
+    STATE --> VD["voice_demo.py<br/>查询/回复/控制"]
+    ASR --> VD
+    VD --> BRAIN["Context + Brain / Stub"]
+    BRAIN --> VD
+    VD --> SPK["Speaker<br/>云端 CosyVoice / Windows SAPI"]
+    VD --> LINK["DeviceLink<br/>TCP 8266 / USB 串口"]
+    LINK --> MAIN["ESP32 主控<br/>CommandService → LampApp"]
+    MAIN --> ARM["ArmController → 舵机 ID2..6"]
+    MAIN --> LGT["LightController → UART2 9600"]
+    LGT --> C3["ESP32-C3 灯板<br/>NeoPixel 24"]
+    MAIN -.->|"OK/ERR + EVT"| LINK
+    VIS -.->|"物体 JSON"| CTX["Runtime / 面板"]
+    LINK -.-> CTX
 ```
 
-**五条铁律**（设计时定下的，别推翻）：
+### 3.1 机械臂主控固件（ESP32）
 
-1. **视频绝不经过 ESP32。** 1080p25 约 3~4 Mbps，ESP32 无硬件编码器，转发会拖死运动控制。相机和 PC 直连。
-2. **固件必须能在没有 PC 的情况下独立活着。** 断连回零、驼背提醒、按键切灯，全在板子上跑。
-3. **越界坐标在 `DeviceLink` 层就拒绝。** 不让 LLM 把臂甩出去，安全兜底不放在模型手里。
-4. **视觉与面板共享同一路解码。** 不做两次拉流，`VideoSource.subscribe()` 多消费者读同一帧。
-5. **一轮对话顺序固定**：`note_utterance → snapshot → brain.handle → note_reply → execute → note_action`。
-   少任何一步，下一轮模型就会失忆，或者不知道上一步到底成没成。
+- **输入**：USB 串口 115200（UART0）与 WiFi TCP 8266 共用同一套协议；支持二进制 0x55 帧与纯文本命令。
+- **命令层**：`CommandService` 解析命令，每条命令以 `OK <cmd>` / `ERR <cmd>` 结尾；异步事件以 `EVT <name> ...` 主动上报。
+- **应用层**：`LampApp` 组合 `ArmController`（运动）、`LightController`（灯光渐变/场景/闪烁）、`ActionRunner`（关键帧动作）、`BehaviorRules`（模式与联动）、`ConfigStore`（NVS）、`EventReporter`（EVT）。
+- **核心库**：`lib/core` 不依赖 Arduino，可在 PC 上运行 Unity 测试。
+- **安全与运行行为**：关节硬限位、可达性逆解校验、流式下发按 `tick_ms` 节流；上电默认打开舵机力矩并尝试同步位姿，同步失败后空闲时低频自愈重试；空闲桌宠动作默认关闭。
 
----
+### 3.2 灯板固件（ESP32-C3）
 
-## 4. 当前完成度（诚实版）
+- **硬件**：24 颗 NeoPixel（GPIO3），外接按键（GPIO1）与 BOOT 键（GPIO9），USB CDC 调试串口，UART1（RX=GPIO6 / TX=GPIO7，9600 8N1）接主控。
+- **两种输入**：主控 UART 定长二进制帧；USB 串口文本命令 `GET` / `MODE <name> [brightness]` / `SET <bri> <warmth>`。
+- **渲染**：静态模式按 `CCT ↔ warmth` 混光；场景模式按 `kModes` 调色板和时间曲线逐帧刷新（25ms 节拍）。
 
-先回答问题：**"整条链路打通了吗？"——骨架通了，接缝没验。**
+### 3.3 上位机（PC）
 
-| 环节 | 状态 | 说明 |
-|---|---|---|
-| 相机 → 上位机 | ✅ 已实现 | UVC 采集（PC 摄像头即刻可用）；RTSP 保留作回退；断线 2s 自动重连 |
-| 上位机 → ESP32 | ✅ 已实现 | 文本行协议，`OK/ERR` 哨兵同步，不用静默超时猜应答；指数退避重连 + 半开补发 |
-| ESP32 → 舵机 | ✅ 已实现 | 真三维逆解、限位、梯形规划、非阻塞动作队列、断电重启后可动 |
-| ESP32 → 上位机 | ✅ 已实现 | `EVT arm.arrived / arm.done / hunch / mode / fault / net`，只在变化时发 |
-| 灯光（主机侧） | ✅ 已实现 | 渐变/呼吸/闪烁 + 5 组预设；**调光模块串口协议待实测** |
-| 灯光（C3 灯板） | ✅ 已实现 | 24 颗 NeoPixel，8 种灯效，USB 串口 115200，`SET/MODE` 文本口令 |
-| 配置与持久化 | ✅ 已实现 | NVS 存 L4 杆长、关节 trim、默认灯态、WiFi 凭据 |
-| 视频 → 视觉 | 🟡 **可用但未接线** | 检测 + 骨架 + 驼背 + 跟踪 + 一帧 JSON 已完成，37 条单测；靠 `vision_demo.py` 独立进程跑，**`runtime.py` 主循环尚未挂载**；`pixel_to_desk` 为线性近似，桌面未标定 |
-| 上下文 + 决策 | ✅ 可用 | 世界状态由 EVT 刷新、按轮裁剪、工具结果回填；`llm.py` 直接打 OpenAI 兼容 HTTP（含重试/用量/降级） |
-| 语音 | ✅ 已合主线 | NLS 三接口（Token 签名/一句话识别/合成）+ 能量 VAD 断句 → ASR → 决策 → TTS 闭环；**真 key 未实测** |
-| Web 面板 | ✅ 已合主线 | 实时画面 + 检测框/骨架叠加、灯光/位姿/动作控制、集中日志；会话 token + Host/Origin 校验 + CSP，默认只绑 `127.0.0.1` |
-
-**两套面板并存，注意别搞混**：
-
-| 入口 | 代码 | 用途 |
-|---|---|---|
-| `python -m lamp_host.panel` 或 `打开联合测试.cmd` | `panel/__main__.py` | S03 **USB 联合控制台**：桌面浏览器按钮控灯板 + 机械臂，用于串口联调 |
-| `python -m lamp_host.runtime`（默认启用） | `panel/app.py` | S04 **Web 调试面板** `127.0.0.1:8080`：接真实运行时，看画面/状态/日志 |
-
-最终对外只讲一套（建议留 S04），另一套降级为"无 PC 时的兜底"——这个决定还没拍。
-
-### 固件侧验证情况
-
-`pio run -e esp32dev` 通过（Flash 76.6% / RAM 15.7%），`pio test -e native` 28/28。
-**真机烧录验证仍待补**，烧完第一件事是敲 `ver`，应回 `LampArm fw 0.4.0` + `OK ver`。
+| 模块 | 职责 |
+|---|---|
+| `runtime.py` | 组合根：链路连接、上下文、语音/面板线程、事件分发 |
+| `link/device_link.py` | 唯一下行通道：文本命令、`OK/ERR` 哨兵、`EVT` 分流、坐标边界校验、`light` / `lightmode`、串口或 TCP 传输 |
+| `brain/` | `ContextManager` 世界状态与历史；`DashScopeBrain` 工具调用；`StubBrain` 本地规则兜底 |
+| `voice/` | 云端 NLS、Paraformer 流式识别、音频源、TTS 播放、`speaker.py`、`offline.py` 本地口令、`lamp.py` 情景解析 |
+| `voice_demo.py` | 第三周链路：识别/文字 → 本地灯控或大脑 → 查 `state.json` 坐标 → `DeviceLink` 下发 → 回复 → 播报，逐轮写 JSONL |
+| `vision/` | YOLO11n 检测 + YOLO11n-pose 骨架 + 驼背状态机 + 跟踪；`set_objects` 与 `state.json` 输出 |
+| `panel/` | Web 调试面板（FastAPI/WebSocket/MJPEG）与 USB 联合控制台 |
+| `tools/arm_viewer/` | 3D 预览：实时回读、拖拽目标、逆解预览、受控下发（默认只读） |
 
 ---
 
-## 5. 快速开始
+## 4. 硬件与引脚
 
-### 5.1 上位机（PC，不需要硬件）
+### 4.1 主控 ESP32（`esp32/src/BoardConfig.h`）
+
+| 功能 | 引脚/参数 |
+|---|---|
+| 上位机串口 | UART0 USB，115200；兼容 9600 |
+| 总线舵机 | UART1：TX=12，RX=35，EN=14，115200；舵机 ID 2..6 |
+| 补光灯 UART | UART2：TX=32，RX=33，9600（接灯板 GPIO6/GPIO7） |
+| I2C（备用） | SDA=17，SCL=16 |
+| 状态 | LED=26，蜂鸣器=27，按键=36（输入） |
+| 网络 | WiFi STA + TCP 8266 + mDNS `lamp.local`；无配置时 AP 兜底 `LampArm-XXXX` / `lamp12345` |
+
+### 4.2 舵机与运动学
+
+| 关节 | 舵机 ID | 角度范围 | 作用 |
+|---|---|---|---|
+| 底座 | 6 | −90 ~ 90 | 左右旋转 |
+| 肩 | 5 | 0 ~ 180 | 0° 水平前伸，90° 竖直 |
+| 肘 | 4 | −90 ~ 90 | 抬臂高度 |
+| 腕俯仰 | 3 | −90 ~ 90 | 灯头俯仰 |
+| 腕转 | 2 | −90 ~ 90 | 灯头自转 |
+
+位置换算：`position = 125 + angle × 750 / 180`。
+
+连杆参数（cm）：`L1=2.89`、`L2=10.43`、`L3=8.90`、`L4=17.70`（腕轴到出光口，换灯罩后可通过 `cfg l4` 标定）。`h=12.0 cm` 为桌面到肩轴的竖直距离（`settings.yaml` 的 `world.desk_height_cm`）。
+
+桌面系安全限位（固定）：
+
+| 轴 | 范围 |
+|---|---|
+| x | 0 ~ 37 cm |
+| y | ±37 cm |
+| z | 10 ~ 34.2 cm |
+| pitch | −77.3 ~ 0° |
+
+### 4.3 圆环灯板（ESP32-C3）
+
+- NeoPixel 24 颗接 GPIO3，单通道上限 50/255（该亮度下整灯静态约 0.3A）。
+- 接主控：`PA4/GPIO32 → J4 IO6`，`PA5/GPIO33 → J4 IO7`，`GND → GND`；最终不插 USB 时灯板 5V 从主控或外部 5V 供电并共地。
+- 主控 `light BRI CCT` → 灯板 `A5 5A 04 01 BRI CCT SUM`；`lightmode NAME BRI` → `A5 5A 04 02 MODE BRI SUM`。
+
+场景灯效（`lightmode`）：
+
+| 名称 | 编号 | 默认亮度 | 特点 |
+|---|---:|---:|---|
+| `white` | 0 | 55 | 冷白/白光 |
+| `warm` | 1 | 50 | 暖光 |
+| `night` | 2 | 20 | 低亮度夜灯 |
+| `breath` | 3 | 固定 35 | 暖光呼吸，约 3.6s 周期 |
+| `rainbow` | 4 | 固定 60 | 多色呼吸，约 21.6s 周期 |
+| `ocean` | 5 | 70 | 蓝青渐变沿灯环流动，约 9s 周期 |
+| `warning` | 6 | 85 | 红色警示脉动，约 2.6s 周期 |
+| `sleep` | 7 | 35 | 低亮度蓝紫/暖紫渐变，约 18s 周期 |
+
+---
+
+## 5. 协议速查
+
+### 5.1 主控文本命令（串口/TCP 通用，行尾 `\n`）
+
+| 命令 | 作用 |
+|---|---|
+| `help` / `ver` / `status` | 帮助 / 版本+舵机 / 全局状态 |
+| `pose X Y Z PITCH [T]` | 世界坐标运动（固件世界系 cm/度，T 毫秒） |
+| `joint B S E W [T]` | 关节角绝对运动（度） |
+| `roll DEG` | 腕转自转（2 号舵机） |
+| `servo [ID POS [T]]` | 回读全部或单舵机直控（0..1000） |
+| `scan [起ID] [止ID]` | 探测总线 |
+| `get` / `diag` / `sync` | 位姿 / 自检 / 回读并同步位姿 |
+| `home [T]` / `stop` | 回零 / 立即停止 |
+| `light BRI CCT` | 静态亮度/色温 0..100（CCT 0 暖 / 100 冷） |
+| `lightmode NAME BRI` | 8 种场景灯效，NAME 见上表 |
+| `actions` / `action NAME` | 动作表 / 播放动作（home/nod/shake/look_l/look_r/look_c/alert/greet/sigh/sleep/breathe/near） |
+| `mode [NAME]` | 查询/设置模式：manual/idle/follow/alert/talk |
+| `event TYPE [X Y Z]` | 投递事件：object/lost/hunch/posture/voice/voiceend |
+| `cfg` / `cfg l4 CM` / `cfg trim AXIS DEG` / `cfg save` / `cfg reset` | 标定参数读写 |
+| `net` / `wifi SSID PASS` | 网络状态 / 配网 |
+
+应答：`OK <cmd>` 或 `ERR <cmd>`。主动事件：`EVT arm.arrived`、`EVT arm.done`、`EVT arm.synced`、`EVT hunch`、`EVT mode`、`EVT say`、`EVT fault`、`EVT net`。
+
+主控没有灯板回执：`OK light` / `OK lightmode` 表示主控已接受并发出 UART 帧。
+
+### 5.2 灯板 UART 帧（主控 → 灯板，9600 8N1）
+
+| 用途 | 7 字节帧 | 校验 |
+|---|---|---|
+| 静态亮度/色温 | `A5 5A 04 01 BRI CCT SUM` | `SUM = (0x01 + BRI + CCT) & 0xFF` |
+| 场景灯效 | `A5 5A 04 02 MODE BRI SUM` | `SUM = (0x02 + MODE + BRI) & 0xFF` |
+
+`BRI`、`CCT` 取 0..100；`MODE` 取 0..7，顺序同场景表。灯板收到合法帧后立即切换；场景模式由灯板自行按时间刷新。
+
+### 5.3 灯板 USB 文本协议（调试，115200）
+
+- `GET` → `LAMP STATE <brightness> <warmth>`
+- `MODE <name> <brightness>` → 切换灯效并回 `LAMP MODE <name> <bri> <warmth>`
+- `SET <brightness> <warmth>` → 静态亮度/暖度，回 `LAMP OK` 或 `LAMP ERR`
+
+---
+
+## 6. 上位机语音链路（第三周）
+
+入口：`python -X utf8 -m lamp_host.voice_demo`（或 `打开第三周联调.cmd`）。
+
+1. **输入**：在线 Paraformer 流式识别；`--offline` 文字输入；`--offline-voice` 本地 Paraformer（需自行准备 `host/models/sherpa-onnx-paraformer-zh-small-2024-03-09/`）。
+2. **意图分流**：
+   - 明确控灯口令 → 本地解析（`voice/lamp.py` + `link/lamp_usb.parse_lamp_command`）→ `DeviceLink.light` / `light_mode`；
+   - 询问位置/照射 → 读取 `runs/state.json`（只接受 2.5 秒内的新鲜数据）；
+   - 其他对话 → `DashScopeBrain` 工具调用（或离线 `StubBrain`）。
+3. **坐标规则**：
+   - 标定有效点云（`frame=desk`、`unit=cm`、`valid=true`、`n_points≥30`）可用于查询与照射；
+   - 当前主视觉输出的近似坐标（无 schema 字段、`z=0`，或 `mode=approx`）只允许查询，回复明确标注「近似/未深度标定」，照射请求被拒绝。
+4. **执行**：`Runtime.execute` 或 `DeviceLink` 下发；坐标运动经 `world.py` 做桌面系→固件系 z 偏移并做边界校验。
+5. **播报**：`WindowsSpeaker` 在线模式优先通过百炼 WebSocket 调 CosyVoice v3-flash（龙婉），1.35s 内未完成或失败则退回 Windows 本地中文语音；离线模式固定使用本地语音。
+6. **记录**：每轮写入 `host/runs/voice-acceptance.jsonl`，包含文本、回复、工具确认、耗时、语音来源与是否满足定位判据。
+
+---
+
+## 7. 快速开始
+
+### 7.1 上位机
 
 ```bash
 cd host
 pip install -r requirements.txt
 
-python -m unittest discover -s tests        # 235 条，应全绿
+python -m unittest discover -s tests          # 235 条，应全绿
 python -m lamp_host.runtime --say "亮一点" --offline --dump
+python -X utf8 -m lamp_host.voice_demo --speaker-test
+python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline --say "把灯开到百分之三十"
 ```
 
-`--dump` 会打印真正要发给大模型的消息：人格 + 硬规则 + 世界状态 + 刚才做了什么 + 裁剪后的历史。
-多跑几句能看到"刚才做了什么"在累积——这就是上下文层在工作。
+`--real-brain` 走百炼 `qwen3.7-flash-2026-07-15`；密钥读取顺序：配置 `brain.api_key` → 环境变量 `DASHSCOPE_API_KEY` → 本机 DPAPI 加密密钥 `%LOCALAPPDATA%\S03_VoiceControl\dashscope.key`。没有密钥时自动降级到本地规则。
 
-`--real-brain` 走百炼 `qwen-plus`，需要 `DASHSCOPE_API_KEY`；没 key 自动降级到本地规则，
-所以没申请到 key 的人也能用同一份代码联调，不会被卡住。
-
-### 5.2 视觉（不用命令行，VS Code 里右键即可）
+视觉输出：
 
 ```bash
-python vision_demo.py            # 实时画面：检测框 + 骨架 + 每秒打印 JSON
-python vision_brain_demo.py      # 视觉 JSON → qwen-plus → 动作，回传 PC
+cd host
+python -m lamp_host.vision.demo --state runs/state.json
 ```
 
-### 5.3 固件（ESP32 主机）
-
-> ⚠️ **编译前必须放到纯英文路径**（例如 `D:\Embedded\lianghua`）。
-> 当前目录含中文，xtensa 链接器会报 `cannot open map file`，这不是代码问题。
-> 用 `tools/build_firmware.ps1` 会自动 robocopy 过去再编——**别直接改那个目录，会被覆盖**。
+面板与 3D 调试器：
 
 ```bash
-pio run -e esp32dev                                   # 编译
-pio test -e native                                    # 28 条核心逻辑单测，不需要板子
-pio run -e esp32dev -t upload --upload-port COM10     # 烧录（先关串口助手）
-pio device monitor -b 115200
+python -m lamp_host.runtime                       # Web 面板 + 运行时
+python -m tools.arm_viewer --port COM10           # 只读 3D 预览
+python -m tools.arm_viewer --port COM10 --allow-motion
 ```
 
-上电后串口应看到：
+### 7.2 主控固件
 
+```powershell
+cd esp32
+pio test -e native                                # 30 条核心逻辑测试
+pio run -e esp32dev                               # 编译
+.\..\tools\build_firmware.ps1 -Upload -Port COM10 -BuildDir "$env:TEMP\LampArmBuild"
 ```
-LampArm fw 0.4.0
-[net] STA 玖号公寓 -> 192.168.1.23
-[net] mDNS lamp.local:8266
+
+仓库路径含中文时需通过 `tools/build_firmware.ps1` 同步到纯英文构建目录再编译/烧录；不要直接编辑脚本生成的构建目录。
+
+### 7.3 灯板固件
+
+```bash
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc esp32c3/LampSerial
+arduino-cli upload -p COM12 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
+  --input-dir <编译输出目录>
 ```
 
-首次配网用串口命令（写进 NVS，之后自动连）：`wifi 玖号公寓 <密码>` → `cfg save`
-
-### 5.4 灯板（ESP32-C3）
-
-Arduino IDE 选 `ESP32C3 Dev Module`，`USB CDC On Boot = Enabled`，打开 `esp32c3/LampSerial/LampSerial.ino` 验证上传。
-依赖 Arduino-ESP32 `2.0.12` + Adafruit NeoPixel `1.12.0`。
-
-### 5.5 摄像头
-
-现用 **Orbbec ASTRA PRO**（USB 2.0 深度相机：RGB 1280×1024@30，结构光深度 0.6–8m，1m 处 ±3mm），
-三脚架固定在桌面外侧，**不装在机械臂上**；安装位置与标定待定。
-
-- 到货前：`UvcSource` 已实现，用 **PC 自带摄像头**就能跑视觉 demo
-- 到货后：RGB 走 UVC，深度走 Orbbec SDK，再做 RGB-D 对齐和真实三维坐标
-- 旧雄迈 XM530 网络摄像头**已退役**，`tools/camera/` 与 `参考/python-dvr/` 仅作历史存档
-
-改地址只改 `host/config/settings.yaml`，代码里没有硬编码：
-
-```yaml
-device:
-  host: 192.168.1.23      # 固件 0.4.0 起也可以写 lamp.local
-  port: 8266
-camera:
-  uvc_index: 0            # 深度相机到货后在这里加 depth 段
-panel:
-  host: 127.0.0.1         # 要局域网访问改 0.0.0.0，但必须带启动时的 token
-  port: 8080
-```
+环境：Arduino-ESP32 `2.0.12`，Adafruit NeoPixel `1.12.0`，`USB CDC On Boot = Enabled`。
 
 ---
 
-## 6. 协议速查
+## 8. 当前状态与限制
 
-**下行（PC → ESP32）** 一行一条，UTF-8，`\n` 结尾：
-
-| 命令 | 作用 |
+| 项目 | 状态 |
 |---|---|
-| `pose x y z pitch [ms]` | 逆解到笛卡尔位姿（cm / 度） |
-| `joint b s e w [ms]` | 直接给四个关节角 |
-| `roll deg [ms]` | 腕部自转 |
-| `action <名字>` | 播预设动作（`nod` `wave` `point` 等 12 个） |
-| `light bri cct` | 亮度 / 色温 0–100 |
-| `mode manual\|idle\|follow\|alert\|talk` | 切行为模式 |
-| `event object\|lost\|hunch\|posture\|voice\|voiceend x y z` | 视觉/语音侧投递事件 |
-| `status` / `stop` / `sync` / `home` | 状态 / 急停 / 同步 / 回零 |
-| `cfg l4 <cm>` `cfg save` | 标定 L4 杆长并写 NVS |
-
-**上行（ESP32 → PC）**：每条命令末尾必回一行哨兵 `OK <cmd>` 或 `ERR <cmd>`；
-异步事件是 `EVT <name> [args...]`，只在状态变化时发，不刷屏。
-
-```
-pose 15 0 10 -40 1500
-OK pose
-EVT arm.arrived 15.0 0.0 10.0 -40.0
-EVT arm.done nod
-```
-
-完整命令表、事件表、四接口契约见 [`host/docs/02-接口契约.md`](host/docs/02-接口契约.md)。
+| 上位机测试 | 235 条全部通过（无硬件、无 key、无外网） |
+| 主控固件 | `pio test -e native` 30/30；`esp32dev` 编译成功 |
+| 灯板固件 | Arduino 编译成功（Flash ~20%） |
+| 语音链路软件 | 在线识别/本地口令/播报/控灯/查坐标/照射流程已实现并有单测与模拟主控验证 |
+| 离线语音识别 | 代码与测试保留，但模型未随仓库提供；放入 `host/models/...` 并安装 `sherpa-onnx` 后可用 |
+| 深度视觉 | 主视觉当前输出近似坐标（`z=0`），只用于查询；深度接入与标定仍待完成 |
+| 主控 `voice.appkey` | 为空，主 `runtime.py` 的 NLS 语音链路默认关闭；第三周 `voice_demo` 使用百炼流式接口与本机密钥 |
+| 灯光回执 | 主控串口 `OK light` 仅表示已发帧，灯板无回执 |
+| 真机标定 | L4 默认 17.70 cm 仍为夹爪尖端值；灯罩装好后需 `cfg l4` 实测并重标 |
+| 固件烧录 | 新固件需按上节烧录主控与灯板后再做真机验证 |
 
 ---
 
-## 7. 硬件参数
+## 9. 文档索引
 
-| 项 | 值 |
+| 文档 | 内容 |
 |---|---|
-| 主控 | ESP32-WROOM-32（`esp32dev`），WiFi STA 连「玖号公寓」，TCP 8266 + mDNS `lamp.local` |
-| 舵机 | 总线舵机 LX-16A 协议，ID 2..6（夹爪已拆），Serial1 @115200 |
-| 杆长 | L1=2.89 L2=10.43 L3=8.90 **L4=17.70 cm（夹爪尖端值，灯罩装好后必须重测）** |
-| 相机 | Orbbec ASTRA PRO（USB UVC RGB + 结构光深度）；旧雄迈 XM530 已退役 |
-| 灯板 | ESP32-C3 + 24 颗 NeoPixel（GPIO3），USB 串口 115200 |
-| 调光模块 | 串口 9600，GPIO32/33，协议 `A5 5A 04 01 BRI CCT SUM`（待实测） |
-| 麦克风 | PC 的 USB 麦为主；摄像头 PCMA 音轨作兜底（只改 `settings.yaml`） |
-
----
-
-## 8. 分工
-
-| 编号 | 负责人 | 内容 | 状态 |
-|---|---|---|---|
-| S01 | 孙朝源 | 固件框架：EVT 上报、OK 哨兵、mDNS、运动学与限位；上位机组合根 | ✅ 已完成 v0.4.0（真机烧录待验） |
-| S02 | 李泫铭 | 视觉：YOLO11 检测 + COCO-17 骨架/驼背 + 跟踪 → JSON | 🟡 基本链路跑通；**物品位置未闭环，桌面未标定** |
-| S03 | 李明轩 | 语音（NLS ASR/TTS + Paraformer）+ 百炼 `qwen-plus` 工具调用 + C3 灯板 | ✅ 已合主线（真 key 待实测） |
-| S04 | 杨瑞 | 上位机 Web 调试面板（FastAPI + WebSocket + MJPEG + 鉴权） | ✅ 已合主线（真机联调待做） |
-| H01–H05 | 李泫铭 / 孙朝源 / 李明轩 / 陶吴辰 | 结构件、灯罩装配、L4 标定、走线与整机收尾 | ✅ H05 灯罩已装（L4 待重测） |
-
-每人具体改哪些文件、验收标准、并行边界 → [`docs/分工与任务.md`](docs/分工与任务.md)。
-第二周迭代计划与完成情况 → `参考/迭代计划/第二周量化工程分析I项目迭代计划 总结.xlsx`。
-
----
-
-## 9. 已知问题（踩过的坑，别重踩）
-
-1. **中文路径编译必挂** —— `cannot open map file`，复制到英文路径再编（用 `tools/build_firmware.ps1`）。
-2. **摄像头无线起不来** —— 607 个运行时对象全缺、射频扫不到、断电重启 8 轮无热点。ONVIF 写 WiFi 报
-   `Action Not Implemented`，DVRIP 写 `NetWork.Wifi` 回 `Ret:100` 但回读不变。已放弃，那台已退役。
-3. **ESP32 不能开热点** —— PC 只有一个无线网卡，连热点就断外网，阿里云 ASR/LLM/TTS 全废。AP 只做离线兜底。
-4. **L4 还是夹爪尖端的 17.70** —— 灯罩现已装好，**这个数必须重测**，否则逆解给出"数学成立、机械够不着"的解。
-5. **断电重启不能动** —— 已修：`ArmController` 不再假设上电位姿等于 home，用 `pose_known_` 强制下发绝对位置。
-6. **驼背提醒首次不触发** —— 已修：冷却计时改由 `alerted_once_` 驱动。
-7. **`arm.done` 被打断误报** —— 已修：`ActionRunner::doneCount()` 区分自然播完，打断改发 `EVT fault action X ABORTED`。
-8. **调光模块协议未验证** —— 现在按推测的 `A5 5A 04 01 BRI CCT SUM` 写，模块到手先用 `raw` 试通再改 `LightDriver`。
-9. **公开仓库曾泄露摄像头密码** —— 已改环境变量 `DVR_HOST/DVR_USER/DVR_PASSWORD`，提交前有 pre-commit 扫 key。
-10. **`.venv` 里跑 demo 会串环境** —— 用 `打开联合测试.cmd`（内部 `-E -s` 隔离），别手敲 `python` 猜解释器。
-
----
-
-## 10. 还缺什么（按"卡不卡演示"排序）
-
-### 卡演示，必须做
-
-| # | 缺什么 | 归谁 | 说明 |
-|---|---|---|---|
-| 1 | **L4 重测** | 陶吴辰 + 孙朝源 | 灯罩已装完，`cfg l4 <实测>` + `cfg save`，再补九点标定。十分钟的事，但它是逆解地基 |
-| 2 | **桌面四点单应标定** | 李泫铭 + 孙朝源 | 现在 `desk_span_cm: 40` + `pixel_to_desk` 线性近似，坐标不可信，指物必偏 |
-| 3 | **端到端联调** | 孙朝源主，四人配合 | 语音 → LLM → 视觉 → 动作 串一条竖线，实测 ≤3s，留录屏 + log |
-| 4 | **视觉接进主循环** | 李泫铭 | `runtime.py` 的 `TODO(S02)` 还在，视觉目前只能独立进程跑 |
-| 5 | **视觉真机验证** | 李泫铭 | `YoloDetector` 零测试覆盖，真实推理还没人见过带框的图。要一张截图 + 一份物品标定表 |
-| 6 | **云端 key 实测** | 李明轩 / 全组 | LLM / ASR / TTS 请求格式已用 mock 服务端验证，但没真 key 跑通过 |
-| 7 | **固件真机烧录** | 孙朝源 | 编译过、28/28，但没实际烧过。烧完先敲 `ver` |
-| 8 | **调光模块协议** | 孙朝源 | 用 `raw` 试通再改 `LightDriver` |
-
-### 不卡演示，但迟早要补
-
-| # | 缺什么 | 说明 |
-|---|---|---|
-| 9 | **两套面板收敛成一套** | S03 控制台 vs S04 Web 面板，答辩只讲一套 |
-| 10 | **没有统一日志** | 现在全是 `print`。建议上 `logging` + 文件轮转，至少把 `EVT` 与命令应答落盘 |
-| 11 | **没有开机自启** | 演示要手动起进程，加 `run.ps1` 或计划任务 |
-| 12 | **`video/` 没有单测** | 需要真实相机或录像，目前靠人工验证 |
-| 13 | **依赖没锁版本** | `requirements.txt` 只有 `>=`，答辩机装出不同版本很难查，建议 `pip freeze` 一份 lock |
-| 14 | **`safety.max_speed_deg_s` 配了没用** | 上位机不限制速度，靠固件梯形规划。要么删配置，要么在 `pose()` 里按距离算 `ms` |
-| 15 | **Paraformer 密钥本机绑定** | DPAPI 加密，只有李明轩机器能解，换机需重新录入 |
+| [`快速上手.md`](快速上手.md) | 新机器环境安装、最小运行路径 |
+| [`host/README.md`](host/README.md) | 上位机分层、模块细节、语音/面板/调试器使用 |
+| [`esp32/README.md`](esp32/README.md) | 主控固件引脚、模块、控制流、协议、命令表 |
+| [`esp32c3/README.md`](esp32c3/README.md) | 灯板引脚、UART 帧、8 种灯效、USB 调试协议、编译 |
+| [`docs/第三周现场联调.md`](docs/第三周现场联调.md) | 接线、固件烧录、语音联调与验收流程 |
+| [`docs/S03_工作成果与测试记录.md`](docs/S03_工作成果与测试记录.md) | 语音与大模型实现说明与测试覆盖 |
+| [`docs/硬件与接线.md`](docs/硬件与接线.md) | 引脚、供电、舵机、灯板接线、标定 |
+| [`docs/坐标系规范.md`](docs/坐标系规范.md) | 桌面系/固件系/相机系、物体 JSON schema、标定要求 |
+| [`host/docs/02-接口契约.md`](host/docs/02-接口契约.md) | 设备协议与模块接口契约 |
+| [`docs/排障手册.md`](docs/排障手册.md) | 常见故障与排查命令 |
+| [`host/tools/arm_viewer/README.md`](host/tools/arm_viewer/README.md) | 3D 调试器使用与只读约定 |
+| [`docs/分工与任务.md`](docs/分工与任务.md) | 团队分工、文件边界、验收命令 |

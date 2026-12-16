@@ -33,7 +33,7 @@ D:\Embedded\lianghua/    ← 派生物，只用来编译，不在这里改代码
 ```
 
 为什么非要多这一层：中文路径下 xtensa 链接器会 `cannot open map file`，
-这是工具链问题，改不了。但 `pio test -e native` 在中文路径下是正常的（已验证 28/28），
+这是工具链问题，改不了。但 `pio test -e native` 在中文路径下是正常的（已验证 30/30），
 所以日常写代码 + 跑单测**全在中文目录**，只有烧录才走同步。
 
 ### 问题 2：五个人的改动会撞车
@@ -68,7 +68,7 @@ main ──●──●──────●──────●─────
 
 规则只有四条：
 
-1. `main` 上的任何提交都必须能通过测试（`host` 144 条 + `esp32` 28 条）
+1. `main` 上的任何提交都必须能通过测试（`host` 235 条 + `esp32` 30 条）
 2. 任何改动都从 `main` 切分支，**不直接在 main 上改**
 3. 分支活不过 2 天，做不完就拆小
 4. 合并用 PR（哪怕是私有仓库，也走 PR 留记录），合并前至少一个人看过
@@ -144,7 +144,7 @@ git config core.hooksPath .githooks
 |---|---|
 | `host` | Ubuntu + Python 3.11，只装 `pyyaml`，跑 106 条基础单测（面板测试缺依赖时 skip） |
 | `panel` | Ubuntu + Python 3.11，装面板测试依赖，跑 38 条面板单测 |
-| `firmware-native` | Ubuntu + PlatformIO，`pio test -e native` 跑 28 条 |
+| `firmware-native` | Ubuntu + PlatformIO，`pio test -e native` 跑 30 条 |
 
 **注意**：CI 里**不跑** `pio run -e esp32dev`。那是交叉编译，耗时 3 分钟且需要下载 200 MB 工具链，
 每次提交都跑不值。烧录前的完整编译在本地做。
