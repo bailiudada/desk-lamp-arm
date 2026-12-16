@@ -91,7 +91,7 @@
 │   │   ├── tool_bench.py          LLM 工具调用基准
 │   │   └── tool_cases.yaml        基准用例
 │   ├── docs/02-接口契约.md        模块接口与协议契约
-│   └── tests/                     259 条单元测试
+│   └── tests/                     264 条单元测试
 ├── tools/
 │   ├── build_firmware.ps1         主控固件同步到纯英文路径后编译/烧录
 │   ├── camera/                    旧网络摄像头历史存档
@@ -155,7 +155,7 @@ flowchart LR
 | `brain/` | `ContextManager` 世界状态与历史；`DashScopeBrain` 工具调用；`StubBrain` 本地规则兜底 |
 | `voice/` | 云端 NLS、Paraformer 流式识别、音频源、TTS 播放、`speaker.py`、`offline.py` 本地口令、`lamp.py` 情景解析 |
 | `voice_demo.py` | 第三周链路：识别/文字 → 本地灯控或大脑 → 查 `state.json` 坐标 → `DeviceLink` 下发 → 回复 → 播报，逐轮写 JSONL |
-| `vision/` | YOLO11n 检测 + YOLO11n-pose 骨架 + 驼背状态机 + 跟踪；`set_objects` 与 `state.json` 输出 |
+| `vision/` | YOLO11n 检测 + YOLO11n-pose 骨架 + 驼背状态机 + 跟踪；`set_objects` 与 `state.json` 输出；`paper.py` A4 纸面坐标与手机相对纸位置 |
 | `panel/` | Web 调试面板（FastAPI/WebSocket/MJPEG）与 USB 联合控制台 |
 | `tools/arm_viewer/` | 3D 预览：实时回读、拖拽目标、逆解预览、受控下发（默认只读） |
 
@@ -287,7 +287,7 @@ flowchart LR
 cd host
 pip install -r requirements.txt
 
-python -m unittest discover -s tests          # 259 条，应全绿
+python -m unittest discover -s tests          # 264 条，应全绿
 python -m lamp_host.runtime --say "亮一点" --offline --dump
 python -X utf8 -m lamp_host.voice_demo --speaker-test
 python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline --say "把灯开到百分之三十"
@@ -339,7 +339,7 @@ arduino-cli upload -p COM12 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
 
 | 项目 | 状态 |
 |---|---|
-| 上位机测试 | 259 条全部通过（无硬件、无 key、无外网） |
+| 上位机测试 | 264 条全部通过（无硬件、无 key、无外网） |
 | 主控固件 | `pio test -e native` 30/30；`esp32dev` 编译成功 |
 | 灯板固件 | Arduino 编译成功（Flash ~20%） |
 | 语音链路软件 | 在线识别/本地口令/播报/控灯/查坐标/照射流程已实现并有单测与模拟主控验证 |

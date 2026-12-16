@@ -23,6 +23,8 @@ try:                                    # CI 不装 numpy，深度用例整体�
 except ModuleNotFoundError:             # pragma: no cover
     np = None
     Calib = DepthFrame = Intrinsics = camera_point = sample_depth = None
+from lamp_host.vision.paper import (PAPER_CORNERS_CM, PaperCalibration,
+                                    paper_report)
 from lamp_host.vision.posture import (estimate as posture_estimate,
                                       head_drop_ratio, torso_tilt_deg)
 from lamp_host.vision.track import BoxTracker, iou
@@ -645,6 +647,94 @@ class TestAiSnapshot(unittest.TestCase):
         self.assertTrue(o["valid"])
         self.assertEqual(o["mode"], "approx")
         self.assertIsNone(o["reason"])
+
+
+class TestPaperFrame(unittest.TestCase):
+    """A4 纸面坐标：原点纸中心，x=长边 P0→P1，y=短边 P0→P3，单位 cm。"""
+
+    RECT = [(100.0, 50.0), (700.0, 50.0), (700.0, 470.0), (100.0, 470.0)]
+    PERSP = [(150.0, 80.0), (520.0, 120.0), (600.0, 430.0), (120.0, 400.0)]
+
+    def test_corners_center_and_axes(self):
+        c = PaperCalibration(self.RECT)
+        for (u, v), (x, y) in zip(self.RECT, PAPER_CORNERS_CM):
+            px, py = c.to_paper(u, v)
+            self.assertAlmostEqual(px, x, places=6)
+            self.assertAlmostEqual(py, y, places=6)
+        self.assertAlmostEqual(c.to_paper(400.0, 260.0)[0], 0.0, places=6)
+        self.assertAlmostEqual(c.to_paper(400.0, 260.0)[1], 0.0, places=6)
+        # 长边中点 y 应为 -短边/2；向 P1 方向是 +x
+        mx, my = c.to_paper(400.0, 50.0)
+        self.assertAlmostEqual(mx, 0.0, places=6)
+        self.assertAlmostEqual(my, -10.5, places=6)
+        qx, qy = c.to_paper(550.0, 260.0)
+        self.assertGreater(qx, 0.0)
+        self.assertAlmostEqual(qy, 0.0, places=6)
+        # 向 P3 方向是 +y
+        _, sy = c.to_paper(400.0, 365.0)
+        self.assertGreater(sy, 0.0)
+
+    def test_perspective_roundtrip(self):
+        c = PaperCalibration(self.PERSP)
+        for u, v in [(150.0, 80.0), (400.0, 260.0), (280.0, 150.0), (560.0, 380.0)]:
+            x, y = c.to_paper(u, v)
+            u2, v2 = c.to_pixel(x, y)
+            self.assertAlmostEqual(u2, u, places=4)
+            self.assertAlmostEqual(v2, v, places=4)
+        x, y = c.to_paper(*c.to_pixel(0.0, 0.0))
+        self.assertAlmostEqual(x, 0.0, places=6)
+        self.assertAlmostEqual(y, 0.0, places=6)
+        self.assertTrue(c.contains(0.0, 0.0))
+        self.assertFalse(c.contains(15.0, 0.0))
+        self.assertFalse(c.contains(0.0, -10.6))
+
+    def test_bad_corners_rejected(self):
+        with self.assertRaises(ValueError):
+            PaperCalibration([(0, 0), (100, 100), (100, 0), (0, 100)])  # 交叉
+        with self.assertRaises(ValueError):
+            PaperCalibration([(0, 0), (10, 10), (20, 20), (30, 30)])    # 共线
+
+    def test_save_load_roundtrip(self):
+        d = Path("runs")
+        d.mkdir(exist_ok=True)
+        p = d / f"paper_test_{uuid.uuid4().hex}.json"
+        c = PaperCalibration(self.PERSP)
+        try:
+            c.save(p)
+            c2 = PaperCalibration.load(p)
+            self.assertEqual(c2.corners_px, c.corners_px)
+            self.assertEqual(c2.to_dict()["size_cm"], [29.7, 21.0])
+            u, v = c2.to_pixel(3.0, -2.0)
+            x, y = c2.to_paper(u, v)
+            self.assertAlmostEqual(x, 3.0, places=4)
+            self.assertAlmostEqual(y, -2.0, places=4)
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_paper_report_phone(self):
+        c = PaperCalibration(self.RECT)
+        # 框中心在纸中心：手机正中
+        items = [{"name": "手机", "conf": 0.9, "box": [360, 230, 440, 290]}]
+        r = paper_report(items, c, target="手机", frame_size=(640, 480), ts=1.0)
+        self.assertEqual(r["source"], "vision/paper")
+        self.assertTrue(r["phone"]["present"])
+        self.assertAlmostEqual(r["phone"]["x"], 0.0, places=1)
+        self.assertAlmostEqual(r["phone"]["y"], 0.0, places=1)
+        self.assertTrue(r["phone"]["in_paper"])
+        self.assertEqual(r["paper"]["size_cm"], [29.7, 21.0])
+        # 多个手机：取置信度最高的；纸外的标记 in_paper=False
+        items = [
+            {"name": "手机", "conf": 0.4, "box": [360, 230, 440, 290]},
+            {"name": "手机", "conf": 0.8, "box": [700, 50, 760, 90]},
+            {"name": "杯子", "conf": 0.6, "box": [360, 230, 440, 290]},
+        ]
+        r = paper_report(items, c, target="手机", ts=2.0)
+        self.assertAlmostEqual(r["phone"]["conf"], 0.8, places=3)
+        self.assertFalse(r["phone"]["in_paper"])
+        self.assertEqual(len(r["detections"]), 3)
+        # 目标不在画面里
+        r = paper_report([], c, target="手机", ts=3.0)
+        self.assertFalse(r["phone"]["present"])
 
 
 if __name__ == "__main__":

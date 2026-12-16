@@ -21,6 +21,8 @@ host/panel/*.jpg
 host/runs/
 runs/
 *.jsonl
+# 现场标定结果（与相机/桌面位置绑定，不入库）
+host/calib/
 
 # 系统
 .DS_Store

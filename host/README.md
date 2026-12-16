@@ -10,7 +10,7 @@ PC 侧运行时与工具集，与两个固件工程（`esp32/`、`esp32c3/`）�
 lamp_host/
 ├── config/        settings.yaml 读取（LAMP_CFG 可切换配置文件）
 ├── video/         UVC / RTSP 视频源，单路帧缓存
-├── vision/        YOLO 检测 + 骨架/驼背 + 跟踪 + 深度/标定 + state.json / scene_v1 输出
+├── vision/        YOLO 检测 + 骨架/驼背 + 跟踪 + 深度/标定 + state.json / scene_v1 / A4 纸面坐标输出
 │   ├── yolo.py         YOLO11n 检测器 / YOLO11n-pose 姿态
 │   ├── posture.py      前倾角与前倾判定
 │   ├── track.py        IoU 物品跟踪（稳定 id）
@@ -226,6 +226,7 @@ python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline-voice --count 
 - 深度后端：`vision.depth.backend: openni2`（Astra Pro 老款 OpenNI 协议）；`vision.depth.openni2_dir: null` 时读 `OPENNI2_REDIST`；另有 `enabled/serial/calib/min_points/max_range_cm` 等键（以 `config/settings.yaml` 为准）。实测 640×480@30 1mm，有效点约 88%。当前 demo 不自动开深度（没有 `--depth` 参数），深度经 `VisionEngine.process(frame, depth=...)` 与 `tools/phone_probe.py` 使用，`vision.depth.enabled` 尚未被 demo/runtime 消费。
 - 相机：UVC 按 DirectShow 名字选（`camera.uvc_index: astra`，`--camera astra`），DSHOW 优先、冷启动改格式约 10s；MJPEG 640×480@30。
 - `--ai-state runs/ai_scene.json`：`scene_v1` 精简快照，默认每 2 秒覆盖写（`--ai-jsonl` 追加一行/次，`--ai-every` 可调）；字段 `v/ts/updated/frame/person/objects/count/truncated/skeleton_order/note`，`person` 含 17 点 `skeleton` 与 `posture`，不取代 `state.json`。
+- A4 纸面坐标（`vision/paper.py`）：先 `python tools/paper_calib.py --camera astra` 拍一张、依次点 4 个纸角 P0→P1→P2→P3 保存到 `host/calib/paper_a4.json`（P0→P1 是长边 = x 正方向，P0→P3 是短边 = y 正方向，原点 = 纸中心，单位 cm）；然后 `python tools/paper_phone.py --camera astra --target 手机`，每 0.5s 原子覆盖写 `host/runs/paper_phone.json`（`--out` 可改）和标注图 `host/runs/paper_phone.png`。JSON 含 `paper`（尺寸/原点/轴）、`detections[]`（每个检测物在纸面的 `x/y`、`in_paper`、`footprint_cm`）与 `phone`（手机相对纸的 `x/y/distance_cm`）；框中心经单应变换投到纸面，要求纸平放、相机和纸不移动。
 - `YoloDetector` / `YoloPose` 首次运行会下载 `yolo11n.pt` / `yolo11n-pose.pt`，模型文件也可预先放入 `host/`；当前检测类别是 COCO 80（38 个中文名），非 COCO 桌面物品需要自训后再替换 `vision.detector`。
 
 ## 7. 面板、3D 调试器与工具
@@ -290,7 +291,7 @@ python tools/tool_bench.py --json runs/bench.json
 
 ```bash
 pip install -r requirements.txt
-python -X utf8 -m unittest discover -s tests       # 259 条
+python -X utf8 -m unittest discover -s tests       # 264 条
 python -m unittest tests.test_cloud_api -v         # 云端 HTTP/WS mock
 ```
 
