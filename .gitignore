@@ -9,6 +9,7 @@ __pycache__/
 *.egg-info/
 .venv/
 venv/
+host/models/sherpa-onnx-paraformer-zh-small-2024-03-09/
 
 # 运行时产物
 *.log

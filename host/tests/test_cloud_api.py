@@ -85,6 +85,22 @@ class MockServerCase(unittest.TestCase):
 # ---------------------------------------------------------------- LLM
 
 class TestLlmHttp(MockServerCase):
+    def test_lamp_tool_selection_only_for_clear_requests(self):
+        brain = self._brain()
+        with patch.object(brain, "_post", return_value={
+            "choices": [{"message": {"content": "light_set(brightness=30)"}}]
+        }) as post:
+            for text, name in [("调亮一点", "light_set"), ("调到百分之四十", "light_set"),
+                               ("换成暖光", "light_preset"), ("专注阅读，灯光调亮一点", "light_preset"),
+                               ("别换成暖光", None), ("怎么调亮一点？", None),
+                               ("照一下书", None), ("你好", None)]:
+                with self.subTest(text=text):
+                    plan = brain.handle(text, ContextManager().snapshot(text))
+                    choice = post.call_args.args[0]["tool_choice"]
+                    expected = {"type": "function", "function": {"name": name}} if name else "auto"
+                    self.assertEqual(choice, expected)
+                    self.assertFalse(plan.calls)  # 模型正文里的函数名不能执行
+
     def _brain(self) -> DashScopeBrain:
         return DashScopeBrain({"api_key": "sk-test",
                                "model": "qwen-plus", "temperature": 0.3,

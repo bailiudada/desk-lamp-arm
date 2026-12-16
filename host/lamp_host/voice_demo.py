@@ -11,8 +11,10 @@ import time
 
 from .brain.brain import Plan, ToolCall
 from .config import settings
-from .link.lamp_usb import _BREATH_MODES, _MODE_SETTINGS, parse_lamp_command
+from .link.lamp_usb import _BREATH_MODES, _MODE_SETTINGS
 from .runtime import Runtime
+from .voice.lamp import parse_voice_lamp
+from .voice.offline import recognize_local
 from .voice.paraformer import NoSpeech, VoiceConnectionTimeout, configuration, recognize
 from .voice.speaker import WindowsSpeaker
 
@@ -107,7 +109,7 @@ class VoiceDemo:
         negative = re.search(r"不要|别|不用|取消|不想|禁止|停止", text)
         if not target_request and not negative:
             try:
-                lamp = parse_lamp_command(text)
+                lamp = parse_voice_lamp(text)
             except ValueError:
                 pass
         if negative:
@@ -172,14 +174,19 @@ def main(argv=None):
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--log", type=Path, default=Path("runs/voice-acceptance.jsonl"))
     parser.add_argument("--enable-motion", action="store_true")
-    parser.add_argument("--offline", action="store_true", help="离线文字输入和本地播报")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--offline", action="store_true", help="离线文字输入和本地播报")
+    modes.add_argument("--offline-voice", action="store_true", help="本地 Paraformer 中文控灯和 Windows 播报")
     parser.add_argument("--say", help="用文字只测试一轮")
     parser.add_argument("--speaker-test", action="store_true", help="只测试 Windows 当前输出")
     args = parser.parse_args(argv)
     if args.count < 1:
         parser.error("--count 至少为 1")
 
-    with WindowsSpeaker(natural=not args.offline) as speaker:
+    if args.offline_voice and args.enable_motion:
+        parser.error("离线语音仅用于控灯")
+    offline = args.offline or args.offline_voice
+    with WindowsSpeaker(natural=not offline) as speaker:
         if args.speaker_test:
             speaker.speak("您好，机械臂台灯的扬声器已准备好。")
             voice_name = "龙婉" if speaker.last_source == "cosyvoice" else "Windows 本地普通话"
@@ -203,7 +210,9 @@ def main(argv=None):
         if args.arm_port:
             device["serial_port"] = args.arm_port
         cfg.setdefault("brain", {}).update(timeout_s=0.9, retry=False, max_tokens=120)
-        rt = Runtime(cfg, with_panel=False, stub_brain=args.offline)
+        if args.offline_voice and not device.get("serial_port"):
+            parser.error("离线语音请使用 --arm-port 或 --choose-arm-port 连接主控 USB")
+        rt = Runtime(cfg, with_panel=False, stub_brain=offline)
         try:
             status = rt.link.status()
             if not rt.link.last_ok:
@@ -223,6 +232,9 @@ def run(demo, speaker, args):
     args.log.parent.mkdir(parents=True, exist_ok=True)
     total = 1 if args.say is not None else args.count
     accepted = 0
+    lamp_trials = lamp_confirmed = 0
+    offline_trials = offline_recognized = 0
+    mode = "text" if args.offline else "offline_paraformer" if args.offline_voice else "dashscope"
     with args.log.open("a", encoding="utf-8") as log:
         session = time.time_ns()
         for number in range(1, total + 1):
@@ -230,27 +242,52 @@ def run(demo, speaker, args):
             text = args.say
             row = {"session": session, "trial": number}
             try:
-                if text is None and not args.offline:
+                if text is None and mode == "dashscope":
                     try:
                         with recognize(configuration(), args.mic, manual_submit=False) as result:
                             text, _, speech_end = result
-                    except (VoiceConnectionTimeout, NoSpeech, RuntimeError) as exc:
+                        row["asr_source"] = mode
+                    except NoSpeech as exc:
                         row["asr_error"] = str(exc)
-                        if isinstance(exc, NoSpeech):
-                            print("本轮没有识别到完整口令。")
-                        else:
-                            speaker.speak("语音识别暂不可用，可以输入文字继续。",
-                                          cloud_deadline=time.monotonic())
-                            text = input("文字口令（回车跳过本轮）：").strip()
-                elif text is None:
-                    text = input("文字口令：").strip()
+                        print("本轮没有识别到完整口令。")
+                    except (VoiceConnectionTimeout, RuntimeError) as exc:
+                        row["asr_error"] = str(exc)
+                        demo.runtime.brain.degraded = True
+                        mode = "text" if demo.enable_motion else "offline_paraformer"
+                        print("云端识别不可用，本次演示已切到本地。", flush=True)
+                if text is None and mode == "offline_paraformer":
+                    row["asr_source"] = mode
+                    try:
+                        text, speech_end = recognize_local(args.mic)
+                        if text != "退出":
+                            offline_trials += 1
+                            offline_recognized += 1
+                    except NoSpeech as exc:
+                        offline_trials += 1
+                        row["local_asr_error"] = str(exc)
+                        print(f"{exc}，未执行操作。", flush=True)
+                    except RuntimeError as exc:
+                        row["local_asr_error"] = str(exc)
+                        mode = "text"
+                        print(exc, flush=True)
+                        speaker.speak("语音识别暂不可用，可以输入文字继续。",
+                                      cloud_deadline=time.monotonic())
+                if text is None and mode == "text":
+                    row["asr_source"] = mode
+                    text = input("文字口令（回车跳过本轮）：").strip()
                 if text and text.strip(" 。！？!?，,") in ("退出", "结束演示"):
                     break
                 if text:
                     reply, info = demo.turn(text)
                     row.update(info, text=text, reply=reply)
+                    if info["source"] == "local_lamp":
+                        lamp_trials += 1
+                        lamp_confirmed += int(info["tools_ok"])
                     print(f"[{number}/{total}] {text} → {reply}", flush=True)
-                    cloud_deadline = None if speech_end is None else speech_end + 2.65
+                    # M0 实测从提交播放到检测到声音约 0.8 秒，再留出本地合成时间。
+                    cloud_deadline = None if speech_end is None else speech_end + 1.9
+                    if mode != "dashscope":
+                        cloud_deadline = time.monotonic()
                     audio_start = speaker.speak(reply, cloud_deadline=cloud_deadline)
                     delay = None if speech_end is None else round((audio_start - speech_end) * 1000)
                     row.update(audio_submitted=True, speech_to_play_ms=delay, tts_source=speaker.last_source)
@@ -263,7 +300,12 @@ def run(demo, speaker, args):
             row.setdefault("software_pass", False)
             log.write(json.dumps(row, ensure_ascii=False) + "\n")
             log.flush()
-    print(f"软件判据通过 {accepted}/{total}。实机出声和动作以现场录屏为准。记录：{args.log}")
+    if lamp_trials:
+        print(f"灯板确认 {lamp_confirmed}/{lamp_trials}。控灯口令不计入定位成功数。记录：{args.log}")
+    if offline_trials:
+        print(f"离线口令识别 {offline_recognized}/{offline_trials}。记录：{args.log}")
+    if demo.enable_motion or (lamp_trials != total and mode == "dashscope"):
+        print(f"S15 定位软件判据通过 {accepted}/{total}。实机出声和动作以现场录屏为准。记录：{args.log}")
     return 0
 
 

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import tempfile
@@ -9,7 +10,7 @@ from unittest.mock import Mock, patch
 from lamp_host.brain.brain import Plan, ToolCall
 from lamp_host.brain.context import ContextManager
 from lamp_host.voice.speaker import WindowsSpeaker
-from lamp_host.voice_demo import VoiceDemo, illumination_pose, read_detections
+from lamp_host.voice_demo import VoiceDemo, illumination_pose, main, read_detections, run
 
 
 class VoiceDemoTests(unittest.TestCase):
@@ -81,6 +82,26 @@ class VoiceDemoTests(unittest.TestCase):
         self.link.light.assert_called_once_with(0, 100)
         self.brain.handle.assert_not_called()
 
+    def test_focus_light_uses_local_preset(self):
+        _, result = self.demo.turn("我要专注写代码，光调冷一点亮一点")
+        self.link.light.assert_called_once_with(90, 70)
+        self.assertTrue(result["tools_ok"])
+        self.brain.handle.assert_not_called()
+
+    def test_glare_dims_locally_without_turning_on_a_dark_lamp(self):
+        self.demo.brightness = 40
+        self.demo.turn("太刺眼了。")
+        self.link.light.assert_called_once_with(30, 50)
+        self.demo.brightness = 0
+        self.demo.turn("太刺眼了")
+        self.link.light.assert_called_with(0, 50)
+        self.brain.handle.assert_not_called()
+
+    def test_scene_question_or_negation_does_not_change_light(self):
+        for text in ("太刺眼了？", "专注阅读，灯光调亮一点？", "不要调亮一点"):
+            self.demo.turn(text)
+        self.assertFalse(self.link.method_calls)
+
     def test_no_motion_switch_blocks_pose(self):
         self.demo.enable_motion = False
         self.write(self.item)
@@ -92,6 +113,89 @@ class VoiceDemoTests(unittest.TestCase):
         self.brain.handle.return_value = Plan(reply="你好，我能帮你控制这盏灯。")
         reply, _ = self.demo.turn("你能做什么")
         self.assertEqual(reply, self.brain.handle.return_value.reply)
+
+    def run_one(self, recognition, *, offline_voice=False):
+        self.demo.enable_motion = False
+        args = SimpleNamespace(log=self.path.with_name("test.jsonl"), say=None, count=1,
+                               offline=False, offline_voice=offline_voice, mic=None)
+        speaker = Mock(last_source="windows")
+        speaker.speak.return_value = 12.0
+        with patch("builtins.print") as output, \
+                patch("lamp_host.voice_demo.configuration", return_value=None) as config, \
+                patch("lamp_host.voice_demo.recognize", side_effect=recognition):
+            run(self.demo, speaker, args)
+        if offline_voice:
+            config.assert_not_called()
+        self.assertTrue(any("灯板确认 1/1" in str(call.args[0]) for call in output.call_args_list))
+        return speaker, json.loads(args.log.read_text(encoding="utf-8"))
+
+    def test_offline_launcher_uses_usb_and_local_services(self):
+        args = ["--arm-port", "COM8", "--offline-voice", "--count", "5"]
+        with patch("lamp_host.voice_demo.Runtime", return_value=self.runtime) as runtime, \
+                patch("lamp_host.voice_demo.WindowsSpeaker") as speaker, \
+                patch("lamp_host.voice_demo.settings.load", return_value={}), \
+                patch("lamp_host.voice_demo.run", return_value=0) as session:
+            self.runtime.shutdown = Mock()
+            self.assertEqual(main(args), 0)
+        self.assertTrue(runtime.call_args.kwargs["stub_brain"])
+        self.assertEqual(runtime.call_args.args[0]["device"]["serial_port"], "COM8")
+        speaker.assert_called_once_with(natural=False)
+        self.assertFalse(session.call_args.args[0].enable_motion)
+        self.assertEqual(session.call_args.args[2].count, 5)
+
+    def test_leaves_time_for_bluetooth_playback(self):
+        speaker, row = self.run_one([nullcontext(("关灯", 10.5, 10.0))])
+        self.assertLessEqual(speaker.speak.call_args.kwargs["cloud_deadline"], 12.0)
+        self.assertEqual(row["speech_to_play_ms"], 2000)
+        self.assertFalse(row["software_pass"])  # 控灯不能计入 S15 定位轮次
+
+    @patch("lamp_host.voice_demo.recognize_local", return_value=("开灯", 11.0))
+    def test_cloud_failure_retries_with_local_speech(self, local):
+        speaker, row = self.run_one(RuntimeError("offline"))
+        local.assert_called_once_with(None)
+        self.link.light.assert_called_once_with(55, 50)
+        self.assertEqual(row["asr_source"], "offline_paraformer")
+        self.assertEqual(row["speech_to_play_ms"], 1000)
+        self.assertLessEqual(speaker.speak.call_args.kwargs["cloud_deadline"], time.monotonic())
+        self.brain.handle.assert_not_called()
+
+    @patch("lamp_host.voice_demo.recognize_local", return_value=("调亮一点", 11.0))
+    def test_offline_voice_skips_cloud(self, local):
+        speaker, row = self.run_one(AssertionError, offline_voice=True)
+        local.assert_called_once_with(None)
+        self.link.light.assert_called_once_with(10, 50)
+        self.assertEqual(row["asr_source"], "offline_paraformer")
+        self.assertLessEqual(speaker.speak.call_args.kwargs["cloud_deadline"], time.monotonic())
+        self.brain.handle.assert_not_called()
+
+    @patch("lamp_host.voice_demo.recognize_local", side_effect=RuntimeError("no engine"))
+    @patch("builtins.input", return_value="关灯")
+    def test_asr_outage_keeps_text_reply_local(self, _, local):
+        speaker, row = self.run_one(RuntimeError("offline"))
+        self.link.light.assert_called_once_with(0, 50)
+        self.assertTrue(row["tools_ok"])
+        self.assertEqual(row["asr_error"], "offline")
+        self.assertIsNone(row["speech_to_play_ms"])
+        self.assertEqual(speaker.speak.call_count, 2)
+        for call in speaker.speak.call_args_list:
+            self.assertLessEqual(call.kwargs["cloud_deadline"], time.monotonic())
+
+    def test_offline_miss_is_counted_without_resending_audio(self):
+        from lamp_host.voice.paraformer import NoSpeech
+
+        self.demo.enable_motion = False
+        args = SimpleNamespace(log=self.path.with_name("test.jsonl"), say=None, count=2,
+                               offline=False, offline_voice=False, mic=None)
+        speaker = Mock(last_source="windows")
+        speaker.speak.return_value = 12.0
+        with patch("builtins.print") as output, \
+                patch("lamp_host.voice_demo.configuration", side_effect=RuntimeError("offline")) as cloud, \
+                patch("lamp_host.voice_demo.recognize_local", side_effect=[NoSpeech(), ("关灯", 11.0)]):
+            run(self.demo, speaker, args)
+        cloud.assert_called_once()
+        self.link.light.assert_called_once_with(0, 50)
+        speaker.speak.assert_called_once()
+        self.assertIn("离线口令识别 1/2", output.call_args.args[0])
 
 
 class SpeakerTests(unittest.TestCase):
