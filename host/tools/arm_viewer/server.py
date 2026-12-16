@@ -69,14 +69,35 @@ def create_app(serial_port: str | None, baud: int = 115200, allow_motion: bool =
 
     @app.get("/api/config")
     async def config():
-        from .bridge import desk_height, pose_bounds
+        from .bridge import desk_height, limits_state
+        st = limits_state()
         return JSONResponse({
             "allow_motion": bool(allow_motion),
             "h": desk_height(),
-            "bounds": {k: list(v) for k, v in pose_bounds().items()},
+            "bounds": st["bounds"],
+            "joints": st["joints"],
         })
 
+    @app.get("/api/limits")
+    async def get_limits():
+        """只读：安全限位固定（按逆运动学可达范围），面板只展示不可改。"""
+        from .bridge import limits_state
+        return JSONResponse(limits_state())
+
     if allow_motion:
+        @app.post("/api/joint")
+        async def joint(request: Request):
+            """只改一个关节角（如腕俯仰 wrist），其余三轴保持当前回读值。"""
+            try:
+                body = await request.json()
+                result = await asyncio.to_thread(
+                    bridge.move_joint,
+                    str(body["name"]), float(body["angle"]), int(body.get("ms", 0)))
+                return JSONResponse(result)
+            except (KeyError, TypeError, ValueError) as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+
+
         @app.post("/api/move")
         async def move(request: Request):
             """收桌面系 D 目标，换算与越界检查都在 bridge.move_to 里做。"""

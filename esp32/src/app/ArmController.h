@@ -46,7 +46,9 @@ struct ArmConfig {
     JointMapConfig map;
     JointLimit limits[4];           // 顺序：底座 / 肩 / 肘 / 腕
     JointAngles home_pose;          // 机械零点（标定后填实测值）
-    bool enable_streaming = false;  // true 时按 tick 采样下发，起停平滑但总线占用高
+    // true = 按 tick 采样下发梯形曲线，起停有加减速、不再像线性那样"咔"一下；
+    // 不传时间参数时 planSegment 才会算出 accel_ratio>0 并触发流式。
+    bool enable_streaming = true;
     uint16_t tick_ms = 20;          // 流式模式下的下发周期
 
     /**
@@ -116,6 +118,7 @@ class ArmController {
         JointAngles to;
         SegmentPlan plan;
         uint32_t start_ms = 0;
+        uint32_t last_stream_ms = 0;  // 上次流式下发时刻，用于按 tick 节流
         bool active = false;
     };
 

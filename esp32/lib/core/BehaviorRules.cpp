@@ -201,6 +201,7 @@ bool BehaviorRules::tick(uint32_t now, bool arm_idle, bool action_busy, RuleOutp
     }
 
     if (mode_ != Mode::Idle) return false;
+    if (!idle_gestures_enabled_) return false;   // 默认关：手臂静止，不受桌宠动作干扰
     if (!arm_idle || action_busy) return false;  // 正在动就别插队
     if (now - last_gesture_ms_ < idle_interval_ms_) return false;
 

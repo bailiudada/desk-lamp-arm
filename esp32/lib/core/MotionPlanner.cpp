@@ -106,6 +106,12 @@ float sampleProgress(const SegmentPlan& plan, uint32_t t_ms) {
     return normalizedTrapezoid(t_norm, plan.accel_ratio);
 }
 
+bool streamFrameDue(uint32_t elapsed_ms, uint32_t last_ms, uint16_t tick_ms, uint16_t duration_ms) {
+    if (tick_ms == 0) return true;  // 防卫：0 退化为每拍都发
+    if (elapsed_ms >= duration_ms) return true;  // 终点必须补发最后一帧
+    return (elapsed_ms - last_ms) >= tick_ms;
+}
+
 JointAngles lerpJoints(const JointAngles& from, const JointAngles& to, float s) {
     JointAngles out;
     out.base = from.base + (to.base - from.base) * s;

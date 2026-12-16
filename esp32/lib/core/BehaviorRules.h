@@ -86,6 +86,14 @@ class BehaviorRules {
     void setIdleInterval(uint32_t ms) { idle_interval_ms_ = ms; }
     uint32_t idleInterval() const { return idle_interval_ms_; }
 
+    /**
+     * 空闲桌宠动作（呼吸/点头/左右看/叹气）总开关。
+     * 默认关闭：调试坐标、标定时手臂必须真静止，3° 呼吸起伏会被误判成抖动。
+     * 动作库代码保留不删，想恢复桌宠感时显式打开即可；灯光呼吸不受此开关影响。
+     */
+    void setIdleGesturesEnabled(bool on) { idle_gestures_enabled_ = on; }
+    bool idleGesturesEnabled() const { return idle_gestures_enabled_; }
+
     /** 累计触发过多少次驼背提醒（上位机统计"今天被提醒几次"用） */
     uint32_t alertCount() const { return alert_count_; }
     uint32_t lastActivity() const { return last_activity_ms_; }
@@ -114,6 +122,7 @@ class BehaviorRules {
     uint32_t alert_count_ = 0;
     uint8_t gesture_index_ = 0;
     bool alerted_once_ = false;  // 上电后是否已经真正提醒过（决定冷却是否生效）
+    bool idle_gestures_enabled_ = false;  // 默认关：调试/标定时手臂保持静止
 
     uint32_t alert_cooldown_ms_ = 60000;   // 驼背提醒冷却 60s
     uint32_t alert_hold_ms_ = 30000;       // 进入 Alert 后保持 30s

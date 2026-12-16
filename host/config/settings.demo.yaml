@@ -64,8 +64,8 @@ vision:
 
 safety:
   pose_bounds:
-    x: [5, 35]
-    y: [-25, 25]
-    z: [0, 30]
-    pitch: [-80, 20]
+    x: [0, 37.0]
+    y: [-37.0, 37.0]
+    z: [10, 34.2]
+    pitch: [-77.3, 0]
   max_speed_deg_s: 90

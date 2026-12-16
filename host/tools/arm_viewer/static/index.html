@@ -10,7 +10,7 @@
   body{margin:0;background:var(--bg);color:var(--fg);font-family:"Segoe UI","Microsoft YaHei",sans-serif;overflow:hidden}
   #c{position:fixed;inset:0;width:100%;height:100%;cursor:grab}
   #c.dragging{cursor:grabbing}
-  .panel{position:fixed;top:16px;left:16px;width:352px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;backdrop-filter:blur(8px);font-size:13px;line-height:1.55}
+  .panel{position:fixed;top:16px;left:16px;width:352px;max-height:calc(100vh - 32px);overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;backdrop-filter:blur(8px);font-size:13px;line-height:1.55}
   h1{font-size:15px;font-weight:600;margin:0 0 4px}
   .sub{color:var(--muted);font-size:11.5px;margin-bottom:11px}
   label{display:inline-block;width:52px;color:var(--muted)}
@@ -47,6 +47,25 @@
   <button id="check">校验目标</button>
   <button id="send">生成并下发</button>
   <button id="sync" class="ghost">对齐到实际姿态</button>
+
+  <details id="wristBox" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
+    <summary style="cursor:pointer;color:var(--muted)">灯罩俯仰 / 腕舵机 ID3（单轴调试）</summary>
+    <div class="sub" style="margin:6px 0 4px">只改腕俯仰，其余三轴保持当前姿态。粉/蓝模型的灯罩随角度实时俯仰。</div>
+    <div class="row"><label>腕角</label><input id="wristAngle" type="range" min="-90" max="90" step="0.5" value="-76.2" style="width:150px"><input id="wristNum" value="-76.2" style="width:52px"></div>
+    <button id="wristApply" class="ghost">预览腕角</button>
+    <button id="wristSend">下发腕俯仰</button>
+    <div class="sub" id="wristOut" style="margin-top:5px">拖动滑块预览；下发只改 wrist。</div>
+  </details>
+
+  <details id="limitsBox" style="margin-top:9px;border-top:1px solid var(--line);padding-top:8px">
+    <summary style="cursor:pointer;color:var(--muted)">安全限位（固定，只读）</summary>
+    <div class="sub" style="margin:6px 0 4px">
+      桌面系边界：<span id="limitsText">x 0–37 / y ±37 / z 10–34.2 / pitch −77.3–0</span><br>
+      关节硬限位：base ±90 / shoulder 0–180 / elbow ±90 / wrist ±90。<br>
+      z 下限 10 为桌面保护；其余取逆运动学可达的最大值，运行期不可改。
+    </div>
+  </details>
+
   <div class="out" id="out">等待输入…</div>
 </div>
 
@@ -69,7 +88,9 @@ const LIM={base:[-90,90],shoulder:[0,180],elbow:[-90,90],wrist:[-90,90]};
 const D2R=Math.PI/180,R2D=180/Math.PI;
 const $=id=>document.getElementById(id);
 let H=12.0;
-const CFG={allow_motion:false,h:12.0,bounds:{x:[5,35],y:[-25,25],z:[-2,20],pitch:[-80,0]}};
+// 默认值仅作 /api/config 返回前的占位；真实值以后端为准（固定限位）
+const CFG={allow_motion:false,h:12.0,bounds:{x:[0,37],y:[-37,37],z:[10,34.2],pitch:[-77.3,0]},
+           joints:{base:[-90,90],shoulder:[0,180],elbow:[-90,90],wrist:[-90,90]}};
 
 const renderer=new THREE.WebGLRenderer({canvas:$('c'),antialias:true});
 renderer.setPixelRatio(devicePixelRatio);
@@ -147,6 +168,13 @@ function makeArm(color,opacity){
   for(let i=0;i<4;i++){
     const s=new THREE.Mesh(new THREE.SphereGeometry(1.05,12,8),mat); g.add(s); nodes.push(s);
   }
+  // 灯罩：套在腕轴(p[2])到出光口(p[3])这段光轴靠末端的一半。用上小下大的台体，
+  // 明确"细端朝腕轴、粗端(锥口)朝出光口"，避免 ConeGeometry 尖端朝向歧义。
+  // 腕俯仰(wrist)改变 → 光轴 a=s+e+w 改变 → 灯罩跟着俯仰。
+  // 几何体高度固定为 1，实际长度靠 scale.y 缩放（之前误把 6cm 高再乘 12.7 倍→76cm）。
+  const shadeMat=new THREE.MeshStandardMaterial({color,transparent:true,opacity:Math.min(.85,opacity+.1),side:THREE.DoubleSide});
+  const shade=new THREE.Mesh(new THREE.CylinderGeometry(3.4,1.3,1.0,16,1,true),shadeMat);
+  g.add(shade);
   scene.add(g);
   return {
     g,
@@ -159,6 +187,14 @@ function makeArm(color,opacity){
         m.quaternion.setFromUnitVectors(UP,dir.normalize());
         m.scale.set(1,len,1);
       });
+      // 台体局部 +Y = 粗端(半径3.4)，对齐 +axis 让锥口朝出光口；细端朝腕轴
+      const axis=new THREE.Vector3().subVectors(p[3],p[2]);
+      const len=axis.length();
+      axis.normalize();
+      const shadeLen=len*.5;                  // 只占末端一半，别把灯罩拉得又细又长
+      shade.position.copy(p[3]).addScaledVector(axis,-shadeLen*.5);
+      shade.quaternion.setFromUnitVectors(UP,axis);
+      shade.scale.set(1,shadeLen,1);
     }
   };
 }
@@ -231,8 +267,9 @@ function solve(sendMode=false){
     s+='joints: '+[q.base,q.shoulder,q.elbow,q.wrist].map(v=>v.toFixed(1)).join(' / ')+'\n';
     s+='实际 pitch: '+(r.achieved!==undefined?r.achieved.toFixed(1):'-')+'\n';
   }
-  const cmd='pose '+x.toFixed(1)+' '+y.toFixed(1)+' '+(z-H).toFixed(1)+' '+p+' 1500';
-  s+='\n串口命令（W 系）:\n'+cmd;
+  // 不写 TIME_MS：固件按 vmax/amax 自动规划梯形曲线，起停平滑（写死时长会退化成线性）
+  const cmd='pose '+x.toFixed(1)+' '+y.toFixed(1)+' '+(z-H).toFixed(1)+' '+p;
+  s+='\n串口命令（W 系，时长由固件自动规划）:\n'+cmd;
   if(r.achieved!==undefined&&Math.abs(r.achieved-p)>0.5)
     s+='\n注意：俯仰退让到 '+r.achieved.toFixed(1)+'°，固件 pose 只接受 -90~0°。';
   if(ok) setTarget(r.joints,x,y,z);
@@ -254,7 +291,7 @@ async function send(cmd,x,y,z,p){
   $('out').innerHTML+='\n\n<span class="warn">正在下发…</span>';
   try{
     const r=await fetch('/api/move',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({x,y,z,pitch:p,ms:1500})});
+      body:JSON.stringify({x,y,z,pitch:p,ms:0})});  // 0 = 固件按 vmax/amax 自动规划时长
     const d=await r.json();
     let s='\n\n<span class="'+(r.ok?'ok':'bad')+'">'+(r.ok?'已下发':'下发失败')+'</span> '+cmd;
     if(d.error) s+='\n'+d.error;
@@ -272,6 +309,62 @@ $('sync').onclick=()=>{
   solve(false);
 };
 
+// ---------- 灯罩俯仰 / 腕舵机 ID3 单轴调试 ----------
+// 预览：只改粉色模型的 wrist 角，灯罩随之俯仰；不动蓝色实际模型。
+function wristPreview(){
+  const w=+$('wristNum').value;
+  if(!Number.isFinite(w)){$('wristOut').innerHTML='<span class="bad">腕角必须是数字</span>';return;}
+  const [lo,hi]=LIM.wrist;
+  if(w<lo||w>hi){$('wristOut').innerHTML='<span class="bad">腕角超出限位 ['+lo+', '+hi+']</span>';return;}
+  $('wristAngle').value=w;
+  const j={...desiredJoints,wrist:w};
+  const tip=fk(j)[3];                   // three 坐标下的出光口
+  setTarget(j,tip.x,tip.z,tip.y);       // 粉色模型 + 灯罩实时联动
+  $('wristOut').innerHTML='<span class="ok">预览腕角 '+w.toFixed(1)+'°</span> · 只动了粉色模型';
+  return j;
+}
+$('wristAngle').addEventListener('input',()=>{$('wristNum').value=$('wristAngle').value;wristPreview();});
+$('wristNum').addEventListener('input',wristPreview);
+$('wristApply').onclick=wristPreview;
+// 下发：只改 wrist，其余三轴由后端 poll 当前姿态补齐；灯罩随蓝色模型到位。
+$('wristSend').onclick=async()=>{
+  if(!CFG.allow_motion){
+    $('wristOut').innerHTML='<span class="warn">只读模式：未下发。加 --allow-motion 才能下发。</span>';return;
+  }
+  const w=+$('wristNum').value;
+  const [lo,hi]=LIM.wrist;
+  if(!Number.isFinite(w)||w<lo||w>hi){
+    $('wristOut').innerHTML='<span class="bad">腕角超出限位 ['+lo+', '+hi+']</span>';return;
+  }
+  $('wristSend').disabled=true;
+  $('wristOut').innerHTML='正在下发 wrist '+w.toFixed(1)+'°…';
+  try{
+    const r=await fetch('/api/joint',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({name:'wrist',angle:w,ms:0})});
+    const d=await r.json();
+    $('wristOut').innerHTML=(r.ok?'<span class="ok">已下发</span>':'<span class="bad">失败</span>')+
+      ' <span class="muted">'+JSON.stringify(d.reply||d.error||d.cmd||'')+'</span><br>蓝色模型与灯罩将随实机到位';
+  }catch(e){$('wristOut').innerHTML='<span class="bad">请求失败: '+e+'</span>';}
+  setTimeout(()=>{$('wristSend').disabled=false;},1500);
+};
+
+// ---------- 安全限位（固定只读） ----------
+const LIM_AXES=['base','shoulder','elbow','wrist'];
+function drawLimitsText(){
+  const b=CFG.bounds;
+  const fmt=v=>String(+v.toFixed(1));
+  $('limitsText').textContent='x '+fmt(b.x[0])+'–'+fmt(b.x[1])+
+    ' / y '+fmt(b.y[0])+'–'+fmt(b.y[1])+
+    ' / z '+fmt(b.z[0])+'–'+fmt(b.z[1])+
+    ' / pitch '+fmt(b.pitch[0])+'–'+fmt(b.pitch[1]);
+}
+function redrawBoundsBox(){
+  const b=CFG.bounds;
+  const sx=b.x[1]-b.x[0],sy=b.z[1]-b.z[0],sz=b.y[1]-b.y[0];
+  bounds.scale.set(sx/30,sy/22,sz/50);
+  bounds.position.set((b.x[0]+b.x[1])/2,(b.z[0]+b.z[1])/2,(b.y[0]+b.y[1])/2);
+}
+
 // ---------- 实时状态 ----------
 function connect(){
   const proto=location.protocol==='https:'?'wss:':'ws:';
@@ -281,6 +374,10 @@ function connect(){
     const m=JSON.parse(e.data);
     if(m.joints){
       desiredJoints={...m.joints};              // 逐帧插值，蓝色模型平滑动画
+      // 腕角输入框跟随实际姿态（仅当用户没在拖动滑块时，避免打断输入）
+      if(document.activeElement!==$('wristAngle')&&document.activeElement!==$('wristNum')){
+        $('wristAngle').value=desiredJoints.wrist;$('wristNum').value=desiredJoints.wrist.toFixed(1);
+      }
       const p=m.pose||{};
       let s='<span class="ok">● '+m.source+'</span> · '+m.state+' · '+
         'W('+(p.x??0).toFixed(1)+', '+(p.y??0).toFixed(1)+', '+(p.z??0).toFixed(1)+') pitch '+(p.pitch??0).toFixed(1)+
@@ -296,14 +393,16 @@ function connect(){
 connect();
 fetch('/api/config').then(r=>r.json()).then(c=>{
   Object.assign(CFG,c);H=c.h||12.0;$('h').textContent=H.toFixed(1);
+  if(c.joints) for(const k of LIM_AXES) LIM[k]=c.joints[k].slice();
+  redrawBoundsBox();drawLimitsText();
   $('mode').innerHTML=CFG.allow_motion
-    ?'<span class="warn">运动模式</span>：点「生成并下发」会让真机移动到粉色预览位置'
+    ?'<span class="warn">运动模式</span>：「生成并下发」或「下发腕俯仰」都会让真机运动'
     :'<span class="ok">只读模式</span>：只生成命令；加 --allow-motion 才能下发';
   solve(false);
 }).catch(()=>{$('mode').textContent='模式未知（按只读处理）';solve(false);});
 
 function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight,false);}
-addEventListener('resize',resize);resize();solve(false);
+addEventListener('resize',resize);resize();redrawBoundsBox();drawLimitsText();solve(false);
 function animate(){
   requestAnimationFrame(animate);controls.update();
   let moved=false;
@@ -324,7 +423,18 @@ window.__armViewer={
     const v=targetSphere.position.clone().project(camera),r=$('c').getBoundingClientRect();
     return {x:r.left+(v.x+1)/2*r.width,y:r.top+(1-v.y)/2*r.height};
   },
-  solve:()=>solve(false),send:()=>solve(true),cfg:()=>CFG
+  solve:()=>solve(false),send:()=>solve(true),cfg:()=>CFG,
+  wristPreview:wristPreview,
+  wristValue:()=>+$('wristNum').value,
+  shadeTip:()=>armTgt.g.children[armTgt.g.children.length-1].position.toArray(),
+  shadeAlign:()=>{  // 灯罩粗端(+Y)与光轴(p2->p3)的点积，应为 +1
+    const j=lastTarget||desiredJoints,p=fk(j);
+    const axis=new THREE.Vector3().subVectors(p[3],p[2]).normalize();
+    const up=new THREE.Vector3(0,1,0).applyQuaternion(
+      armTgt.g.children[armTgt.g.children.length-1].quaternion);
+    return up.dot(axis);
+  },
+  limits:()=>({joints:JSON.parse(JSON.stringify(LIM)),bounds:JSON.parse(JSON.stringify(CFG.bounds))})
 };
 
 let err=false;

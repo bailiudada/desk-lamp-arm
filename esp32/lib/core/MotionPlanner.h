@@ -58,6 +58,21 @@ SegmentPlan planSegment(const JointAngles& from, const JointAngles& to,
  */
 float sampleProgress(const SegmentPlan& plan, uint32_t t_ms);
 
+/**
+ * 流式下发节流：判断本 tick 是否要向舵机发一帧。
+ *
+ * 主循环 5ms 一拍，但绝不能每拍都发：舵机收到的是"用 T 毫秒走到目标"，
+ * 若上一个 T 没走完就被新目标覆盖，物理位置会持续落后于采样曲线，
+ * 到终点停发后集中补冲（末端突然加速）。必须攒够一个 tick 再发，
+ * 且走向时长与该 tick 相等；到终点时无条件补发一帧确保到达终点。
+ *
+ * @param elapsed_ms  本段已过去的时间
+ * @param last_ms     上次下发时刻（相对本段起点）
+ * @param tick_ms     下发周期
+ * @param duration_ms 本段总时长
+ */
+bool streamFrameDue(uint32_t elapsed_ms, uint32_t last_ms, uint16_t tick_ms, uint16_t duration_ms);
+
 /** 按归一化进度插值关节角 */
 JointAngles lerpJoints(const JointAngles& from, const JointAngles& to, float s);
 

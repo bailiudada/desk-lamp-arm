@@ -7,7 +7,8 @@ import math
 import unittest
 
 from tools.arm_viewer.bridge import (
-    ArmBridge, desk_height, parse_arrived, parse_get, pose_bounds, simulated_state,
+    ArmBridge, DEFAULT_BOUNDS, FIRMWARE_JOINT_LIMITS, desk_height, limits_state,
+    parse_arrived, parse_get, pose_bounds, simulated_state,
 )
 from tools.arm_viewer.server import create_app
 from tools.arm_viewer.kinematics import (
@@ -151,6 +152,11 @@ class TestBridgeParsing(unittest.TestCase):
         b.poll(wait_s=0.01)
         self.assertEqual(b"get\n", b._serial.writes[-1])
 
+        # ms=0 不写 TIME_MS：固件按 vmax/amax 自动规划梯形曲线，起停平滑
+        out = b.move_to(18.0, 0.0, 16.0, -45.0, 0)
+        self.assertEqual(f"pose 18.0 0.0 {16.0 - h:.1f} -45.0\n",
+                         b._serial.writes[-1].decode())
+
     def test_move_to_rejects_out_of_bounds(self):
         class FakeSerial:
             in_waiting = 0
@@ -165,7 +171,82 @@ class TestBridgeParsing(unittest.TestCase):
                 b.move_to(args["x"], args["y"], args["z"], args["pitch"])
         self.assertEqual([], b._serial.writes)
         self.assertIn("z", pose_bounds())
-        self.assertEqual((-2.0, 20.0), pose_bounds()["z"])
+        self.assertEqual((10.0, 34.2), pose_bounds()["z"])
+
+
+class TestFixedLimits(unittest.TestCase):
+    """安全限位固定：z 下限 10（桌面保护），其余取逆运动学可达的最大范围。"""
+
+    def test_fixed_bounds(self):
+        self.assertEqual((0.0, 37.0), DEFAULT_BOUNDS["x"])
+        self.assertEqual((-37.0, 37.0), DEFAULT_BOUNDS["y"])
+        self.assertEqual((10.0, 34.2), DEFAULT_BOUNDS["z"])
+        self.assertEqual((-77.3, 0.0), DEFAULT_BOUNDS["pitch"])
+        self.assertEqual({k: list(v) for k, v in DEFAULT_BOUNDS.items()},
+                         {k: list(v) for k, v in pose_bounds().items()})
+        st = limits_state()
+        self.assertEqual({k: list(v) for k, v in FIRMWARE_JOINT_LIMITS.items()}, st["joints"])
+        self.assertEqual({k: list(v) for k, v in DEFAULT_BOUNDS.items()}, st["bounds"])
+
+    def test_bounds_are_reachable_inside_not_outside(self):
+        h = desk_height()
+        # 边界内侧 IK 可解
+        for x, y, z, pitch in [(37.0, 0.0, 14.9, 0.0), (0.0, 37.0, 14.9, 0.0),
+                               (17.7, 0.0, 34.2, 0.0)]:
+            r = inverse(WorldPose(x, y, z - h, pitch))
+            self.assertEqual("OK", r.status, (x, y, z, pitch, r.status))
+        # 超出最大值一点点就无解
+        self.assertNotEqual("OK", inverse(WorldPose(37.1, 0.0, 14.9 - h, 0.0)).status)
+        self.assertNotEqual("OK", inverse(WorldPose(17.7, 0.0, 34.3 - h, 0.0)).status)
+        self.assertNotEqual("OK", inverse(WorldPose(15.0, 0.0, 10.0 - h, -77.4)).status)
+
+    def test_pitch_bound_reachable_at_bottom(self):
+        # z=10、pitch=-77.3 处刚好可解（对应关节角 肩90 / 肘-77.3 / 腕-90）
+        h = desk_height()
+        j = JointAngles(0.0, 90.0, -77.3, -90.0)
+        pose = forward(j)
+        ok, _ = within_limits(j)
+        self.assertTrue(ok)
+        self.assertAlmostEqual(10.0, pose.z + h, delta=0.06)
+        self.assertGreaterEqual(pose.pitch, -77.3 - 1e-6)
+        self.assertEqual("OK", inverse(WorldPose(pose.x, pose.y, pose.z, pose.pitch)).status)
+
+
+class TestMoveJoint(unittest.TestCase):
+    def _bridge_with_get(self):
+        class FakeSerial:
+            in_waiting = 0
+            def __init__(self): self.writes = []
+            def read(self, n): return b""
+            def write(self, data): self.writes.append(data)
+        b = ArmBridge(None)
+        b._serial = FakeSerial()
+        # 让 poll 拿到一个已知姿态：其余三轴必须原样保留
+        b.poll = lambda wait_s=0.35: {
+            "joints": {"base": 12.0, "shoulder": 90.0, "elbow": -45.0, "wrist": -76.2},
+            "connected": True, "state": "IDLE", "pose": {}, "ik": "OK", "ts": 0,
+        }
+        return b
+
+    def test_move_joint_only_changes_wrist(self):
+        b = self._bridge_with_get()
+        out = b.move_joint("wrist", -60.0)
+        self.assertEqual("joint 12.0 90.0 -45.0 -60.0\n", b._serial.writes[-1].decode())
+        self.assertEqual(-60.0, out["joints"]["wrist"])
+        self.assertEqual(12.0, out["joints"]["base"])
+
+    def test_move_joint_rejects_bad_angle(self):
+        b = self._bridge_with_get()
+        with self.assertRaises(ValueError):
+            b.move_joint("wrist", -120.0)
+        self.assertEqual([], b._serial.writes)
+
+    def test_move_joint_respects_firmware_limit(self):
+        b = self._bridge_with_get()
+        with self.assertRaises(ValueError):
+            b.move_joint("wrist", 91.0)
+        b.move_joint("wrist", 40.0)
+        self.assertEqual("joint 12.0 90.0 -45.0 40.0\n", b._serial.writes[-1].decode())
 
 
 class TestMotionOptIn(unittest.TestCase):
@@ -177,7 +258,12 @@ class TestMotionOptIn(unittest.TestCase):
         paths = [getattr(r, "path", "") for r in app.routes]
         self.assertIn("/api/state", paths)
         self.assertIn("/api/config", paths)
+        self.assertIn("/api/limits", paths)          # 只读查询固定限位
+        limits_routes = [r for r in app.routes if getattr(r, "path", "") == "/api/limits"]
+        self.assertEqual(["GET"], sorted(
+            m for r in limits_routes for m in getattr(r, "methods", ())))
         self.assertNotIn("/api/move", paths)
+        self.assertNotIn("/api/joint", paths)        # 单关节下发需要运动开关
 
     def test_move_route_present_only_with_flag(self):
         try:
@@ -186,6 +272,7 @@ class TestMotionOptIn(unittest.TestCase):
             self.skipTest("未装 fastapi")
         paths = [getattr(r, "path", "") for r in app.routes]
         self.assertIn("/api/move", paths)
+        self.assertIn("/api/joint", paths)
         route = next(r for r in app.routes if getattr(r, "path", "") == "/api/move")
         # Request 若被当成查询参数，端点会直接 422（类型标注必须模块级可解析）
         self.assertEqual([], [p.name for p in route.dependant.query_params])

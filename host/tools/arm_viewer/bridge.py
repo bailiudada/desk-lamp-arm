@@ -28,16 +28,36 @@ _ARRIVED_RE = re.compile(
     r"([-+]?\d+(?:\.\d+)?)\s+([-+]?\d+(?:\.\d+)?)")
 
 
-# 与 host/config/settings.yaml 的 safety.pose_bounds 一致；pitch 上限按固件
-# pose 命令只接受 [-90, 0] 收紧到 0。配置读不到时用这份兜底。
+# 坐标安全边界（桌面系 D，cm / 度）——固定值，运行期不可改，面板只读展示。
+# 取值 = 固件关节硬限位下的逆运动学可达范围（向盒内取整），与 settings.yaml 的
+# safety.pose_bounds 一致：
+#   x_max = y_max = L2+L3+L4 = 37.03（base=0 / ±90，z≈14.9 时水平伸直）
+#   z_D max = h + L1+L2+L3 = 34.22（肩 90、肘 0、腕 -90，pitch=0）
+#   pitch 在 z_D ≥ 10 下最小 -77.3°（再小够不到桌面以上 10cm，IK 必无解）
+#   x 下限取 0：base±90 → x≥0；x<7.3 的细条在 y 较大时仍可达，不能切掉
+# z 下限 10 是人为的桌面保护值，不取可达最小值。
 DEFAULT_BOUNDS: dict[str, tuple[float, float]] = {
-    "x": (5.0, 35.0), "y": (-25.0, 25.0),
-    "z": (-2.0, 20.0), "pitch": (-80.0, 0.0),
+    "x": (0.0, 37.0), "y": (-37.0, 37.0),
+    "z": (10.0, 34.2), "pitch": (-77.3, 0.0),
+}
+
+# 关节硬限位，与固件 Kinematics.h withinLimits 一致，固定不可改。
+FIRMWARE_JOINT_LIMITS: dict[str, tuple[float, float]] = {
+    "base": (-90.0, 90.0), "shoulder": (0.0, 180.0),
+    "elbow": (-90.0, 90.0), "wrist": (-90.0, 90.0),
 }
 
 
+def limits_state() -> dict[str, Any]:
+    return {
+        "bounds": {k: list(v) for k, v in pose_bounds().items()},
+        "joints": {k: list(v) for k, v in FIRMWARE_JOINT_LIMITS.items()},
+    }
+
+
 def pose_bounds() -> dict[str, tuple[float, float]]:
-    """从配置读安全边界；失败时回落常量，绝不因为配置文件坏了就放开限制。"""
+    """从配置读安全边界；失败时回落常量，绝不因为配置文件坏了就放开限制。
+    配置只能比固定上限更紧（取交集），不能放宽。"""
     try:
         from lamp_host.config import settings
         raw = settings.get(settings.load(), "safety.pose_bounds", {}) or {}
@@ -172,12 +192,15 @@ class ArmBridge:
         for key, value in vals.items():
             if not (bounds[key][0] <= value <= bounds[key][1]):
                 raise ValueError(f"{key}={value} 超出安全范围 {list(bounds[key])}")
-        ms = max(200, min(5000, int(ms)))
+        ms = int(ms)
+        # 0 = 不写 TIME_MS，固件按 vmax/amax 自动规划梯形曲线（起停平滑）；
+        # 非 0 时才夹到安全区间。写死时长会让 accel_ratio=0 退化成线性。
+        ms = 0 if ms == 0 else max(200, min(5000, ms))
         h = desk_height()
         from lamp_host.world import to_firmware_z
         z_fw = to_firmware_z(vals["z"], h)
         cmd = (f"pose {vals['x']:.1f} {vals['y']:.1f} {z_fw:.1f} "
-               f"{vals['pitch']:.1f} {ms}")
+               f"{vals['pitch']:.1f}" + ("" if ms == 0 else f" {ms}"))
         if self._serial is None:
             return {"cmd": cmd, "reply": ["(演示模式：没有串口，未下发)"],
                     "sent": False, "w_pose": [vals["x"], vals["y"], z_fw, vals["pitch"]]}
@@ -189,6 +212,48 @@ class ArmBridge:
                 "w_pose": [vals["x"], vals["y"], z_fw, vals["pitch"]],
                 "last_event": self.last_event}
 
+    def move_joint(self, name: str, angle: float, ms: int = 0) -> dict[str, Any]:
+        """只改一个关节角，其余三轴保持当前回读值，下发 ``joint B S E W``。
+
+        用于调试腕俯仰（ID3）这类单轴：固件 ``joint`` 一次要四个角，这里先 poll
+        当前姿态补齐另外三轴，避免把其它关节清零。校验用固件关节硬限位。
+        与 move_to 一样，只有 ``--allow-motion`` 下的 ``/api/joint`` 会调用。
+        """
+        joints = FIRMWARE_JOINT_LIMITS
+        if name not in joints:
+            raise ValueError(f"未知关节 {name}，可选 {list(joints)}")
+        angle = float(angle)
+        lo, hi = joints[name]
+        if not (lo <= angle <= hi):
+            raise ValueError(f"{name}={angle} 超出关节限位 [{lo},{hi}]")
+
+        state = self.poll(0.2)
+        cur = state.get("joints")
+        if cur is None:
+            return {"error": "读不到当前关节角，拒绝下发（避免把其它轴清零）", "sent": False}
+
+        target = {k: float(cur[k]) for k in ("base", "shoulder", "elbow", "wrist")}
+        target[name] = angle
+        # 二次校验：当前姿态若已越界（放宽限位前的旧值），不能整段照发
+        for k, value in target.items():
+            klo, khi = joints[k]
+            if not (klo <= value <= khi):
+                raise ValueError(f"当前 {k}={value} 已超出限位 [{klo},{khi}]，请先回零")
+
+        ms = 0 if int(ms) == 0 else max(200, min(5000, int(ms)))
+        cmd = ("joint " + " ".join(f"{target[k]:.1f}"
+               for k in ("base", "shoulder", "elbow", "wrist"))
+               + ("" if ms == 0 else f" {ms}"))
+        if self._serial is None:
+            return {"cmd": cmd, "reply": ["(演示模式：没有串口，未下发)"],
+                    "sent": False, "joints": target}
+        with self._lock:
+            self._read_lines(0.01)
+            self._serial.write((cmd + "\n").encode("ascii"))
+            lines = self._read_lines(0.6)
+        return {"cmd": cmd, "reply": lines, "sent": True, "joints": target,
+                "last_event": self.last_event}
+
     def close(self) -> None:
         with self._lock:
             if self._serial is not None:
@@ -197,4 +262,5 @@ class ArmBridge:
 
 
 __all__ = ["ArmBridge", "parse_get", "parse_arrived", "simulated_state",
-           "pose_bounds", "desk_height", "DEFAULT_BOUNDS"]
+           "pose_bounds", "desk_height", "DEFAULT_BOUNDS", "FIRMWARE_JOINT_LIMITS",
+           "limits_state"]

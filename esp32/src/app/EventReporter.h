@@ -9,6 +9,7 @@
  *
  * 格式（与 docs/02-接口契约.md §2 一致，一行一条，UTF-8）：
  *   EVT arm.arrived <x> <y> <z> <pitch>   一次运动到位
+ *   EVT arm.synced <x> <y> <z> <pitch>    位姿从"未知"回读成功（上电自愈或手动 sync）
  *   EVT arm.done <action_name>            一个命名动作整段播完
  *   EVT hunch <count>                     驼背提醒已触发（count = 累计次数）
  *   EVT mode <mode>                       模式切换（含规则层自动切换）

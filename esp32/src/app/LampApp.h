@@ -104,6 +104,13 @@ class LampApp {
     EventReporter events_;
     bool cfg_loaded_ = false;
 
+    /**
+     * 上电同步失败后的自愈重试时刻（millis）。
+     * boot 窗口内舵机可能还在自检，6 次都失败就保持"位姿未知"；
+     * 只要空闲就继续低频回读，直到 pose_known=true，不再需要手动 sync。
+     */
+    uint32_t next_sync_retry_ms_ = 0;
+
     /* 状态迁移检测：EVT 只在"变了"的时候发，所以要记住上一拍的值 */
     bool prev_arm_busy_ = false;
     bool prev_action_busy_ = false;

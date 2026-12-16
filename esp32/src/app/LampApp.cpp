@@ -13,6 +13,14 @@ namespace {
 constexpr uint8_t kBootSyncRetries = 6;
 constexpr uint16_t kBootSyncGapMs = 250;
 
+/**
+ * boot 窗口失败后的自愈重试间隔（毫秒）。
+ * 舵机自检可能比 6×250ms=1.5s 更慢，甚至要几秒才回包；
+ * 空闲时继续低频重试，直到回读成功——这样上电后不需要手动 sync。
+ * 只在手臂与动作队列都空闲时回读，不占用运动中的总线。
+ */
+constexpr uint16_t kLateSyncGapMs = 1000;
+
 /** 这些返回值属于"真失败"，要上报 EVT fault；Busy/Accepted 是正常流程 */
 bool isFault(ArmResult r) {
     return r == ArmResult::NotReady || r == ArmResult::OutOfReach ||
@@ -36,6 +44,13 @@ void LampApp::begin() {
     arm_.begin();
     light_.begin(light_driver_, cfg_.light_bri, cfg_.light_cct);
 
+    // 上电即上力矩：总线舵机默认卸载，不使能就能徒手掰动、断重力矩消失后下垂。
+    // 必须在 sync 之前做——先让舵机握住当前位置，再回读，读到的是稳态位置。
+    // 2..6 号（含已拆的夹爪位，使能无害）；1 号夹爪已拆，跳过。
+    if (bus_) {
+        for (uint8_t id = 2; id <= 6; ++id) bus_->setTorque(id, true);
+    }
+
     // 软位姿对齐实测；失败就保持"位姿未知"，后续运动强制下发绝对位置
     bool synced = false;
     for (uint8_t i = 0; i < kBootSyncRetries && !synced; ++i) {
@@ -45,6 +60,8 @@ void LampApp::begin() {
     notify("boot sync: %s  cfg=%s  L4=%.2fcm", synced ? "ok" : "failed",
            cfg_loaded_ ? "flash" : "default", link4());
     if (!synced) events_.emitf("fault", "%u NOT_SYNCED", (unsigned)ArmResult::NotReady);
+    // 下一次自愈重试的时刻；成功后 update() 不再走这条支路
+    next_sync_retry_ms_ = millis() + kLateSyncGapMs;
 
     /* ---- 3) 行为与网络 ---- */
     rules_.begin(millis());
@@ -82,6 +99,19 @@ void LampApp::notify(const char* fmt, ...) {
 
 void LampApp::update(uint32_t now) {
     net_.poll(now);
+
+    // 上电同步自愈：boot 窗口没赶上舵机自检时，空闲状态下每秒再试一次。
+    // 必须在 arm_/actions_ 都空闲时读，否则占用总线会打断流式轨迹；
+    // 不在 begin() 里死等，避免舵机没插时整机卡住起不来。
+    if (!arm_.poseKnown() && !arm_.busy() && !actions_.busy() &&
+        (int32_t)(now - next_sync_retry_ms_) >= 0) {
+        next_sync_retry_ms_ = now + kLateSyncGapMs;
+        if (arm_.syncFromHardware()) {
+            notify("boot sync: recovered at %ums", (unsigned)now);
+            events_.emitf("arm.synced", "%.1f %.1f %.1f %.1f",
+                          arm_.pose().x, arm_.pose().y, arm_.pose().z, arm_.pose().pitch);
+        }
+    }
 
     // 顺序有讲究：先让 arm 结算是否到位，动作执行器才知道能不能进下一帧
     arm_.update();

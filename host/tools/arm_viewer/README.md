@@ -38,10 +38,38 @@ python -m tools.arm_viewer --port COM10 --no-open --web-port 8766
 拖好后点「生成并下发」：
 
 - `--allow-motion` 模式：`POST /api/move` 收**桌面系 D** 目标，服务端减 `h` 转 W 后下发
-  `pose x y z pitch 1500`，蓝色模型随 10Hz 回读动起来，`EVT arm.arrived` 显示实际到达值
+  `pose x y z pitch`（**不写时长**，固件按 vmax/amax 自动规划梯形曲线，起停平滑），
+  蓝色模型随 10Hz 回读动起来，`EVT arm.arrived` 显示实际到达值
 - 默认只读模式：只把命令打印在输出区，并提示需要 `--allow-motion`，**一个字节都不会写到串口**
 
 `pitch` 仍用输入框给（固件 `pose` 只接受 −90~0°，请求值可能被退让，页面显示实际 pitch）。
+
+## 灯罩俯仰 / 腕舵机 ID3（单轴调试）
+
+面板的「灯罩俯仰 / 腕舵机 ID3」折叠区用于单独调末端灯头的俯仰：
+
+- 两套模型的末端都画了**灯罩**（台体，细端接腕轴、锥口朝出光口，占腕轴→出光口末段一半长度，约 8.9cm），随光轴 `a=肩+肘+腕` 实时俯仰
+- 拖「腕角」滑块 → 只改**粉色预览**的 wrist、灯罩跟着转；「下发腕俯仰」才动真机
+- 下发走 `POST /api/joint`：后端先 poll 当前四关节，**只替换 wrist**、其余三轴原样保留，
+  发一条 `joint B S E W`——避免把其它轴清零。同样受 `--allow-motion` 约束
+
+固件五路舵机：底座 6 / 肩 5 / 肘 4 / **腕俯仰 3** / 腕自转 2（1 号夹爪已拆）。
+"第 4 个关节 B/S/E/W 的 W" 和 "ID3" 是同一个腕俯仰轴，直接决定灯罩高低。
+
+## 安全限位（固定只读）
+
+安全限位是固定值，面板只展示不可改，后端也无写入接口：
+
+| 轴 | 固定范围（桌面系 D） | 说明 |
+|---|---|---|
+| x | 0 ~ 37 cm | 底座 ±90° ⇒ x≥0；水平伸展最大 L2+L3+L4 = 37.03 |
+| y | ±37 cm | 同上，base 转到 ±90° |
+| z | 10 ~ 34.2 cm | 下限 10 为人为桌面保护；上限 h+L1+L2+L3 = 34.22 |
+| pitch | -77.3 ~ 0 ° | z≥10 时再往下俯仰够不到，IK 必无解；上限 0 为固件 pose 域 |
+
+关节硬限位固定取固件 `withinLimits`：base ±90 / shoulder 0–180 / elbow ±90 / wrist ±90。
+`/api/limits` 只读；`safety.pose_bounds` 配置只能比上表更紧（取交集），不能放宽。
+越界的 `pose` / `joint` 在**下发前**就被拒，串口一个字节不发。
 
 ## 设计约束（改代码前必读）
 
@@ -68,11 +96,15 @@ FK 从肩关节起每一项都要叠 `L1=2.89`（漏了它，连杆末端会比�
 `bridge.poll()` 唯一的写操作是 `get\n`（见 `test_bridge_never_sends_motion`）。
 `EVT arm.arrived` 只被动接收。默认开着查看器不会让机械臂动。
 
-唯一的例外是 `bridge.move_to()`：只有 `--allow-motion` 时 `server.py` 才注册 `/api/move`，
-且先按 `safety.pose_bounds` 在**桌面系**做越界检查，再走 `lamp_host.world.to_firmware_z`
-换算后下发一条 `pose`。不注册路由 = 页面上点按钮也没有通道；没有第二处能写串口。
-`test_move_route_absent_by_default` 和 `test_move_to_is_explicit_and_uses_desk_frame`
-把这两条约定锁住。
+运动写入口有两个：`bridge.move_to()`（`pose`）和 `bridge.move_joint()`（单关节 `joint`），
+都只在 `--allow-motion` 下注册对应路由（`/api/move`、`/api/joint`）；`move_joint`
+会先 poll 当前姿态补齐另外三轴，避免单轴调试把别的关节清零。`/api/limits` 只读。
+
+两条运动路由都在下发前做越界检查（坐标边界在**桌面系**、关节角用固件硬限位），
+坐标再走 `lamp_host.world.to_firmware_z` 换算。不注册路由 = 页面上点按钮也没有通道；
+没有第三处能写串口。`test_move_route_absent_by_default`、
+`test_move_to_is_explicit_and_uses_desk_frame`、`test_move_joint_only_changes_wrist`
+把这几条约定锁住。
 
 ### 3. 坐标口径
 
@@ -90,9 +122,9 @@ FK 从肩关节起每一项都要叠 `L1=2.89`（漏了它，连杆末端会比�
 | 文件 | 作用 |
 |---|---|
 | `kinematics.py` | C++ 运动学的 Python 镜像：FK / IK / 俯仰退让 / 限位 |
-| `bridge.py` | 解析 `get` 回执与 `EVT arm.arrived`；无串口时给演示姿态；显式 `move_to` 下发 |
-| `server.py` | FastAPI + WebSocket，只绑 `127.0.0.1`；`/api/config`、可选 `/api/move` |
-| `static/index.html` | three.js 预览：可拖拽的目标模型 + 实时动画模型、D/W 双坐标系、限位框 |
+| `bridge.py` | 解析 `get` 回执与 `EVT arm.arrived`；无串口时给演示姿态；显式 `move_to` / `move_joint` 下发；固定安全限位常量 |
+| `server.py` | FastAPI + WebSocket，只绑 `127.0.0.1`；`/api/config`、`/api/limits`（只读）、可选 `/api/move` 与 `/api/joint` |
+| `static/index.html` | three.js 预览：可拖拽的目标模型 + 实时动画模型（含灯罩）、D/W 双坐标系、限位框只读展示、腕俯仰单轴调试 |
 | `tests/test_arm_viewer.py` | 黄金用例 + 桥解析测试（在 `host/tests/` 下） |
 
 ## 依赖策略

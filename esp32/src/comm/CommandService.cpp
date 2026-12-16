@@ -613,8 +613,15 @@ void CommandService::handleTextImpl(char* line) {
 
     if (!strcmp(op, "sync")) {
         const bool ok = app_->arm().syncFromHardware();
-        if (ok) textLine("sync OK"); else textFail("sync FAILED");
-        if (ok) textPose();
+        if (ok) {
+            textLine("sync OK");
+            const WorldPose& p = app_->arm().pose();
+            app_->events().emitf("arm.synced", "%.1f %.1f %.1f %.1f",
+                                 p.x, p.y, p.z, p.pitch);
+            textPose();
+        } else {
+            textFail("sync FAILED");
+        }
         return;
     }
 

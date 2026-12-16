@@ -61,7 +61,7 @@ note_utterance → snapshot → brain.handle → execute → note_action → not
 
 ```bash
 python -m lamp_host.runtime --say "亮一点" --offline --dump   # 打印组装好的 messages
-python -m unittest discover -s tests -v                       # 200 条单测（含 38 条面板、17 条 3D 调试器）
+python -m unittest discover -s tests -v                       # 206 条单测（含 38 条面板、23 条 3D 调试器）
 ```
 
 有 key 想试真模型：`set DASHSCOPE_API_KEY=sk-xxx` 然后加 `--real-brain`。

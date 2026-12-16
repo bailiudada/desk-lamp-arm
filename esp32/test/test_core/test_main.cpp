@@ -213,6 +213,21 @@ void test_progress_monotonic_and_endpoints() {
     }
 }
 
+void test_stream_frame_throttled_to_tick() {
+    // 主循环 5ms 一拍，但流式下发必须攒够一个 tick（20ms），
+    // 否则舵机每拍被打断、滞后累积，末端会集中补冲。
+    const uint16_t tick = 20;
+    const uint16_t total = 600;
+    TEST_ASSERT_FALSE(streamFrameDue(5, 0, tick, total));
+    TEST_ASSERT_FALSE(streamFrameDue(10, 0, tick, total));
+    TEST_ASSERT_FALSE(streamFrameDue(15, 0, tick, total));
+    TEST_ASSERT_TRUE(streamFrameDue(20, 0, tick, total));   // 满一个 tick
+    TEST_ASSERT_FALSE(streamFrameDue(35, 20, tick, total));  // 15ms，还没满
+    TEST_ASSERT_TRUE(streamFrameDue(40, 20, tick, total));   // 再满一个
+    // 终点无条件补发最后一帧
+    TEST_ASSERT_TRUE(streamFrameDue(total, total - 5, tick, total));
+}
+
 void test_lerp_hits_endpoints() {
     JointAngles a{0.0f, 45.0f, -45.0f, -30.0f};
     JointAngles b{30.0f, 75.0f, -60.0f, -15.0f};
@@ -376,9 +391,24 @@ void test_follow_emits_pose() {
     TEST_ASSERT_EQUAL_STRING("look_c", o.action);
 }
 
+void test_idle_gestures_off_by_default() {
+    BehaviorRules r;
+    r.begin(0);
+    RuleOutput o;
+    // 默认关：即使等到间隔、手臂也空闲，也不下发任何桌宠动作
+    TEST_ASSERT_FALSE(r.tick(30000, true, false, &o));
+    TEST_ASSERT_NULL(o.action);
+    r.setIdleGesturesEnabled(true);
+    TEST_ASSERT_TRUE(r.tick(30000, true, false, &o));
+    TEST_ASSERT_EQUAL_STRING("breathe", o.action);
+}
+
 void test_idle_gesture_needs_arm_free() {
     BehaviorRules r;
     r.begin(0);
+    // 桌宠动作默认关闭；这里显式打开来验证原有触发条件仍正确
+    TEST_ASSERT_FALSE(r.idleGesturesEnabled());
+    r.setIdleGesturesEnabled(true);
     RuleOutput o;
 
     // 没到间隔，不动作
@@ -433,6 +463,7 @@ int main(int, char**) {
     RUN_TEST(test_plan_duration_and_ratio);
     RUN_TEST(test_plan_zero_motion);
     RUN_TEST(test_progress_monotonic_and_endpoints);
+    RUN_TEST(test_stream_frame_throttled_to_tick);
     RUN_TEST(test_lerp_hits_endpoints);
     RUN_TEST(test_max_joint_delta);
 
@@ -448,6 +479,7 @@ int main(int, char**) {
     RUN_TEST(test_posture_ok_returns_idle);
     RUN_TEST(test_manual_ignores_vision);
     RUN_TEST(test_follow_emits_pose);
+    RUN_TEST(test_idle_gestures_off_by_default);
     RUN_TEST(test_idle_gesture_needs_arm_free);
     RUN_TEST(test_alert_auto_exit);
 

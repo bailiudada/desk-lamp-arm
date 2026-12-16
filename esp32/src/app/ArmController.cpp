@@ -53,6 +53,7 @@ void ArmController::startMotion(const JointAngles& target, uint16_t duration_ms)
     }
 
     motion_.start_ms = millis();
+    motion_.last_stream_ms = 0;
     motion_.active = true;
     state_ = ArmState::Moving;
 
@@ -121,11 +122,24 @@ void ArmController::update() {
     const uint32_t elapsed = millis() - motion_.start_ms;
 
     if (config_.enable_streaming && motion_.plan.needsStreaming()) {
-        const float s = sampleProgress(motion_.plan, elapsed);
-        const JointAngles step = lerpJoints(motion_.from, motion_.to, s);
-        sendJoints(step, (uint16_t)(config_.tick_ms * 2));
-        joints_ = step;
-        pose_ = forward(joints_);
+        /* 下发给一个 tick 一次，走向时长也等于一个 tick。
+         *
+         * 主循环是 5ms 节拍，若每个节拍都发、且告诉舵机"用 2×tick 走到"，
+         * 舵机每 5ms 就被新目标打断，只走了 5/40=1/8 的路程——物理位置永远
+         * 落后于软位姿，误差一路累积；等主控到点停发，舵机才把欠账在最后
+         * 40ms 里一口气冲完，观感就是"快停住时突然加速"。
+         *
+         * 改成每 tick_ms 采一个梯形点、让舵机恰好用 tick_ms 走到该点：
+         * 物理轨迹紧贴采样曲线，减速段末端增量趋零、速度自然趋零。 */
+        if (streamFrameDue(elapsed, motion_.last_stream_ms,
+                           config_.tick_ms, motion_.plan.duration_ms)) {
+            const float s = sampleProgress(motion_.plan, elapsed);
+            const JointAngles step = lerpJoints(motion_.from, motion_.to, s);
+            sendJoints(step, config_.tick_ms);
+            motion_.last_stream_ms = elapsed;
+            joints_ = step;
+            pose_ = forward(joints_);
+        }
     }
 
     if (elapsed >= motion_.plan.duration_ms) {
