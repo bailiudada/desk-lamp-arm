@@ -33,10 +33,31 @@ class VoiceDemoTests(unittest.TestCase):
     def test_rejects_stale_or_legacy_coordinates(self):
         self.write(self.item, delay=6)
         self.assertIsNone(read_detections(self.path))
-        self.write({"name": "杯子", "x": 20, "y": 0, "z": 0})
+        self.write({"name": "杯子"})
+        self.assertIsNone(read_detections(self.path))
+        self.write(dict(self.item, frame="camera"))
         self.assertIsNone(read_detections(self.path))
         self.write(dict(self.item, n_points=9))
         self.assertIsNone(read_detections(self.path)[0]["z"])
+
+    def test_approx_coordinates_support_query_but_never_pointing(self):
+        # main 视觉引擎当前输出：只有 name/x/y/z，无 frame/unit/valid/n_points，z=0
+        self.write({"id": 1, "name": "杯子", "conf": 0.9, "box": [0, 0, 10, 10],
+                    "center": [5.0, 5.0], "x": 20.0, "y": -4.0, "z": 0.0})
+        objects = read_detections(self.path)
+        self.assertEqual(len(objects), 1)
+        self.assertTrue(objects[0]["approx"])
+        self.assertTrue(objects[0]["valid"])
+        reply, result = self.demo.turn("杯子在哪")
+        self.assertIn("近似", reply)
+        self.assertIn("20.0", reply)
+        self.assertTrue(result["tools_ok"])
+        self.runtime.execute.assert_called_once()
+        self.runtime.execute.reset_mock()
+        reply, result = self.demo.turn("把杯子照一下")
+        self.assertIn("不能用于照射", reply)
+        self.assertFalse(result["tools_ok"])
+        self.runtime.execute.assert_not_called()
 
     def test_insufficient_point_cloud_is_reported_without_motion(self):
         self.write(dict(self.item, n_points=9))
@@ -69,7 +90,7 @@ class VoiceDemoTests(unittest.TestCase):
     def test_confirmation_is_required_for_lamp(self):
         self.link.last_ok = False
         _, result = self.demo.turn("开启海洋灯")
-        self.link.light.assert_called_once_with(70, 100)
+        self.link.light_mode.assert_called_once_with("ocean", 70)
         self.assertFalse(result["tools_ok"])
         self.assertIsNone(self.demo.scene)
 
@@ -77,8 +98,9 @@ class VoiceDemoTests(unittest.TestCase):
         self.demo.turn("开启海洋灯")
         self.demo.turn("亮度调到百分之四十")
         self.demo.turn("关灯")
-        self.assertEqual([row.args for row in self.link.light.call_args_list],
-                         [(70, 100), (40, 100), (0, 100)])
+        self.assertEqual([row.args for row in self.link.light_mode.call_args_list],
+                         [("ocean", 70), ("ocean", 40)])
+        self.link.light.assert_called_once_with(0, 100)
         self.brain.handle.assert_not_called()
 
     def test_focus_light_uses_local_preset(self):

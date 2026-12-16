@@ -36,6 +36,7 @@ void LightController::begin(LightDriver* driver, uint8_t brightness, uint8_t cct
     out_bri_ = 0;  // 上电从灭开始，避免接通瞬间闪一下
     out_cct_ = target_cct_;
     last_step_ms_ = 0;
+    scene_ = -1;
     push(out_bri_, out_cct_);
 }
 
@@ -46,8 +47,27 @@ void LightController::push(uint8_t bri, uint8_t cct) {
 }
 
 void LightController::setTarget(uint8_t brightness, uint8_t cct) {
+    const bool leaving_scene = scene_ >= 0;
+    scene_ = -1;
     target_bri_ = brightness > 100 ? 100 : brightness;
     target_cct_ = cct > 100 ? 100 : cct;
+    if (leaving_scene) {
+        // 灯板此时停在场景灯效上，立刻发一帧静态亮度/色温覆盖，避免等渐变却始终被场景顶着。
+        out_bri_ = target_bri_;
+        out_cct_ = target_cct_;
+        push(out_bri_, out_cct_);
+    }
+}
+
+void LightController::setScene(uint8_t modeId, uint8_t brightness) {
+    if (!driver_ || modeId >= 8) return;
+    const uint8_t bri = brightness > 100 ? 100 : brightness;
+    if (scene_ == (int8_t)modeId && target_bri_ == bri) return;
+    scene_ = (int8_t)modeId;
+    target_bri_ = bri;
+    out_bri_ = bri;
+    flash_times_ = 0;
+    driver_->setMode(modeId, bri);
 }
 
 bool LightController::preset(LightPreset p) {
@@ -67,6 +87,7 @@ void LightController::setBreathing(bool on) {
 
 void LightController::flash(uint8_t times) {
     if (times == 0) return;
+    scene_ = -1;  // 提醒闪烁是静态亮度帧，先退出灯板自播的场景灯效
     flash_times_ = times;
     flash_start_ms_ = 0;  // 由 update 里第一次调用填入当前时间
     flash_until_ms_ = 0;
@@ -74,6 +95,7 @@ void LightController::flash(uint8_t times) {
 
 void LightController::update(uint32_t now) {
     if (!driver_) return;
+    if (scene_ >= 0) return;  // 场景灯效由灯板自己逐帧刷新，主控不要发亮度帧盖掉它
 
     /* ---- 1) 提醒闪烁优先：占用整帧输出，不再走渐变 ---- */
     if (flash_times_ > 0) {

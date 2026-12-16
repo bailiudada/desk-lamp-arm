@@ -13,6 +13,7 @@ constexpr uint32_t kArmBaud = 9600;
 constexpr uint8_t kLightHeader1 = 0xA5;
 constexpr uint8_t kLightHeader2 = 0x5A;
 constexpr uint8_t kLightCmdSet = 0x01;
+constexpr uint8_t kLightCmdMode = 0x02;
 constexpr uint32_t kDebounceMs = 25;
 constexpr uint32_t kSceneFrameMs = 25;
 
@@ -55,6 +56,7 @@ constexpr LampMode kModes[] = {
     {"warning", 0, 0, kWarning, 2, 2600, false},
     {"sleep", 0, 0, kSleep, 3, 18000, false},
 };
+constexpr uint8_t kModeCount = sizeof(kModes) / sizeof(kModes[0]);
 
 struct LampState {
   uint8_t brightness;
@@ -106,8 +108,10 @@ char line[48];
 size_t used = 0;
 bool overflow = false;
 
-// 机械臂主控的 UART2 调光帧（与主控 LightDriver 的协议一致）：
-//   A5 5A 04 01 BRI CCT SUM，SUM = (0x01 + BRI + CCT) & 0xFF，9600 8N1
+// 机械臂主控的 UART2 帧（与主控 LightDriver 的协议一致，9600 8N1）：
+//   A5 5A 04 01 BRI CCT SUM   静态亮度/色温，SUM = (0x01 + BRI + CCT) & 0xFF
+//   A5 5A 04 02 MODE BRI SUM  场景灯效 0..7 + 亮度，SUM = (0x02 + MODE + BRI) & 0xFF
+// MODE 顺序与 kModes 一致：white/warm/night/breath/rainbow/ocean/warning/sleep
 HardwareSerial armSerial(1);
 uint8_t armStep = 0;
 uint8_t armCmd = 0;
@@ -231,6 +235,16 @@ void applyArmLight(uint8_t brightness, uint8_t colorTemp, uint32_t now) {
   showLamp(now);
 }
 
+void applyArmMode(uint8_t modeId, uint8_t brightness, uint32_t now) {
+  if (modeId >= kModeCount) return;
+  const LampMode &mode = kModes[modeId];
+  const uint8_t level = mode.fixedBrightness != 0 ? mode.fixedBrightness : brightness;
+  if (state.mode == &mode && state.brightness == level && state.warmth == mode.warmth) return;
+  state = {level, mode.warmth, &mode};
+  sceneStartedAt = now;
+  showLamp(now);
+}
+
 void resetArmFrame(uint8_t byte) {
   armStep = byte == kLightHeader1 ? 1 : 0;
 }
@@ -253,7 +267,7 @@ void pollArmLight(uint32_t now) {
         else resetArmFrame(byte);
         break;
       case 3:
-        if (byte == kLightCmdSet) {
+        if (byte == kLightCmdSet || byte == kLightCmdMode) {
           armCmd = byte;
           armStep = 4;
         } else {
@@ -261,7 +275,14 @@ void pollArmLight(uint32_t now) {
         }
         break;
       case 4:
-        if (byte <= 100) {
+        if (armCmd == kLightCmdMode) {
+          if (byte < kModeCount) {
+            armBrightness = byte;  // 场景帧里暂时存 modeId
+            armStep = 5;
+          } else {
+            resetArmFrame(byte);
+          }
+        } else if (byte <= 100) {
           armBrightness = byte;
           armStep = 5;
         } else {
@@ -270,7 +291,7 @@ void pollArmLight(uint32_t now) {
         break;
       case 5:
         if (byte <= 100) {
-          armColorTemp = byte;
+          armColorTemp = byte;  // 场景帧里存亮度
           armStep = 6;
         } else {
           resetArmFrame(byte);
@@ -279,8 +300,14 @@ void pollArmLight(uint32_t now) {
       case 6: {
         const uint8_t sum = (armCmd + armBrightness + armColorTemp) & 0xFF;
         const bool valid = byte == sum;
+        const uint8_t cmd = armCmd;
+        const uint8_t arg1 = armBrightness;
+        const uint8_t arg2 = armColorTemp;
         resetArmFrame(byte);
-        if (valid) applyArmLight(armBrightness, armColorTemp, now);
+        if (valid) {
+          if (cmd == kLightCmdMode) applyArmMode(arg1, arg2, now);
+          else applyArmLight(arg1, arg2, now);
+        }
         break;
       }
       default:

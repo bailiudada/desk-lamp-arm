@@ -10,8 +10,10 @@ namespace learm {
 /* ============================================================
  * 串口调光模块
  *
- * 帧：A5 5A 04 01 BRI CCT SUM
- *     头部 2 字节 + 长度 1 字节（= 命令+数据+校验）+ 命令字 + 亮度 + 色温 + 校验
+ * 帧：A5 5A 04 CMD A B SUM
+ *     头部 2 字节 + 长度 1 字节（= 命令+数据+校验）+ 命令字 + 两个数据字节 + 校验
+ *     CMD=0x01：A=亮度，B=色温（0..100）
+ *     CMD=0x02：A=灯效编号 0..7，B=亮度（0..100）
  * 没有回包：这类模块一般只收不发，所以 present_ 在 begin() 时按"已配置"置位，
  * 真正的通断要靠 light 输出的肉眼观察或万用表。
  * ============================================================ */
@@ -20,6 +22,8 @@ namespace {
 constexpr uint8_t kLightHeader1 = 0xA5;
 constexpr uint8_t kLightHeader2 = 0x5A;
 constexpr uint8_t kLightCmdSet = 0x01;
+constexpr uint8_t kLightCmdMode = 0x02;
+constexpr uint8_t kSceneCount = 8;
 }  // namespace
 
 void UartLightDriver::encode(uint8_t bri, uint8_t cct) {
@@ -32,6 +36,25 @@ void UartLightDriver::encode(uint8_t bri, uint8_t cct) {
     frame[5] = cct;
     frame[6] = (uint8_t)((frame[3] + frame[4] + frame[5]) & 0xFF);
     Serial2.write(frame, sizeof(frame));
+}
+
+void UartLightDriver::encodeMode(uint8_t modeId, uint8_t bri) {
+    uint8_t frame[7];
+    frame[0] = kLightHeader1;
+    frame[1] = kLightHeader2;
+    frame[2] = 0x04;
+    frame[3] = kLightCmdMode;
+    frame[4] = modeId;
+    frame[5] = bri;
+    frame[6] = (uint8_t)((frame[3] + frame[4] + frame[5]) & 0xFF);
+    Serial2.write(frame, sizeof(frame));
+}
+
+bool UartLightDriver::setMode(uint8_t modeId, uint8_t bri) {
+    if (modeId >= kSceneCount) return false;
+    brightness_ = bri > 100 ? 100 : bri;
+    encodeMode(modeId, brightness_);
+    return true;
 }
 
 bool UartLightDriver::begin() {

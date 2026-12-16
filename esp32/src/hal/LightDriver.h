@@ -36,6 +36,16 @@ class LightDriver {
         setColorTemp(colorTemp);
     }
 
+    /**
+     * 场景灯效（0..7 对应灯板 kModes 顺序：white/warm/night/breath/rainbow/ocean/warning/sleep）。
+     * 默认驱动不支持动态灯效，退化为只设亮度。
+     */
+    virtual bool setMode(uint8_t modeId, uint8_t brightness) {
+        (void)modeId;
+        setBrightness(brightness);
+        return false;
+    }
+
     /** 裸字节透传，仅用于现场摸协议；默认不支持 */
     virtual bool sendRaw(const uint8_t* data, uint8_t len) {
         (void)data;
@@ -85,11 +95,13 @@ class UartLightDriver : public LightDriver {
     bool present() const override { return present_; }
     void setBrightness(uint8_t percent) override;
     void setColorTemp(uint8_t percent) override;
+    bool setMode(uint8_t modeId, uint8_t brightness) override;
     bool sendRaw(const uint8_t* data, uint8_t len) override;
 
    private:
     bool present_ = false;
     void encode(uint8_t brightness, uint8_t cct);
+    void encodeMode(uint8_t modeId, uint8_t brightness);
 };
 
 /**

@@ -345,6 +345,13 @@ class DeviceLink:
         c = max(0, min(100, int(cct)))
         return self._cmd(f"light {b} {c}")
 
+    def light_mode(self, mode: str, brightness: int) -> list[str]:
+        if mode not in ("white", "warm", "night", "breath", "rainbow", "ocean", "warning", "sleep"):
+            raise ValueError("未知灯效")
+        if type(brightness) is not int or not 0 <= brightness <= 100:
+            raise ValueError("亮度须在 0% 到 100% 之间")
+        return self._cmd(f"lightmode {mode} {brightness}")
+
     def mode(self, name: str) -> list[str]:
         if name not in ("manual", "idle", "follow", "alert", "talk"):
             raise ValueError(f"未知模式 {name}")

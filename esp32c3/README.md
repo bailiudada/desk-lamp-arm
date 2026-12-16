@@ -8,6 +8,8 @@
    - 机械臂主控（`esp32/`）的 UART2 TX=GPIO32 接灯板 GPIO6（UART1 RX），9600 8N1。
    - 主控 `light BRI CCT` 会下发帧 `A5 5A 04 01 BRI CCT SUM`，`SUM = (0x01 + BRI + CCT) & 0xFF`；
      灯板按 `warmth = 100 - CCT` 转成亮度/暖度直接显示（静态白光↔暖光），不需要 USB。
+   - 主控 `lightmode MODE BRI` 会下发帧 `A5 5A 04 02 MODE BRI SUM`，`SUM = (0x02 + MODE + BRI) & 0xFF`；
+     MODE 0–7 依次为 `white/warm/night/breath/rainbow/ocean/warning/sleep`，灯板自己播放动态灯效。
    - 机械臂主控 UART2 RX=GPIO33 可接灯板 GPIO7（UART1 TX）备用，当前单向控制不用接。
    - **供电**：正常运行时灯板 5V/GND 从机械臂侧 5V/GND 引，共地；USB 只在首次烧录/调试时插。
      注意不要同时从 USB 和机械臂侧给 5V 引脚供电（烧录时先断开机械臂侧 5V，避免两路电源倒灌）。

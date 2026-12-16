@@ -20,7 +20,12 @@ from .voice.speaker import WindowsSpeaker
 
 
 def read_detections(path: Path, now: float | None = None) -> list[dict] | None:
-    """Only accept recent, calibrated desk coordinates in the agreed cm schema."""
+    """Only accept recent coordinates in the agreed cm schema.
+
+    严格模式：带 frame/unit/valid/n_points 的标定结果，要求 desk/cm、valid 且 n_points>=30。
+    临时放宽：main 视觉引擎目前只输出近似坐标（无这些字段，z=0），按 approx 收下供查询，
+    但不能用于照射；PR#4 的 mode=approx 也按同一规则收下。
+    """
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         stamp = payload["ts"]
@@ -33,16 +38,31 @@ def read_detections(path: Path, now: float | None = None) -> list[dict] | None:
         return None
     objects = []
     for item in detections:
-        if not isinstance(item, dict) or item.get("frame") != "desk" or item.get("unit") != "cm":
+        if not isinstance(item, dict):
             continue
         name = item.get("name")
         if not isinstance(name, str) or not name.strip():
             continue
         xyz = [item.get(axis) for axis in "xyz"]
-        valid = (item.get("valid") is True and type(item.get("n_points")) is int
-                 and item["n_points"] >= 30 and all(
-                     type(v) in (float, int) and math.isfinite(v) for v in xyz))
-        objects.append(dict(zip("xyz", xyz if valid else (None,) * 3), name=name.strip(), valid=valid))
+        finite = all(type(v) in (float, int) and math.isfinite(v) for v in xyz)
+        has_schema = any(key in item for key in ("frame", "unit", "valid", "n_points", "mode"))
+        if has_schema:
+            if item.get("frame") != "desk" or item.get("unit") != "cm":
+                continue
+            approx = item.get("mode") == "approx"
+            if approx:
+                valid = finite
+            else:
+                valid = (item.get("valid") is True and type(item.get("n_points")) is int
+                         and item["n_points"] >= 30 and finite)
+        else:
+            # main 视觉引擎的旧近似载荷：只有 name/x/y/z（z 恒为 0），没有标定字段。
+            approx = True
+            valid = finite
+        if not valid and not has_schema:
+            continue
+        objects.append(dict(zip("xyz", xyz if valid else (None,) * 3),
+                            name=name.strip(), valid=valid, approx=approx))
     return objects if objects or not detections else None
 
 
@@ -85,13 +105,15 @@ class VoiceDemo:
             if brightness > 0 and "cct" not in args and "cct_step" not in args:
                 if self.scene in _BREATH_MODES:
                     return "呼吸灯使用固定亮度，请先换一个灯效。", False
-                if self.scene is not None:
-                    # 主控固件只收亮度/色温；场景灯效沿用该场景的色温，不再发 lightmode。
-                    cct = 100 - _MODE_SETTINGS[self.scene][1]
                 mode = self.scene
+        if mode is not None:
+            cct = 100 - _MODE_SETTINGS[mode][1]
         brightness, cct = max(0, min(100, brightness)), max(0, min(100, cct))
         link = self.runtime.link
-        link.light(brightness, cct)
+        if mode:
+            link.light_mode(mode, brightness)
+        else:
+            link.light(brightness, cct)
         if not link.last_ok:
             return "机械臂主控没有接受灯光指令。", False
         self.brightness, self.cct, self.scene = brightness, cct, mode
@@ -147,6 +169,8 @@ class VoiceDemo:
         name = target["name"]
         if not target["valid"]:
             return f"看到了{name}，有效点云不足。", False
+        if point and target.get("approx"):
+            return f"{name}目前只有未标定的近似坐标，不能用于照射。", False
         calls = [ToolCall("vision.find", {"item": name})]
         if point and self.enable_motion:
             pose = illumination_pose(target)
@@ -161,6 +185,8 @@ class VoiceDemo:
         if point:
             return f"机械臂已接受照射{name}的指令。", True
         x, y, z = (target[axis] for axis in "xyz")
+        if target.get("approx"):
+            return f"{name}的近似桌面坐标约为{x:.1f}、{y:.1f}、{z:.1f}厘米（未深度标定）。", True
         return f"{name}的桌面坐标是{x:.1f}、{y:.1f}、{z:.1f}厘米。", True
 
 

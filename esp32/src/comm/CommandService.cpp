@@ -436,6 +436,7 @@ void CommandService::printHelp() {
     textLine(" home [T]                回机械零点");
     textLine(" stop                    立即停止");
     textLine(" light BRI CCT           亮度/色温 0..100");
+    textLine(" lightmode NAME BRI      场景灯效: white/warm/night/breath/rainbow/ocean/warning/sleep");
     textLine(" actions                 动作表");
     textLine(" action NAME             播动作：home/nod/shake/look_l/look_r/look_c/");
     textLine("                         alert/greet/sigh/sleep/breathe/near");
@@ -645,6 +646,35 @@ void CommandService::handleTextImpl(char* line) {
         app_->setLight((uint8_t)(bri < 0 ? 0 : (bri > 100 ? 100 : bri)),
                        (uint8_t)(cct < 0 ? 0 : (cct > 100 ? 100 : cct)));
         textLine("light bri=%.0f cct=%.0f%s", bri, cct,
+                 app_->light().present() ? "" : "  (调光模块未接入)");
+        return;
+    }
+
+    if (!strcmp(op, "lightmode")) {
+        static const char* const kScenes[] = {"white", "warm", "night", "breath",
+                                              "rainbow", "ocean", "warning", "sleep"};
+        if (n < 3) {
+            textFail("用法: lightmode MODE BRI  (MODE: white/warm/night/breath/rainbow/ocean/warning/sleep)");
+            return;
+        }
+        int8_t scene = -1;
+        for (uint8_t i = 0; i < 8; ++i) {
+            if (!strcmp(tok[1], kScenes[i])) {
+                scene = (int8_t)i;
+                break;
+            }
+        }
+        if (scene < 0) {
+            textFail("未知灯效，可选: white/warm/night/breath/rainbow/ocean/warning/sleep");
+            return;
+        }
+        const float bri = num(2, -1.0f);
+        if (!(bri >= 0.0f && bri <= 100.0f)) {
+            textFail("亮度须在 0..100");
+            return;
+        }
+        app_->light().setScene((uint8_t)scene, (uint8_t)bri);
+        textLine("lightmode %s bri=%.0f%s", tok[1], bri,
                  app_->light().present() ? "" : "  (调光模块未接入)");
         return;
     }

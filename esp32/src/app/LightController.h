@@ -29,6 +29,10 @@ class LightController {
     /** 直接给数值目标 */
     void setTarget(uint8_t brightness, uint8_t cct);
 
+    /** 场景灯效（0..7 对应灯板 kModes）；灯板自己播动画，主控不再覆盖亮度帧 */
+    void setScene(uint8_t modeId, uint8_t brightness);
+    int8_t scene() const { return scene_; }
+
     /** 按预设切换；Keep 不产生任何变化 */
     bool preset(LightPreset p);
 
@@ -57,6 +61,7 @@ class LightController {
     uint32_t flash_start_ms_ = 0;
     uint8_t flash_times_ = 0;
     uint32_t last_step_ms_ = 0;
+    int8_t scene_ = -1;              // <0 表示静态亮度/色温模式
 
     void push(uint8_t bri, uint8_t cct);
 };

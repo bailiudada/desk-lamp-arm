@@ -83,6 +83,8 @@ class WorldState:
                 xyz = (obj.get("x", 0), obj.get("y", 0), obj.get("z", 0))
                 if obj.get("valid") is False or None in xyz:
                     items.append(f"{name}(坐标不可用)")
+                elif obj.get("approx"):
+                    items.append(f"{name}(约{xyz[0]:.0f},{xyz[1]:.0f},{xyz[2]:.0f},未标定)")
                 else:
                     items.append("%s(%.0f,%.0f,%.0f)" % (name, *xyz))
             parts.append("桌面可见=" + "；".join(items))
