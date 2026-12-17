@@ -1,4 +1,4 @@
-﻿# lamp-host — 机械臂台灯上位机
+# lamp-host — 机械臂台灯上位机
 
 PC 侧运行时与工具集，与两个固件工程（`esp32/`、`esp32c3/`）同级。上位机负责感知、决策与人机接口；实时控制与硬件安全由固件负责。
 
@@ -10,7 +10,7 @@ PC 侧运行时与工具集，与两个固件工程（`esp32/`、`esp32c3/`）�
 lamp_host/
 ├── config/        settings.yaml 读取（LAMP_CFG 可切换配置文件）
 ├── video/         UVC / RTSP 视频源，单路帧缓存
-├── vision/        YOLO 检测 + 骨架/驼背 + 跟踪 + state.json 输出
+├── vision/        YOLO 检测 + 骨架/驼背 + 跟踪 + 深度/标定 + state.json / scene_v1 / A4 纸面坐标输出
 │   ├── yolo.py         YOLO11n 检测器 / YOLO11n-pose 姿态
 │   ├── posture.py      前倾角与前倾判定
 │   ├── track.py        IoU 物品跟踪（稳定 id）
@@ -207,18 +207,27 @@ python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline-voice --count 
   "source": "vision",
   "ts": 1765000000.123,
   "frame": {"width": 640, "height": 480},
+  "depth": {"available": true, "fx": 570.34, "fy": 570.34, "cx": 320.0, "cy": 240.0},
   "detections": [
     {"id": 1, "name": "杯子", "conf": 0.9,
      "box": [x1, y1, x2, y2], "center": [cx, cy],
-     "x": 21.4, "y": 7.8, "z": 0.0}
+     "frame": "desk", "unit": "cm",
+     "x": 21.4, "y": 7.8, "z": 12.0,
+     "n_points": 1840, "valid": true, "reason": null, "mode": "approx"}
   ],
-  "pose": null
+  "pose": {"present": false, "status": "unknown"}
 }
 ```
 
-- 当前主视觉输出使用 `pixel_to_desk()` 线性近似（`x` 取纵深、`y` 取横向、`z=0`），无标定字段。
-- 深度视觉契约与 `state.json` 的标定字段见 [`../docs/坐标系规范.md`](../docs/坐标系规范.md)；`vision` 配置已有 `depth` 段（默认关闭）。
-- `YoloDetector` / `YoloPose` 首次运行会下载 `yolo11n.pt` / `yolo11n-pose.pt`，模型文件也可预先放入 `host/`。
+- 坐标字段：`frame/unit/x/y/z/n_points/valid/reason/mode`（见 [`../docs/坐标系规范.md`](../docs/坐标系规范.md)）。
+  - `mode=approx`（未开深度或未标定）：`x` 纵深、`y` 横向、`z=0`，仅可用于查询，照射被拒绝；
+  - `mode=depth`（引擎收到 depth 帧且有 4×4 外参文件）：框内有效点云 x/y 中位数 + z 90 分位；无深度/点数不足时 `valid=false`，坐标为 null，`reason ∈ no_depth/sparse/no_calib/low_conf/out_of_desk`；
+  - 4×4 外参 T 目前尚未实测标定：`vision.depth.calib` 指向 `Calib.save()` 产物（`Calib.from_points` 求 T，残差均值 ≤10mm、最大 ≤15mm）。
+- 深度后端：`vision.depth.backend: openni2`（Astra Pro 老款 OpenNI 协议）；`vision.depth.openni2_dir: null` 时读 `OPENNI2_REDIST`；另有 `enabled/serial/calib/min_points/max_range_cm` 等键（以 `config/settings.yaml` 为准）。实测 640×480@30 1mm，有效点约 88%。当前 demo 不自动开深度（没有 `--depth` 参数），深度经 `VisionEngine.process(frame, depth=...)` 与 `tools/phone_probe.py` 使用，`vision.depth.enabled` 尚未被 demo/runtime 消费。
+- 相机：UVC 按 DirectShow 名字选（`camera.uvc_index: astra`，`--camera astra`），DSHOW 优先、冷启动改格式约 10s；MJPEG 640×480@30。
+- `--ai-state runs/ai_scene.json`：`scene_v1` 精简快照，默认每 2 秒覆盖写（`--ai-jsonl` 追加一行/次，`--ai-every` 可调）；字段 `v/ts/updated/frame/person/objects/count/truncated/skeleton_order/note`，`person` 含 17 点 `skeleton` 与 `posture`，不取代 `state.json`。
+- A4 纸面坐标（`vision/paper.py`）：先 `python tools/paper_calib.py --camera astra` 拍一张、依次点 4 个纸角 P0→P1→P2→P3 保存到 `host/calib/paper_a4.json`（P0→P1 是长边 = x 正方向，P0→P3 是短边 = y 正方向，原点 = 纸中心，单位 cm）；然后 `python tools/paper_phone.py --camera astra --target 手机`，每 0.5s 原子覆盖写 `host/runs/paper_phone.json`（`--out` 可改）和标注图 `host/runs/paper_phone.png`。JSON 含 `paper`（尺寸/原点/轴）、`detections[]`（每个检测物在纸面的 `x/y`、`in_paper`、`footprint_cm`）与 `phone`（手机相对纸的 `x/y/distance_cm`）；框中心经单应变换投到纸面，要求纸平放、相机和纸不移动。
+- `YoloDetector` / `YoloPose` 首次运行会下载 `yolo11n.pt` / `yolo11n-pose.pt`，模型文件也可预先放入 `host/`；当前检测类别是 COCO 80（38 个中文名），非 COCO 桌面物品需要自训后再替换 `vision.detector`。
 
 ## 7. 面板、3D 调试器与工具
 
@@ -282,16 +291,16 @@ python tools/tool_bench.py --json runs/bench.json
 
 ```bash
 pip install -r requirements.txt
-python -X utf8 -m unittest discover -s tests       # 235 条
+python -X utf8 -m unittest discover -s tests       # 264 条
 python -m unittest tests.test_cloud_api -v         # 云端 HTTP/WS mock
 ```
 
-测试覆盖：配置、上下文、工具契约、云端 HTTP/WS、链路协议/重连、串口传输、语音 pipeline、语音播报、`voice_demo`、离线口令、视觉基础/跟踪/姿态、面板、3D 调试器。全部测试不需要硬件、密钥或外网。
+测试覆盖：配置、上下文、工具契约、云端 HTTP/WS、链路协议/重连、串口传输、语音 pipeline、语音播报、`voice_demo`、离线口令、视觉基础/跟踪/姿态/深度/标定/scene_v1、面板、3D 调试器。全部测试不需要硬件、密钥或外网。
 
 ## 10. 当前限制
 
 - `voice.appkey` / AccessKey 为空：`runtime.py` 的 NLS 语音入口需要填写后才能使用；第三周语音链路走 `voice_demo`。
 - 离线语音识别需要手动放置模型到 `host/models/sherpa-onnx-paraformer-zh-small-2024-03-09/`，未随仓库提供。
-- 主视觉当前无深度标定，仅输出近似坐标；语音只允许查询近似坐标，照射需等有效标定结果。
+- 主视觉深度已接（OpenNI2），但 4×4 外参 T 尚未实测标定：未开深度/未标定时输出 `mode=approx`（仅查询），开深度无标定文件返回 `valid=false, reason=no_calib`；语音照射需等 `mode=depth` 的有效点云。
 - 主控 `OK light` / `OK lightmode` 只确认收到命令并发出 UART 帧，灯板无回传确认。
 - `safety.max_speed_deg_s` 当前未用于计算 `pose` 的时长，运动速度由固件轨迹规划控制。

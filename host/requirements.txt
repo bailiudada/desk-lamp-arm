@@ -30,3 +30,6 @@ websockets>=12.0
 Pillow>=10.0
 # 面板单测用 TestClient（运行时不 import，只在 tests 里用）
 httpx>=0.27
+
+# 摄像头按名字选（camera.uvc_index: astra），没有它只能写死序号
+pygrabber>=0.2

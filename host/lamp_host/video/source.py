@@ -196,30 +196,108 @@ class UvcSource:
                 pass
             self._cap = None
 
-    def _backend_id(self, cv2) -> int:
+    def _resolve_source(self, cv2):
+        """数字原样用；"astra"/"orbbec"/"auto"/设备名片段按 DirectShow 名称表解析成序号。
+
+        重新插拔 USB 后摄像头序号会变（实测 Astra Pro 有时 0 有时 1），配置里
+        写 "astra" 比写死数字稳。可选依赖 pygrabber，没有就退回原值。
+        """
+        import sys
+        label = str(self.index).strip()
+        if label.isdigit():
+            return int(label)
+        low = label.lower()
+        names: list[str] = []
+        if sys.platform.startswith("win"):
+            try:
+                from pygrabber.dshow_graph import FilterGraph
+                names = list(FilterGraph().get_input_devices())
+            except Exception:
+                names = []
+        if names:
+            if low in ("astra", "orbbec"):
+                for i, n in enumerate(names):
+                    if "astra" in n.lower() or "orbbec" in n.lower():
+                        return i
+            elif low == "auto":
+                return 0
+            else:
+                for i, n in enumerate(names):
+                    if low in n.lower():
+                        return i
+        return self.index
+
+    def _backend_ids(self, cv2) -> list[int]:
+        """auto 时按顺序 try；Windows 先 DSHOW 再 MSMF。
+
+        实测 ASTRA PRO 的 UVC（彩色）：DSHOW 可连续出帧；MSMF 能 open 但
+        读帧报 -1072873822。注意 DSHOW 下不要设 CAP_PROP_BUFFERSIZE=1，
+        会卡死在 read()。所以 DSHOW 优先，MSMF 兜底。
+        """
         import sys
         if self._backend != "auto":
-            return getattr(cv2, f"CAP_{str(self._backend).upper()}", cv2.CAP_ANY)
+            return [getattr(cv2, f"CAP_{str(self._backend).upper()}", cv2.CAP_ANY)]
         if sys.platform.startswith("win"):
-            return cv2.CAP_DSHOW
+            return [cv2.CAP_DSHOW, cv2.CAP_MSMF]
         if sys.platform.startswith("linux"):
-            return cv2.CAP_V4L2
-        return cv2.CAP_ANY
+            return [cv2.CAP_V4L2]
+        return [cv2.CAP_ANY]
 
     def _open_capture(self, cv2):
-        source = int(self.index) if str(self.index).isdigit() else self.index
-        cap = cv2.VideoCapture(source, self._backend_id(cv2))
-        if not cap.isOpened():
-            cap.release()
-            return None
+        import time as _time
+        source = self._resolve_source(cv2)
         w, h, fps = self._want
-        if self.mjpg:
-            cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
-        cap.set(cv2.CAP_PROP_FPS, fps)
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)      # 只要最新帧，别积压
-        return cap
+
+        def _read_frame(cap, timeout):
+            t0 = _time.monotonic()
+            while _time.monotonic() - t0 < timeout:
+                ok, img = cap.read()
+                if ok and img is not None:
+                    return img
+                _time.sleep(0.02)
+            return None
+
+        for backend in self._backend_ids(cv2):
+            cap = cv2.VideoCapture(source, backend)
+            if not cap.isOpened():
+                cap.release()
+                continue
+            # isOpened() 只说明拿到设备句柄：MSMF+Astra Pro 会出现 open 成功但
+            # 永远读不到帧（OnReadSample 报 -1072873822），必须实际读出一帧才算数；
+            # 读不到就换下一个后端（通常 DSHOW 能读）。冷启动首帧约 1s，给 5s 余量。
+            img = _read_frame(cap, 5.0)
+            if img is None:
+                cap.release()
+                continue
+            # DSHOW 上每设一次属性都会触发重协商（实测 Astra Pro：H≈4.9s、
+            # MJPG≈4.8s），所以只在需要时才设：默认已是目标分辨率就不设。
+            cur_h, cur_w = img.shape[:2]
+            if (cur_w, cur_h) != (w, h):
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+                img = _read_frame(cap, 5.0)
+                if img is None:
+                    cap.release()
+                    continue
+            if self.mjpg:
+                v = int(cap.get(cv2.CAP_PROP_FOURCC))
+                cur = "".join(chr((v >> 8 * i) & 255) for i in range(4)).upper()
+                if "MJPG" not in cur:
+                    # 不要设 CAP_PROP_BUFFERSIZE：DSHOW + Astra Pro 设了会卡死在 read()
+                    cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+                    img = _read_frame(cap, 5.0)
+                    if img is None:
+                        cap.release()
+                        continue
+                    if (img.shape[1], img.shape[0]) != (w, h):
+                        cap.set(cv2.CAP_PROP_FRAME_WIDTH, w)
+                        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, h)
+                        img = _read_frame(cap, 5.0)
+                        if img is None:
+                            cap.release()
+                            continue
+            return cap
+        return None
 
     def _loop(self) -> None:
         import cv2
@@ -235,6 +313,14 @@ class UvcSource:
                 self._meta.update(width=w, height=h, fps=fps)
 
             ok, img = self._cap.read()
+            if not ok or img is None:
+                # 刚 set 过 MJPG / 切流的 DSHOW 可能先空读几次，给 3s 宽限再判掉线
+                t_grace = time.monotonic()
+                while time.monotonic() - t_grace < 3.0 and not self._stop.is_set():
+                    time.sleep(0.02)
+                    ok, img = self._cap.read()
+                    if ok and img is not None:
+                        break
             if not ok or img is None:
                 self._release()
                 self._stop.wait(self.reconnect_s)
