@@ -1,6 +1,7 @@
 """主线语音管线（百炼流式听写 + CosyVoice/Windows 播报）的回归测试。"""
 from __future__ import annotations
 
+import sys
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -129,8 +130,11 @@ class RuntimeBuildVoiceTests(unittest.TestCase):
         from lamp_host.runtime import Runtime
         cfg = {"voice": {"speak_reply": True, "natural_tts": True, "mic": "2"}, "audio": {"usb_device": None}}
         rt = Runtime(cfg, with_panel=False, connect_device=False)
+        check = unittest.mock.Mock()
+        fake_sd = SimpleNamespace(check_input_settings=check)
+        # 注入假 sounddevice，CI 的 host job 没装这个包，不能直接 patch("sounddevice...")
         with patch("lamp_host.runtime.paraformer_config", return_value=("wss://h/api-ws/v1/inference", "k")), \
-                patch("sounddevice.check_input_settings") as check, \
+                patch.dict(sys.modules, {"sounddevice": fake_sd}), \
                 patch("lamp_host.runtime.BailianVoicePipeline") as cls:
             voice = rt._build_voice()
         self.assertIs(voice, cls.return_value)
@@ -161,8 +165,9 @@ class RuntimeBuildVoiceTests(unittest.TestCase):
     def test_mic_open_failure_disables_voice(self):
         from lamp_host.runtime import Runtime
         rt = Runtime({"voice": {}}, with_panel=False, connect_device=False)
+        fake_sd = SimpleNamespace(check_input_settings=unittest.mock.Mock(side_effect=OSError("no mic")))
         with patch("lamp_host.runtime.paraformer_config", return_value=("wss://h/api-ws/v1/inference", "k")), \
-                patch("sounddevice.check_input_settings", side_effect=OSError("no mic")):
+                patch.dict(sys.modules, {"sounddevice": fake_sd}):
             self.assertIsNone(rt._build_voice())
 
 
