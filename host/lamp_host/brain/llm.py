@@ -40,7 +40,8 @@ from ..link.lamp_usb import _parse_exact
 from ..link.utterance import control_text
 from ..voice.lamp import FOCUS_REQUEST
 from ..voice.paraformer import local_key
-from .brain import TOOL_SCHEMAS, Plan, ToolCall, api_name_to_tool
+from .brain import (ARM_ACTION_REPLIES, TOOL_SCHEMAS, Plan, ToolCall,
+                    api_name_to_tool, match_action_command)
 
 # 这些状态码值得重试一次：限流和网关抖动，等半秒往往就过了
 _RETRYABLE = {429, 500, 502, 503, 504}
@@ -179,6 +180,15 @@ class DashScopeBrain:
 
     # ---------------- 对外 ----------------
     def handle(self, utterance: str, ctx) -> Plan:
+        # 明确的动作口令本地直通，不经云端：既避免多轮上下文让模型"只说不做"，
+        # 也避免语音识别差一点就整条动作丢掉。参数和回复都是确定性的。
+        action = match_action_command(utterance)
+        if action:
+            self.last_usage = {}
+            return Plan(calls=[ToolCall("arm.action", {"name": action})],
+                        reply=ARM_ACTION_REPLIES.get(action, "好，动作已执行。"),
+                        confidence=0.95)
+
         messages = list(getattr(ctx, "history", None) or [])
         if not messages:
             messages = [{"role": "user", "content": utterance}]

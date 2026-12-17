@@ -13,7 +13,9 @@ import wave
 
 from .paraformer import configuration, frame, open_websocket
 
-_CLOUD_WAIT = 1.35
+# 云端 CosyVoice 单次合成（含握手）实测约 0.8s；1.35s 太紧，网络稍抖就每轮
+# 都退回 Windows 本地音色，听感像"换人了"。3s 仍远小于正常对话等待上限。
+_CLOUD_WAIT = 3.0
 _SAMPLE_RATE = 24000
 
 

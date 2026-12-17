@@ -14,71 +14,73 @@ constexpr JointAngles kRest = {0.0f, 75.0f, -35.0f, 0.0f};
 /* ---------- 动作定义 ---------- */
 
 constexpr ActionStep kHomeSteps[] = {
-    {{0.0f, 90.0f, -45.0f, 0.0f}, 1600, 200, LightPreset::Neutral},
+    {{0.0f, 90.0f, -45.0f, 0.0f}, 1800, 200, LightPreset::Neutral},
 };
 
-/** 点头：肩下压两次，幅度只有 9°，看起来是"应声"而不是"鞠躬" */
+/** 点头：肩下压 + 灯头俯仰下点，pitch 从 40° 压到 14°，幅度足够肉眼看清 */
 constexpr ActionStep kNodSteps[] = {
-    {{0.0f, 66.0f, -25.0f, 0.0f}, 420, 80, LightPreset::Keep},
-    {kRest, 420, 60, LightPreset::Keep},
-    {{0.0f, 66.0f, -25.0f, 0.0f}, 420, 80, LightPreset::Keep},
-    {kRest, 420, 0, LightPreset::Keep},
+    {{0.0f, 62.0f, -22.0f, -26.0f}, 520, 120, LightPreset::Keep},
+    {kRest, 520, 100, LightPreset::Keep},
+    {{0.0f, 62.0f, -22.0f, -26.0f}, 520, 120, LightPreset::Keep},
+    {kRest, 520, 0, LightPreset::Keep},
 };
 
-/** 摇头：底座左右 ±18°，腕部反向一点点，避免灯头看起来是"整体平移" */
+/** 摇头：底座左右 ±30°，腕部反向一点点，避免灯头看起来是"整体平移" */
 constexpr ActionStep kShakeSteps[] = {
-    {{18.0f, 75.0f, -35.0f, 0.0f}, 380, 60, LightPreset::Keep},
-    {{-18.0f, 75.0f, -35.0f, 0.0f}, 620, 60, LightPreset::Keep},
-    {kRest, 420, 0, LightPreset::Keep},
+    {{30.0f, 75.0f, -35.0f, 0.0f}, 560, 80, LightPreset::Keep},
+    {{-30.0f, 75.0f, -35.0f, 0.0f}, 760, 80, LightPreset::Keep},
+    {kRest, 520, 0, LightPreset::Keep},
 };
 
 constexpr ActionStep kLookLeftSteps[] = {
-    {{35.0f, 78.0f, -38.0f, 0.0f}, 900, 400, LightPreset::Keep},
+    {{52.0f, 78.0f, -38.0f, 0.0f}, 1000, 420, LightPreset::Keep},
 };
 
 constexpr ActionStep kLookRightSteps[] = {
-    {{-35.0f, 78.0f, -38.0f, 0.0f}, 900, 400, LightPreset::Keep},
+    {{-52.0f, 78.0f, -38.0f, 0.0f}, 1000, 420, LightPreset::Keep},
 };
 
 constexpr ActionStep kLookCenterSteps[] = {
-    {kRest, 700, 0, LightPreset::Keep},
+    {kRest, 800, 0, LightPreset::Keep},
 };
 
 /**
- * 驼背提醒：抬臂抬头（肩 100°、光轴朝前上），把光打在人脸上而不是桌面，
+ * 驼背提醒：抬臂抬头（肩 108°、光轴朝前上），把光打在人脸上而不是桌面，
  * 再用暖光低亮。目的是"引起注意"而不是"刺眼"。
  */
 constexpr ActionStep kAlertSteps[] = {
-    {{0.0f, 100.0f, -60.0f, -8.0f}, 700, 350, LightPreset::Alert},
-    {{0.0f, 92.0f, -50.0f, -4.0f}, 600, 200, LightPreset::WarmMid},
-    {{0.0f, 88.0f, -45.0f, 0.0f}, 800, 0, LightPreset::Keep},
+    {{0.0f, 108.0f, -68.0f, -10.0f}, 780, 400, LightPreset::Alert},
+    {{0.0f, 98.0f, -56.0f, -6.0f}, 650, 200, LightPreset::WarmMid},
+    {{0.0f, 88.0f, -45.0f, 0.0f}, 850, 0, LightPreset::Keep},
 };
 
-/** 打招呼：先转向 +12°，抬臂后停一下再回位 */
+/** 打招呼：先转向 +24° 抬臂，再摆到 -18° 停一下，最后回位 */
 constexpr ActionStep kGreetSteps[] = {
-    {{12.0f, 96.0f, -55.0f, -5.0f}, 700, 400, LightPreset::Neutral},
-    {{0.0f, 82.0f, -40.0f, 0.0f}, 900, 0, LightPreset::Keep},
+    {{24.0f, 104.0f, -64.0f, -8.0f}, 900, 480, LightPreset::Neutral},
+    {{-18.0f, 96.0f, -55.0f, -6.0f}, 700, 420, LightPreset::Keep},
+    {{18.0f, 100.0f, -60.0f, -7.0f}, 650, 280, LightPreset::Keep},
+    {kRest, 900, 0, LightPreset::Keep},
 };
 
-/** 叹气：整条臂垂下去，灯转夜灯档 */
+/** 叹气：整条臂明显垂下去，灯转夜灯档 */
 constexpr ActionStep kSighSteps[] = {
-    {{0.0f, 58.0f, -18.0f, 0.0f}, 1200, 600, LightPreset::Night},
+    {{0.0f, 48.0f, -16.0f, -6.0f}, 1300, 650, LightPreset::Night},
 };
 
 /** 休眠：收到最紧的姿态并关灯 */
 constexpr ActionStep kSleepSteps[] = {
-    {{0.0f, 34.0f, -12.0f, 5.0f}, 1400, 0, LightPreset::Off},
+    {{0.0f, 32.0f, -10.0f, 2.0f}, 1500, 0, LightPreset::Off},
 };
 
-/** 呼吸待机：只有 3° 的肩部起伏，肉眼几乎看不出位移，但灯头会有"活着"的感觉 */
+/** 呼吸待机：肩部 9° 起伏，肉眼能看到灯头缓缓抬起再落下 */
 constexpr ActionStep kBreatheSteps[] = {
-    {{0.0f, 78.0f, -38.0f, 0.0f}, 2200, 0, LightPreset::Night},
-    {kRest, 2200, 0, LightPreset::Keep},
+    {{0.0f, 84.0f, -40.0f, 4.0f}, 2600, 350, LightPreset::Night},
+    {kRest, 2600, 0, LightPreset::Keep},
 };
 
-/** 照桌面近处：肩压低、光轴俯角约 -20°，适合"指一下桌上的东西" */
+/** 照桌面近处：肩压低、光轴俯角约 -18°，适合"指一下桌上的东西" */
 constexpr ActionStep kNearSteps[] = {
-    {{0.0f, 30.0f, -35.0f, -15.0f}, 1000, 800, LightPreset::Focus},
+    {{0.0f, 32.0f, -35.0f, -15.0f}, 1000, 800, LightPreset::Focus},
 };
 
 constexpr Action kActions[] = {

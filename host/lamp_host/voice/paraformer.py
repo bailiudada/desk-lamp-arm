@@ -157,7 +157,8 @@ def task_failure(header):
 
 
 @contextmanager
-def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_listening=None):
+def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_listening=None,
+              vocabulary_id: str | None = None, max_sentence_silence: int = 700):
     import sounddevice as audio
     import websocket
 
@@ -217,11 +218,21 @@ def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_li
             raise RuntimeError(f"云语音握手失败（HTTP {exc.status_code}）") from None
         except TimeoutError:
             raise VoiceConnectionTimeout("连接百炼语音超时") from None
+        sentence_silence = max(200, min(6000, int(max_sentence_silence)))
+        asr_params = {
+            "format": "pcm", "sample_rate": rate, "language_hints": ["zh"],
+            # 350ms 对正常说话的停顿太短，会把一条口令切成"第二。""那这个。"这种碎片；
+            # 700ms 能收完整句，同时断句延迟仍在可接受范围。
+            "max_sentence_silence": sentence_silence,
+            "disfluency_removal_enabled": True,
+        }
+        if vocabulary_id:
+            # 热词表：开灯/关灯/点个头/摇头/调低一点 等固件动作和控灯口令
+            asr_params["vocabulary_id"] = str(vocabulary_id)
         socket.send(frame("run-task", task_id, {
             "task_group": "audio", "task": "asr", "function": "recognition",
             "model": "paraformer-realtime-v2",
-            "parameters": {"format": "pcm", "sample_rate": rate, "language_hints": ["zh"],
-                           "max_sentence_silence": 350},
+            "parameters": asr_params,
             "input": {},
         }))
         started = json.loads(socket.recv())["header"]

@@ -7,7 +7,7 @@ from __future__ import annotations
 import unittest
 
 from lamp_host.link.device_link import (ArmState, DeviceLink, Event,
-                                        ReconnectingTcpTransport, _kv)
+                                        ReconnectingTcpTransport, SerialTransport, _kv)
 
 STATUS_REPLY = [
     "---- 状态 ----",
@@ -197,6 +197,125 @@ class TestReconnect(unittest.TestCase):
             t._ensure()
         self.assertGreaterEqual(t._step, 3)   # 连续失败后进入封顶档位
         self.assertEqual(t._backoff[min(t._step, len(t._backoff) - 1)], 4)
+
+
+class _FakeSerial:
+    """模拟 pyserial 的串口：可注入 read 异常模拟 ESP32 断电/COM 口消失。"""
+
+    def __init__(self, fail_read=None):
+        self.port = None
+        self.dtr = self.rts = True
+        self.timeout = 0.03
+        self.fail_read = fail_read
+        self.opened = False
+        self.written = []
+        self.closed = False
+        self.incoming = b""
+
+    def open(self):
+        if self.fail_read == "open":
+            raise PermissionError("拒绝访问。")
+        self.opened = True
+
+    def write(self, data):
+        if self.fail_read == "write":
+            raise PermissionError("拒绝访问。")
+        self.written.append(data)
+        return len(data)
+
+    @property
+    def in_waiting(self):
+        return len(self.incoming)
+
+    def read(self, n):
+        if self.fail_read == "read":
+            raise PermissionError("GetOverlappedResult failed")
+        out, self.incoming = self.incoming[:n], self.incoming[n:]
+        return out
+
+    def close(self):
+        self.closed = True
+
+
+class TestSerialReconnect(unittest.TestCase):
+    def test_construct_does_not_open_port(self):
+        from unittest.mock import patch
+        with patch("serial.Serial") as cls:
+            t = SerialTransport("COM_TEST")
+            self.assertFalse(t.connected)
+            cls.assert_not_called()
+
+    def test_read_exception_drops_link_instead_of_raising(self):
+        from unittest.mock import patch
+        fake = _FakeSerial(fail_read="read")
+        with patch("serial.Serial", return_value=fake):
+            t = SerialTransport("COM_TEST")
+            t._ensure()
+            self.assertTrue(t.connected)
+            # ESP32 断电时原先这里会抛 SerialException 把 runtime 整个带崩
+            self.assertIsNone(t.read_line(0.05))
+            self.assertFalse(t.connected)
+            self.assertTrue(fake.closed)
+
+    def test_reconnects_after_port_comes_back(self):
+        from unittest.mock import patch
+        instances = [_FakeSerial(), _FakeSerial(fail_read="open"), _FakeSerial()]
+
+        def factory(*a, **kw):
+            return instances.pop(0)
+
+        with patch("serial.Serial", side_effect=factory):
+            t = SerialTransport("COM_TEST", backoff=[0.01])
+            self.assertTrue(t._ensure())
+            t._drop()
+            self.assertFalse(t._ensure())      # 第二次打开失败（设备还在重启）
+            t._next_try = 0
+            self.assertTrue(t._ensure())       # 第三次打开成功
+            self.assertTrue(t.connected)
+
+    def test_send_while_disconnected_raises_connection_error(self):
+        from unittest.mock import patch
+        fake = _FakeSerial(fail_read="open")
+        with patch("serial.Serial", return_value=fake):
+            t = SerialTransport("COM_TEST", backoff=[10])
+            with self.assertRaises(ConnectionError):
+                t.send_line("status")
+
+    def test_device_link_poll_survives_read_failure(self):
+        from unittest.mock import patch
+        fake = _FakeSerial(fail_read="read")
+        with patch("serial.Serial", return_value=fake):
+            t = SerialTransport("COM_TEST")
+            t._ensure()
+            link = DeviceLink(t)
+            link.poll(0.05)                    # 不许抛异常
+            self.assertFalse(t.connected)
+
+    def test_disconnect_during_command_read_returns_fast_and_fails(self):
+        from unittest.mock import patch
+
+        class ReadFail(_FakeSerial):
+            def __init__(self):
+                super().__init__()
+                self.reads = 0
+
+            def read(self, n):
+                self.reads += 1
+                if self.reads >= 1:
+                    raise PermissionError("GetOverlappedResult failed")
+                return b""
+
+        fake = ReadFail()
+        with patch("serial.Serial", return_value=fake):
+            t = SerialTransport("COM_TEST")
+            t._ensure()
+            link = DeviceLink(t, cmd_timeout=5.0)
+            import time as _t
+            start = _t.monotonic()
+            link.light(60, 40)
+            self.assertLess(_t.monotonic() - start, 1.0)
+            self.assertFalse(link.last_ok)
+            self.assertFalse(t.connected)
 
 
 class TestDeskFrame(unittest.TestCase):

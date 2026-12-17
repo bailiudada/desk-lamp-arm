@@ -50,22 +50,27 @@ audio:
   camera_audio_from: stream_vision
 
 voice:
-  asr_provider: aliyun       # 阿里云智能语音交互（NLS），HTTP 接口见 lamp_host/voice/nls.py
-  tts_provider: aliyun
+  # 主线语音（runtime）：百炼 Paraformer 实时流式听写 + CosyVoice v3-flash（龙婉）播报，
+  # 与 voice_demo 同一套接口。需要百炼 DashScope 密钥：环境变量 DASHSCOPE_API_KEY
+  # 或本机 DPAPI 加密的 %LOCALAPPDATA%\S03_VoiceControl\dashscope.key。
+  asr_provider: dashscope
+  tts_provider: dashscope
+  mic: null                  # 麦克风设备；null = 用 audio.usb_device（再退回系统默认输入）
+  # 百炼 Paraformer 实时识别参数（vocabulary_id 是「定制热词」里为固件口令建的表）
+  vocabulary_id: vocab-lampcmd-54ed677170d14fab814a5d51f4b9564e
+  max_sentence_silence: 700
+  natural_tts: true          # true：CosyVoice，超时/失败降级 Windows 本地中文语音
+  speak_reply: true          # 是否把回复念出来
+  # ---- 旧阿里云智能语音交互（NLS）配置：主线已不使用，保留字段兼容旧脚本 ----
   language: zh-CN
   region: cn-shanghai
-  # 智能语音交互控制台 → 项目 → Appkey（不是百炼的 API key）
   appkey: ""
-  # RAM 子账号 AccessKey，只授 AliyunNLSFullAccess，不要用主账号的
-  # 也可以走环境变量 ALIYUN_ACCESS_KEY_ID / ALIYUN_ACCESS_KEY_SECRET
   access_key_id: ""
   access_key_secret: ""
-  tts_voice: xiaoyun         # 音色：xiaoyun 女声 / xiaogang 男声 / zhimi 童声
+  tts_voice: xiaoyun         # NLS 音色：xiaoyun 女声 / xiaogang 男声 / zhimi 童声
   timeout_s: 8.0
-  # 断句门限：归一化 RMS（0~1）。安静桌面 0.02 够用，嘈杂环境调到 0.05
   vad_threshold: 0.02
-  silence_ms: 700            # 静音多久算一句说完
-  speak_reply: true          # 是否把回复念出来
+  silence_ms: 700
 
 brain:
   provider: aliyun      # 阿里百炼 DashScope
@@ -86,9 +91,12 @@ brain:
   api_key: null
   # 人格。改这里不用动代码，但别写成说明书——短、口语化、明确"做事就调工具"
   persona: |
-    你是小灯，一盏能控制亮度、色温和方向的机械臂台灯。闲聊时用一两句口语回答。
-    操作设备或查询实时信息时，必须使用 API 原生的 Function Calling，正文留空。禁止用文字、代码或 JSON 模拟调用。
-    调光时优先匹配场景预设。用户觉得刺眼时，调用调光工具降低亮度。物品位置必须查询，不能猜测。
+    你是小灯，一盏能控制亮度、色温和方向的机械臂台灯。说话简短、口语化，一到两句，可以用一点轻松的语气。
+    闲聊、问候、打招呼、闲聊提问（例如「你好」「在吗」「说句话」「你是谁」「?」）时，直接用文字回答，不要调用任何工具。
+    只有用户明确要求控制灯/机械臂、查询桌面物品或记忆时才调用工具；不要因为上下文里刚做过动作就重复调用工具。
+    调用工具时，正文 content 也必须写一句自然的中文确认（例如「好，我点个头」「好的，灯调亮一点」），不能留空；面板和语音播报都用这句话。
+    预设动作只能从这些真实动作名里选：home/nod/shake/look_l/look_r/look_c/greet/alert/sigh/sleep/breathe/near，用户没要求具体动作就不要调用 arm_action。
+    调光时优先匹配场景预设。物品位置必须查询，不能猜测。
 
 panel:
   # 默认只监听本机。面板能下发 pose/light/stop 等真实设备命令，

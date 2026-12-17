@@ -117,6 +117,7 @@
     const v = s.video || {};
     const b = s.brain || {};
     const voice = s.voice || {};
+    const voicePhase = { listening: '语音聆听中', thinking: '语音思考中', speaking: '语音播报中' }[voice.phase] || '';
     const online = !!d.online;
     setBadge('badge-device',
       online ? 'ok' : (d.connected === false ? 'err' : 'warn'),
@@ -130,7 +131,8 @@
       setBadge('badge-brain', 'warn', '本地规则');
     }
     if (!voice.enabled) setBadge('badge-voice', '', '语音关闭');
-    else if (voice.running) setBadge('badge-voice', 'ok', '语音就绪');
+    else if (voice.running) setBadge('badge-voice', voice.phase === 'speaking' ? 'warn' : 'ok',
+      voicePhase || '语音就绪');
     else setBadge('badge-voice', 'warn', '语音未启动');
     if (!app.wsOk) setBadge('badge-ws', 'warn', '轮询模式');
   }
@@ -322,8 +324,11 @@
       ['模型', b.model || '—'],
       ['已降级', b.degraded ? '是' : '否', b.degraded ? 'warn-text' : ''],
       ['最近错误', b.last_error || '无', b.last_error ? 'err-text' : ''],
-      ['语音', voice.enabled ? (voice.running ? '运行中' : '已配置未运行') : '未配置'],
-      ['最近听到', voice.last_text || '—'],
+      ['语音', voice.enabled ? (voice.running ? (voice.phase || '运行中') : '已配置未运行') : '未配置'],
+      ['语音最近听到', voice.last_text || '—'],
+      ['语音最近回复', voice.last_reply || '—'],
+      ['播报来源', voice.last_audio_source || '—'],
+      ['语音错误', voice.last_error || '无', voice.last_error ? 'err-text' : ''],
     ]);
 
     $('st-video').innerHTML = kvRows([
@@ -510,15 +515,25 @@
   }
   function handleChatEvent(ev) {
     const t = ev.text || '';
+    const via = (ev.data && ev.data.via) || '';
+    const tags = via === 'voice' ? [{ text: '语音', cls: 'ok' }] : [];
     if (t.startsWith('你说：')) {
       const text = t.slice(3);
       const last = app.lastUser;
-      if (last && last.text === text && Date.now() - last.at < 3000) { app.lastUser = null; return; }
-      appendBubble('user', text);
+      if (via !== 'voice' && last && last.text === text && Date.now() - last.at < 3000) {
+        app.lastUser = null; return;
+      }
+      appendBubble('user', text, tags);
     } else if (t.startsWith('小灯：')) {
       if (ev.seq && ev.seq === app.lastAssistantSeq) return;   // 和 HTTP 应答重复
       app.lastAssistantSeq = ev.seq || 0;
-      appendBubble('assistant', t.slice(3));
+      const data = ev.data || {};
+      (data.actions || []).forEach((a) => tags.push({
+        text: `${a.ok ? '✓' : '✗'} ${a.name}`, cls: a.ok ? 'ok' : 'err',
+      }));
+      if (data.elapsed_ms != null) tags.push({ text: `${Math.round(data.elapsed_ms)} ms` });
+      if (data.degraded) tags.push({ text: '云端降级', cls: 'warn' });
+      appendBubble('assistant', t.slice(3), tags);
     }
   }
   async function sendChat() {
@@ -534,7 +549,7 @@
     try {
       const r = await api('/api/chat', { method: 'POST', body: { text }, timeout: 35000 });
       setTyping(false);
-      const reply = r.reply || '（模型没有给出文字回复）';
+      const reply = r.reply || '（没有收到回复，请再试一次）';
       let bubble = null;
       // WS 可能比 HTTP 先到：同一个事件 seq 只渲染一次
       const duplicated = r.event_seq && r.event_seq === app.lastAssistantSeq;

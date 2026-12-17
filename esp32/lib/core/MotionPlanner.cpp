@@ -99,6 +99,54 @@ SegmentPlan planSegment(const JointAngles& from, const JointAngles& to,
     return plan;
 }
 
+SegmentPlan planFixedDuration(const JointAngles& from, const JointAngles& to,
+                              const JointLimit limits[4], uint16_t duration_ms,
+                              float preferred_accel_ratio) {
+    SegmentPlan plan;
+    if (duration_ms == 0) return planSegment(from, to, limits);
+
+    plan.duration_ms = duration_ms;
+    plan.valid = true;
+
+    const float d[4] = {
+        fabsf(to.base - from.base),
+        fabsf(to.shoulder - from.shoulder),
+        fabsf(to.elbow - from.elbow),
+        fabsf(to.wrist - from.wrist),
+    };
+    const float T = (float)duration_ms / 1000.0f;
+    float a_r = clampf(preferred_accel_ratio, 0.02f, 0.5f);
+
+    for (int i = 0; i < 4; ++i) {
+        if (d[i] < 1e-4f) continue;
+        const float vmax = limits[i].vmax_deg_s;
+        const float amax = limits[i].amax_deg_s2;
+
+        // 峰值归一化速度 = 1/(1-a_r)，不能超过 vmax
+        if (vmax > 1e-3f) {
+            const float v_bound = 1.0f - d[i] / (T * vmax);
+            if (v_bound < a_r) a_r = v_bound;
+        }
+        // 峰值归一化加速度 = 1/(a_r*(1-a_r))，不能超过 amax
+        if (amax > 1e-3f) {
+            const float q = d[i] / (T * T * amax);
+            if (q >= 0.25f) {
+                a_r = 0.5f;  // 时长太短，只能退化为三角形峰值
+            } else {
+                const float disc = sqrtf(1.0f - 4.0f * q);
+                const float lower = 0.5f * (1.0f - disc);
+                const float upper = 0.5f * (1.0f + disc);
+                if (a_r < lower) a_r = lower;
+                if (a_r > upper) a_r = upper;
+            }
+        }
+    }
+
+    a_r = clampf(a_r, 0.02f, 0.5f);
+    plan.accel_ratio = a_r;
+    return plan;
+}
+
 float sampleProgress(const SegmentPlan& plan, uint32_t t_ms) {
     if (!plan.valid || plan.duration_ms == 0) return 1.0f;
     if (t_ms >= plan.duration_ms) return 1.0f;

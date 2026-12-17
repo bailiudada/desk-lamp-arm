@@ -30,6 +30,65 @@ class Brain(Protocol):
     def handle(self, utterance: str, ctx: Context) -> Plan: ...
 
 
+# 固件 ActionLibrary.cpp 里的真实动作名（顺序一致）。schema、校验、面板共用这一份。
+ARM_ACTIONS: tuple[str, ...] = (
+    "home", "nod", "shake", "look_l", "look_r", "look_c",
+    "alert", "greet", "sigh", "sleep", "breathe", "near",
+)
+
+ARM_ACTION_REPLIES: dict[str, str] = {
+    "home": "好，回待机位了。", "nod": "好，我点个头。", "shake": "好，我摇摇头。",
+    "look_l": "好，我向左看。", "look_r": "好，我向右看。", "look_c": "好，回正前方了。",
+    "alert": "注意坐姿，该挺直背了。", "greet": "你好呀，我打个招呼。",
+    "sigh": "唉，我先歇一会儿。", "sleep": "好，我先休眠了。",
+    "breathe": "我进入呼吸待机。", "near": "好，灯头照向桌面。",
+}
+
+import re
+import unicodedata
+
+# 动作口令的确定性匹配。语音识别结果常带口头前缀/语气词，模型在多轮之后也
+# 会"以为刚做过"而只回文字不调工具；明确的动作口令直接映射到固件动作名，
+# 不依赖云端模型发挥。顺序很重要：先匹配更具体的词。
+_ACTION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("nod", re.compile(r"点(?:一)?(?:个|下)?头|点点头|点头|动一下|动一动|动动|动起来|活动一下|晃一下|晃一晃")),
+    ("shake", re.compile(r"摇(?:一)?(?:个|下)?头|摇摇头|摇头")),
+    ("look_l", re.compile(r"向左看|往左看|左转|向左转|看左边|看左面|往左边")),
+    ("look_r", re.compile(r"向右看|往右看|右转|向右转|看右边|看右面|往右边")),
+    ("look_c", re.compile(r"回正|看前面|看正前方|回正前方|转回来|回到中间|回中")),
+    ("home", re.compile(r"回待机|回待机位|回原位|回位|复位|归位|回家|回中间待机")),
+    ("greet", re.compile(r"打招呼|打个招呼|挥挥手|挥手|问个好")),
+    ("alert", re.compile(r"提醒我|提醒一下|驼背提醒|坐姿提醒")),
+    ("sigh", re.compile(r"叹气|叹口气")),
+    ("sleep", re.compile(r"休眠|睡觉|睡眠")),
+    ("breathe", re.compile(r"呼吸待机|呼吸模式|呼吸一下|进入呼吸")),
+    ("near", re.compile(r"照桌面|照一下桌面|照桌子|照近点|照近一点|近一点|照近处")),
+)
+_ACTION_PREFIX = re.compile(
+    r"^(?:小灯小灯|小灯|我现在|现在|请你|请|你|帮我|给我|快点|快|来|麻烦你|麻烦)+")
+_ACTION_SKIP = re.compile(
+    r"不要|不用|别动|别点|别摇|别转|停止|取消|为什么|怎么|什么|会不会|会不|"
+    r"如果|假设|比如|例如|是什么意思|什么意思|什么是")
+
+
+def match_action_command(utterance: str) -> str | None:
+    """把明确的动作口令映射成固件动作名；聊天/否定/疑问句返回 None。"""
+    raw = unicodedata.normalize("NFKC", str(utterance or "")).strip()
+    if not raw or len(raw) > 30 or _ACTION_SKIP.search(raw):
+        return None
+    core = re.sub(r"[\s，。！!？?、,.~～…]+", "", raw)
+    core = _ACTION_PREFIX.sub("", core)
+    best: tuple[str, int, int] | None = None
+    for name, pattern in _ACTION_RULES:
+        m = pattern.search(core)
+        if not m:
+            continue
+        key = (name, m.start(), len(m.group(0)))
+        if best is None or (key[1], -key[2]) < (best[1], -best[2]):
+            best = key
+    return best[0] if best else None
+
+
 # 工具表：name -> 参数说明。同时用于 LLM 的 function calling 声明和本地校验。
 TOOLS: dict[str, dict] = {
     "arm.point_at": {"target": "物品名", "x": "cm", "y": "cm", "z": "cm",
@@ -63,9 +122,10 @@ TOOL_SCHEMAS: list[dict] = [
         }, "required": []}}},
     {"type": "function", "function": {
         "name": "arm_action",
-        "description": "播放一个预设动作，如 nod 点头、shake 摇头、wave 招手、point 指向",
+        "description": "播放一个预设机械臂动作。只有用户明确要求做动作时调用；可用动作：" + "、".join(ARM_ACTIONS),
         "parameters": {"type": "object", "properties": {
-            "name": {"type": "string", "description": "动作名，见动作库"},
+            "name": {"type": "string", "enum": list(ARM_ACTIONS),
+                     "description": "动作名，必须是枚举里的一个"},
         }, "required": ["name"]}}},
     {"type": "function", "function": {
         "name": "arm_home",

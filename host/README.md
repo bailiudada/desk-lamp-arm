@@ -56,7 +56,7 @@ lamp_host/
 | `device` | `host`, `port`, `connect_timeout_s`, `cmd_timeout_s`, `reconnect_backoff` | 主控 TCP 地址（也可通过 `serial_port` 走串口） |
 | `camera` | `uvc_index`, `stream_vision`, `stream_panel` | UVC 摄像头或 RTSP 回退流 |
 | `audio` | `primary`, `fallback`, `usb_device`, `sample_rate` | USB 麦克风主用，摄像头音轨兜底 |
-| `voice` | `appkey`, `access_key_id/secret`, `tts_voice`, `vad_threshold`, `silence_ms`, `speak_reply` | 主 `runtime.py` 的 NLS 语音配置 |
+| `voice` | `asr_provider: dashscope`, `tts_provider: dashscope`, `mic`, `natural_tts`, `speak_reply`（旧 NLS 字段 `appkey`/`access_key_*` 保留但不再使用） | 主 `runtime.py` 走百炼流式：Paraformer 听写 + CosyVoice（超时降级 Windows 本地语音），密钥取 `DASHSCOPE_API_KEY` 或 DPAPI `dashscope.key` |
 | `brain` | `model`, `base_url`, `enable_thinking`, `temperature`, `timeout_s`, `api_key`, `persona` | 默认 `qwen3.7-flash-2026-07-15`，关闭思考链，`temperature=0.0` |
 | `panel` | `host`, `port`, `fps`, `jpeg_quality`, `max_width` | 默认 `127.0.0.1:8080` |
 | `vision` | 检测/姿态模型、跟踪、驼背阈值、`depth` 段 | `depth.enabled` 默认 `false` |
@@ -285,13 +285,13 @@ python tools/tool_bench.py --json runs/bench.json
 | 语音合成 | `POST {gateway}/stream/v1/tts` | `X-NLS-Token`，`voice.appkey` + `tts_voice` |
 
 - 阿里云端点仅允许 `dashscope.aliyuncs.com` 等白名单地址；HTTP/WS 默认走系统代理，`LAMP_DIRECT=1` 时强制直连。
-- `voice.appkey` 与 NLS AccessKey 默认为空，因此 `runtime.py` 的主语音线程默认不启动；第三周 `voice_demo` 使用百炼流式接口与本机密钥。
+- `runtime.py` 主语音线程已改用百炼流式接口（`voice/bailian_pipeline.py`，与 `voice_demo` 同一套）：只要 `DASHSCOPE_API_KEY` 或 DPAPI `dashscope.key` 可读且麦克风可用就自动启动；NLS 的 `voice.appkey`/AccessKey 不再使用（`voice/nls.py` 仅保留兼容旧脚本）。
 
 ## 9. 测试与运行
 
 ```bash
 pip install -r requirements.txt
-python -X utf8 -m unittest discover -s tests       # 264 条
+python -X utf8 -m unittest discover -s tests       # 283 条
 python -m unittest tests.test_cloud_api -v         # 云端 HTTP/WS mock
 ```
 
@@ -299,7 +299,7 @@ python -m unittest tests.test_cloud_api -v         # 云端 HTTP/WS mock
 
 ## 10. 当前限制
 
-- `voice.appkey` / AccessKey 为空：`runtime.py` 的 NLS 语音入口需要填写后才能使用；第三周语音链路走 `voice_demo`。
+- `runtime.py` 主语音依赖百炼密钥和可用麦克风：缺任一项启动时会打印原因并自动关闭语音（面板/文字对话不受影响）；`settings.yaml` 的旧 `voice.appkey`/AccessKey 字段已废弃。
 - 离线语音识别需要手动放置模型到 `host/models/sherpa-onnx-paraformer-zh-small-2024-03-09/`，未随仓库提供。
 - 主视觉深度已接（OpenNI2），但 4×4 外参 T 尚未实测标定：未开深度/未标定时输出 `mode=approx`（仅查询），开深度无标定文件返回 `valid=false, reason=no_calib`；语音照射需等 `mode=depth` 的有效点云。
 - 主控 `OK light` / `OK lightmode` 只确认收到命令并发出 UART 帧，灯板无回传确认。

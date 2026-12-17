@@ -53,6 +53,17 @@ SegmentPlan planSegment(const JointAngles& from, const JointAngles& to,
                         const JointLimit limits[4], uint16_t min_ms = 120);
 
 /**
+ * @brief 按指定总时长规划一段带梯形加减速的运动
+ *
+ * 预设动作每一帧都写死了时长；之前 ArmController 遇到显式时长会把
+ * accel_ratio 清零，退化成舵机内部线性插值，起停很硬。这里在固定总时长下
+ * 求一个不超过各关节速度/加速度限值的加速段占比，让动作帧也能走流式梯形曲线。
+ */
+SegmentPlan planFixedDuration(const JointAngles& from, const JointAngles& to,
+                              const JointLimit limits[4], uint16_t duration_ms,
+                              float preferred_accel_ratio = 0.35f);
+
+/**
  * @brief 在给定时刻的归一化进度 s ∈ [0,1]
  * @param t_ms 相对本段开始的时间
  */

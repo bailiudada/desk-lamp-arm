@@ -42,6 +42,9 @@ void LampApp::begin() {
 
     /* ---- 2) 硬件 ---- */
     arm_.begin();
+    // 必须先 begin 灯光驱动：UART2 在这里初始化并把 present_ 置位，
+    // 之前漏掉这一句导致 light 永远报 NOT CONNECTED、灯板收不到任何帧。
+    if (light_driver_) light_driver_->begin();
     light_.begin(light_driver_, cfg_.light_bri, cfg_.light_cct);
 
     // 上电即上力矩：总线舵机默认卸载，不使能就能徒手掰动、断重力矩消失后下垂。

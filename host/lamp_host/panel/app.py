@@ -204,6 +204,11 @@ class PanelRuntime:
         self.link = getattr(rt, "link", None)
         if self.link is not None and hasattr(self.link, "subscribe"):
             self.link.subscribe(self.hub.on_device_event)
+        # 语音轮次也通过 runtime 的 turn 回调投影到面板对话与日志，
+        # 这样对着麦克风说话时面板能看到「听到什么 → 调了什么工具 → 回了什么」。
+        self._turn_subscribed = bool(rt is not None and hasattr(rt, "subscribe_turn"))
+        if self._turn_subscribed:
+            rt.subscribe_turn(self._on_turn)
 
         self.cache = StatusCache(self.link,
                                  interval=float(pc.get("poll_interval_s", 1.0)),
@@ -240,6 +245,11 @@ class PanelRuntime:
                 self.link.unsubscribe(self.hub.on_device_event)
             except Exception:
                 pass
+        if self._turn_subscribed and hasattr(self.rt, "unsubscribe_turn"):
+            try:
+                self.rt.unsubscribe_turn(self._on_turn)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------ 状态汇总
     def state(self, compact: bool = False) -> dict:
@@ -248,10 +258,11 @@ class PanelRuntime:
         snap["host"] = str(dev_cfg.get("host", ""))
         snap["port"] = int(dev_cfg.get("port", 8266) or 8266)
         if compact:
+            # 保留 status.raw：前端「固件 status 原文」直接读它，
+            # 之前这里把 raw 删掉，WebSocket 每 0.5s 一推就把原文面板清空。
             status = snap.get("status")
             if isinstance(status, dict):
-                status = {k: v for k, v in status.items() if k != "raw"}
-                snap = {**snap, "status": status}
+                snap = {**snap, "status": dict(status)}
         world = _safe_world(self.rt)
         return {
             "ok": True,
@@ -296,7 +307,12 @@ class PanelRuntime:
         return {
             "enabled": voice is not None,
             "running": bool(thread and thread.is_alive()),
+            "phase": str(getattr(voice, "phase", "") or ""),
             "last_text": str(getattr(voice, "last_text", "") or ""),
+            "last_reply": str(getattr(voice, "last_reply", "") or ""),
+            "last_ok": getattr(voice, "last_ok", None),
+            "last_ts": getattr(voice, "last_ts", 0.0) or 0.0,
+            "last_audio_source": str(getattr(voice, "last_audio_source", "") or ""),
             "last_error": str(getattr(voice, "last_error", "") or "")[:300],
         }
 
@@ -364,6 +380,39 @@ class PanelRuntime:
                          data={"lines": rows[-10:]})
         return {"ok": ok, "line": line, "lines": rows}
 
+    def _on_turn(self, turn: dict) -> None:
+        """runtime.on_utterance 的观察者：把一轮对话投影成对话流 + 工具日志。"""
+        if not isinstance(turn, dict):
+            return
+        via = str(turn.get("source") or "panel")
+        source = "VOICE" if via == "voice" else "PANEL"
+        text = str(turn.get("text") or "")
+        self.hub.publish("chat", "info", source, f"你说：{text}",
+                         data={"via": via, "ts": turn.get("ts")})
+        for act in (turn.get("actions") or []):
+            line = str(act.get("line") or "")
+            if not line:
+                line = f"{act.get('name', '')} → {'成功' if act.get('ok') else '失败'}"
+            self.hub.publish("command", "success" if act.get("ok") else "error",
+                             "TOOL", line, data={"via": via, "args": [act.get("name", "")]})
+        reply = str(turn.get("reply") or "")
+        elapsed = float(turn.get("elapsed_ms") or 0.0)
+        if reply:
+            ev = self.hub.publish("chat", "info", "BRAIN", f"小灯：{reply}",
+                                  data={"via": via, "ts": turn.get("ts"),
+                                        "calls": list(turn.get("calls") or []),
+                                        "actions": [{"ok": bool(a.get("ok")),
+                                                     "name": a.get("name", "")}
+                                                    for a in (turn.get("actions") or [])],
+                                        "elapsed_ms": elapsed,
+                                        "degraded": bool((turn.get("brain") or {}).get("degraded"))})
+            turn["reply_seq"] = ev.seq
+        ev_done = self.hub.publish(
+            "log", "info", "BRAIN",
+            f"本轮完成：{len(turn.get('calls') or [])} 个工具 · {elapsed:.0f} ms",
+            data={"elapsed_ms": elapsed, "via": via})
+        turn["done_seq"] = ev_done.seq
+
     def do_chat(self, text: str) -> dict:
         text = (text or "").strip()
         if not text:
@@ -371,7 +420,8 @@ class PanelRuntime:
         if len(text) > 500:
             raise HTTPException(400, "一句话最长 500 字")
 
-        self.hub.log("PANEL", f"你说：{text}", kind="chat")
+        if not self._turn_subscribed:
+            self.hub.log("PANEL", f"你说：{text}", kind="chat")
         with self._chat_lock:
             # t0 要在拿到锁之后取：前一轮对话可能刚刚执行完工具，
             # 如果把它的 action 算进本轮，聊天里的工具标签就会张冠李戴。
@@ -382,6 +432,25 @@ class PanelRuntime:
                 self.hub.log("BRAIN", f"处理失败：{exc}", level="error")
                 raise HTTPException(500, f"对话处理失败：{exc}") from exc
             elapsed = (time.monotonic() - t0) * 1000
+            turn = getattr(plan, "_turn", None)
+            if self._turn_subscribed and isinstance(turn, dict):
+                data = {
+                    "reply": str(turn.get("reply") or getattr(plan, "reply", "") or ""),
+                    "confidence": float(turn.get("confidence",
+                                                  getattr(plan, "confidence", 0.0)) or 0.0),
+                    "calls": list(turn.get("calls") or []),
+                    "event_seq": turn.get("reply_seq"),
+                    "elapsed_ms": round(float(turn.get("elapsed_ms", elapsed)), 1),
+                    "actions": [{
+                        "ok": bool(a.get("ok", False)),
+                        "name": a.get("name", ""),
+                        "detail": str(a.get("detail", ""))[:200],
+                        "line": str(a.get("line", "")),
+                    } for a in (turn.get("actions") or [])],
+                    "brain": self._brain_state(),
+                    "via": turn.get("source", "panel"),
+                }
+                return data
             records = [a for a in list(getattr(getattr(self.rt, "ctx", None),
                                                "_actions", []) or [])
                        if float(getattr(a, "ts", 0.0)) >= t0 - 0.001]

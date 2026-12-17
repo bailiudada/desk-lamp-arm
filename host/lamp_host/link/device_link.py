@@ -25,19 +25,91 @@ class Transport(Protocol):
 
 
 class SerialTransport:
-    """机械臂主控的 USB 串口使用与 TCP 相同的文本协议。"""
+    """机械臂主控的 USB 串口使用与 TCP 相同的文本协议。
 
-    def __init__(self, port: str):
-        import serial
+    和 ``ReconnectingTcpTransport`` 一样是断线自愈的：构造不打开端口，ESP32
+    断电/重启/拔插导致 COM 口暂时打不开或读写出错时只记录断开，后台按退避
+    自动重开，绝不把 SerialException 冒到主循环把整个运行时（含 Web 面板）带崩。
+    """
 
-        self._serial = serial.Serial(port=None, baudrate=115200, timeout=0.03, write_timeout=0.2)
-        self._serial.dtr = self._serial.rts = False
-        self._serial.port = port
-        self._serial.open()
+    def __init__(self, port: str, backoff: list[float] | None = None):
+        self.port = port
+        self._backoff = list(backoff or [0.5, 1, 2, 3, 5])
+        self._serial = None
         self._buf = bytearray()
+        self._step = 0
+        self._next_try = 0.0
+        self._ever_connected = False
+        self._closed = False
+
+    @property
+    def connected(self) -> bool:
+        return self._serial is not None
+
+    def _drop(self) -> None:
+        if self._serial is not None:
+            try:
+                self._serial.close()
+            except Exception:
+                pass
+            self._serial = None
+        self._buf.clear()
+
+    def _ensure(self) -> bool:
+        if self._serial is not None:
+            return True
+        if self._closed:
+            return False
+        now = time.monotonic()
+        if now < self._next_try:
+            return False
+        ser = None
+        try:
+            import serial
+
+            ser = serial.Serial(port=None, baudrate=115200, timeout=0.03, write_timeout=0.2)
+            # 先关 DTR/RTS 再设端口打开，尽量避免打开串口时把 ESP32 复位。
+            ser.dtr = ser.rts = False
+            ser.port = self.port
+            ser.open()
+        except Exception as exc:   # SerialException / PermissionError / FileNotFoundError
+            if ser is not None:
+                try:
+                    ser.close()
+                except Exception:
+                    pass
+            wait = self._backoff[min(self._step, len(self._backoff) - 1)]
+            self._step += 1
+            self._next_try = now + wait
+            print(f"[link] 串口 {self.port} 暂时打不开（{type(exc).__name__}），{wait:g}s 后重试",
+                  flush=True)
+            return False
+        self._serial = ser
+        self._buf.clear()
+        self._step = 0
+        self._next_try = 0.0
+        if self._ever_connected:
+            print(f"[link] 串口已重连 {self.port}", flush=True)
+        else:
+            print(f"[link] 串口已连接 {self.port}", flush=True)
+        self._ever_connected = True
+        return True
 
     def send_line(self, line: str) -> None:
-        self._serial.write((line + "\n").encode("utf-8"))
+        if not self._ensure():
+            raise ConnectionError(f"设备离线：串口 {self.port} 未连接")
+        payload = (line + "\n").encode("utf-8")
+        try:
+            self._serial.write(payload)
+        except Exception as exc:
+            self._drop()
+            if not self._ensure():
+                raise ConnectionError(f"串口发送失败：{self.port}") from exc
+            try:
+                self._serial.write(payload)
+            except Exception as exc2:
+                self._drop()
+                raise ConnectionError(f"串口发送失败：{self.port}") from exc2
 
     def read_line(self, timeout: float) -> str | None:
         deadline = time.monotonic() + timeout
@@ -47,14 +119,28 @@ class SerialTransport:
                 line = bytes(self._buf[:end])
                 del self._buf[:end + 1]
                 return line.decode("utf-8", "replace").rstrip("\r")
-            self._serial.timeout = min(0.03, max(0.0, deadline - time.monotonic()))
-            self._buf.extend(self._serial.read(min(4096, self._serial.in_waiting or 1)))
+            if self._serial is None:
+                if not self._ensure():
+                    remain = deadline - time.monotonic()
+                    if remain > 0:
+                        time.sleep(min(0.05, remain))
+                    return None
+            try:
+                self._serial.timeout = min(0.03, max(0.0, deadline - time.monotonic()))
+                self._buf.extend(self._serial.read(min(4096, self._serial.in_waiting or 1)))
+            except Exception as exc:
+                print(f"[link] 串口断开：{self.port}（{type(exc).__name__}），等待设备重新上电…",
+                      flush=True)
+                self._drop()
+                self._next_try = 0.0
+                return None
             if len(self._buf) > 8192:
                 self._buf.clear()
         return None
 
     def close(self) -> None:
-        self._serial.close()
+        self._closed = True
+        self._drop()
 
 
 class TcpTransport:
@@ -286,6 +372,9 @@ class DeviceLink:
             got = self._t.read_line(0.05)
             now = time.monotonic()
             if got is None:
+                # 传输层已掉线：别傻等到超时，直接以失败收尾，面板和语音很快能恢复响应。
+                if getattr(self._t, "connected", True) is False:
+                    break
                 if lines and now - last >= quiet:
                     break
                 continue
@@ -340,6 +429,20 @@ class DeviceLink:
     def action(self, name: str) -> list[str]:
         return self._cmd(f"action {name}")
 
+    def home(self, ms: int = 1500) -> list[str]:
+        return self._cmd(f"home {ms}", timeout=3.0)
+
+    def servo_bus_alive(self) -> tuple[bool, str]:
+        """读一次舵机位置；全部/任一 no-reply 说明舵机供电或总线有问题。"""
+        try:
+            lines = self._cmd("ver", timeout=2.0)
+        except Exception as exc:
+            return False, f"舵机总线读取失败：{exc}"
+        missing = [ln.strip() for ln in lines if "no-reply" in ln]
+        if missing:
+            return False, "舵机总线无回包（5 个舵机都/部分不应答，请检查舵机供电开关与总线插头）"
+        return True, ""
+
     def light(self, brightness: int, cct: int) -> list[str]:
         b = max(0, min(100, int(brightness)))
         c = max(0, min(100, int(cct)))
@@ -384,7 +487,9 @@ class DeviceLink:
                 st.busy = _kv(ln, "busy").lower() == "yes"
                 st.action = "" if _kv(ln, "action") == "-" else _kv(ln, "action")
             elif ln.startswith("light"):
-                out = _kv(ln, "out")
+                # 面板滑块和上下文要看目标亮度；out 是渐变/呼吸中的瞬时值，
+                # 拿 out 会看到滑块随呼吸来回抖。旧固件没有 target 时退回 out。
+                out = _kv(ln, "target") or _kv(ln, "out")
                 if "/" in out:
                     bri, cct = out.split("/", 1)
                     try:

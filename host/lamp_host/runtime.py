@@ -27,7 +27,7 @@ import threading
 import time
 from threading import Event as ThreadEvent
 
-from .brain.brain import Plan, StubBrain, ToolCall
+from .brain.brain import ARM_ACTIONS, ARM_ACTION_REPLIES, Plan, StubBrain, ToolCall
 from .brain.context import DEFAULT_PERSONA, ContextManager
 from .brain.llm import DashScopeBrain, FallbackBrain
 from .config import settings
@@ -35,14 +35,21 @@ from .link.arm_usb import ARM_MOVES, UsbArm, parse_arm_motion
 from .link.device_link import DeviceLink, Event as DevEvent, ReconnectingTcpTransport, SerialTransport
 from .link.lamp_usb import UsbLamp, parse_lamp_command
 from .video.source import RtspSource
-from .voice.audio import build_audio_source
-from .voice.nls import NlsClient
+from .voice.bailian_pipeline import BailianVoicePipeline
 from .voice.paraformer import NoSpeech, VoiceConnectionTimeout, configuration as paraformer_config, recognize
-from .voice.pipeline import VoicePipeline
 from .world import desk_height_cm as _desk_height_cm, to_desk_z
 
 # 需要真正下发到 ESP32 的工具。其余（vision.* / memory.*）在本地就解决了。
 _DEVICE_TOOLS = {"arm.point_at", "arm.action", "arm.home", "light.set", "light.preset"}
+
+# 模型调了工具但忘了写正文（content 为空）时的保底确认语：面板要显示、语音要播报，
+# 不能出现空白回复。动作/预设的中文名与固件 ActionLibrary 保持一致。
+_ACTION_REPLY = ARM_ACTION_REPLIES
+_PRESET_REPLY = {
+    "night": "好的，换成夜灯。", "warm": "好的，换成暖光。",
+    "neutral": "好的，换成中性光。", "focus": "好的，换成专注光。",
+    "alert": "好的，换成提醒光。", "off": "好的，关灯。",
+}
 
 
 class Runtime:
@@ -53,6 +60,8 @@ class Runtime:
         # 语音线程和面板的 /chat 都会调 on_utterance。上下文不是线程安全的，
         # 这里必须串行，否则两句话会交错写进同一轮 history。
         self._utter_lock = threading.Lock()
+        # 每一轮对话结束后的观察者（面板用来把语音轮次也显示到对话/日志里）。
+        self._turn_listeners: list = []
 
         dev = cfg.get("device", {})
         # 桌面系→固件系的竖直偏移。视觉给出的 z 是"离桌面多高"，固件的 z 以肩轴为零点。
@@ -90,33 +99,62 @@ class Runtime:
         )
 
         self.panel = None
-        self.voice: VoicePipeline | None = None
+        self.voice: BailianVoicePipeline | None = None
         self._with_panel = with_panel
         self._with_voice = False          # run() 里按配置决定，--say 时不启
 
     # ---------------- 语音 ----------------
-    def _build_voice(self) -> VoicePipeline | None:
-        """只有配了 NLS appkey 才开语音；配不全就当没有，不影响其它功能。"""
+    def _build_voice(self) -> BailianVoicePipeline | None:
+        """主线语音走百炼流式接口（与 voice_demo 同一套）：Paraformer 听写 + CosyVoice/Windows 播报。
+
+        只要本机能取到百炼 DashScope 密钥（环境变量 DASHSCOPE_API_KEY 或
+        %LOCALAPPDATA%\\S03_VoiceControl\\dashscope.key）且麦克风可用就开；
+        不再依赖 voice.appkey / NLS。条件不满足就关闭语音，不影响其它功能。
+        """
         vcfg = self.cfg.get("voice", {}) or {}
-        if vcfg.get("asr_provider") == "paraformer":
-            print("[voice] asr_provider=paraformer 只用于 --voice-demo，主线语音仍走 NLS")
-        if not vcfg.get("appkey"):
-            print("[voice] 未配置 voice.appkey，语音功能关闭（其余功能正常）")
+        try:
+            config = paraformer_config()
+        except RuntimeError as exc:
+            print(f"[voice] {exc}；语音功能关闭（其余功能正常）")
             return None
         try:
-            camera_url = (self.cfg.get("camera") or {}).get("stream_vision", "")
-            audio = build_audio_source(self.cfg.get("audio") or {}, camera_url)
+            import sounddevice
+            audio_cfg = self.cfg.get("audio", {}) or {}
+            mic = vcfg.get("mic", audio_cfg.get("usb_device"))
+            if isinstance(mic, str) and mic.strip().isdigit():
+                mic = int(mic.strip())
+            sounddevice.check_input_settings(device=mic, channels=1, dtype="int16", samplerate=16000)
         except Exception as exc:
-            print(f"[voice] 音频源打不开，语音功能关闭：{exc}")
+            print(f"[voice] 打不开麦克风（{exc}），语音功能关闭（其余功能正常）")
             return None
-
-        client = NlsClient(vcfg)
-        return VoicePipeline(
-            audio, client, client, self.on_utterance,
-            vad_threshold=float(vcfg.get("vad_threshold", 0.02)),
-            silence_ms=int(vcfg.get("silence_ms", 700)),
+        asr_kwargs = {}
+        if vcfg.get("vocabulary_id"):
+            asr_kwargs["vocabulary_id"] = str(vcfg["vocabulary_id"])
+        if vcfg.get("max_sentence_silence") is not None:
+            asr_kwargs["max_sentence_silence"] = int(vcfg["max_sentence_silence"])
+        extra = {"asr_kwargs": asr_kwargs} if asr_kwargs else {}
+        return BailianVoicePipeline(
+            config, self.on_voice_utterance,
+            microphone=mic,
             speak_reply=bool(vcfg.get("speak_reply", True)),
+            natural_tts=bool(vcfg.get("natural_tts", True)),
+            **extra,
         )
+
+    def subscribe_turn(self, callback) -> None:
+        """每轮对话（面板输入或语音）结束后回调一次，参数是一条 turn 字典。"""
+        if callback not in self._turn_listeners:
+            self._turn_listeners.append(callback)
+
+    def unsubscribe_turn(self, callback) -> None:
+        try:
+            self._turn_listeners.remove(callback)
+        except ValueError:
+            pass
+
+    def on_voice_utterance(self, text: str) -> Plan:
+        """语音线程入口：和面板 /chat 走同一个 on_utterance，只是带上来源标记。"""
+        return self.on_utterance(text, source="voice")
 
     # ---------------- 设备事件 → 世界状态 ----------------
     def _on_device_event(self, ev: DevEvent) -> None:
@@ -140,6 +178,17 @@ class Runtime:
             if n and (name in n or n in name):
                 return o
         return None
+
+    def _arm_bus_ready(self) -> tuple[bool, str]:
+        """下发机械臂运动前确认舵机总线有回包，避免供电掉线时软位姿假装"已到位"。"""
+        fn = getattr(self.link, "servo_bus_alive", None)
+        if not callable(fn):
+            return True, ""
+        try:
+            ok, detail = fn()
+            return bool(ok), str(detail or "")
+        except Exception:
+            return True, ""
 
     def _dispatch(self, name: str, a: dict) -> tuple[bool, str]:
         """返回 (成功与否, 一句话结果)。结果会回填进上下文给模型看。"""
@@ -184,11 +233,27 @@ class Runtime:
                 a = {**a, **{axis: hit[axis] for axis in axes if axis in hit}}
             if not all(axis in a for axis in axes):
                 return False, "需要完整的 x、y、z 坐标"
+            ready, why = self._arm_bus_ready()
+            if not ready:
+                return False, why
             self.link.pose(a["x"], a["y"], a["z"], a.get("pitch", -40))
         elif name == "arm.action":
-            self.link.action(a["name"])
+            action = str(a.get("name", "")).strip()
+            if action not in ARM_ACTIONS:
+                return False, ("未知动作 %r；可用：%s" % (action, "、".join(ARM_ACTIONS)))
+            ready, why = self._arm_bus_ready()
+            if not ready:
+                return False, why
+            self.link.action(action)
         elif name == "arm.home":
+            ready, why = self._arm_bus_ready()
+            if not ready:
+                return False, why
             self.link.mode("idle")
+            if hasattr(self.link, "home"):
+                self.link.home()
+            else:
+                self.link._cmd("home 1500")
         elif name == "light.set":
             self.link.light(a.get("brightness", 60), a.get("cct", 50))
         elif name == "light.preset":
@@ -198,7 +263,7 @@ class Runtime:
     def _apply_preset(self, name: str) -> None:
         # 与固件 lib/core/LightPreset.h 保持同一张表
         presets = {"night": (15, 20), "warm": (50, 25), "neutral": (60, 50),
-                   "focus": (90, 70), "alert": (85, 30)}
+                   "focus": (90, 70), "alert": (85, 30), "off": (0, 50)}
         bri, cct = presets.get(name, presets["neutral"])
         if self.link is not None:
             self.link.light(bri, cct)
@@ -206,6 +271,7 @@ class Runtime:
     def execute(self, plan: Plan) -> list[str]:
         """把 Brain 给出的 Plan 落到设备上。单个工具失败不能拖垮整轮。"""
         notes: list[str] = []
+        records = []
         for call in plan.calls:
             try:
                 ok, detail = self._dispatch(call.name, call.args)
@@ -213,25 +279,101 @@ class Runtime:
                 ok, detail = False, str(exc)
                 print(f"[warn] {call.name} 失败: {exc}")
             self.ctx.note_action(call.name, call.args, ok, detail)
+            rec = self.ctx._actions[-1]
+            records.append(rec)
             notes.append(("✓ " if ok else "✗ ") + f"{call.name}: {detail}")
+        try:
+            plan._records = records
+        except Exception:
+            pass
         return notes
 
+    @staticmethod
+    def _fallback_reply(plan: Plan, records: list) -> str:
+        """模型漏写正文时的保底回复：按实际执行结果说一句人话，失败就照实说。"""
+        if not plan.calls:
+            return "我在，请再说一遍。"
+        parts: list[str] = []
+        for rec in records:
+            if not rec.ok:
+                parts.append(f"没办成：{rec.detail or '设备没有确认'}")
+                continue
+            if rec.name == "arm.action":
+                parts.append(_ACTION_REPLY.get(rec.args.get("name", ""), "好，动作已执行。"))
+            elif rec.name == "light.set":
+                parts.append(f"好的，灯调到亮度 {rec.args.get('brightness', 60)}。")
+            elif rec.name == "light.preset":
+                parts.append(_PRESET_REPLY.get(rec.args.get("name", ""), "好的，灯光已切换。"))
+            elif rec.name == "arm.home":
+                parts.append("好，回待机位了。")
+            elif rec.name == "arm.point_at":
+                parts.append("好，灯头照过去了。")
+            elif rec.name == "vision.find":
+                parts.append(rec.detail or "查到了。")
+            elif rec.name == "vision.describe":
+                parts.append(rec.detail or "看到桌面了。")
+            else:
+                parts.append(rec.detail or "好了。")
+        return " ".join(parts) or "我在，请再说一遍。"
+
     # ---------------- 一轮对话 ----------------
-    def on_utterance(self, text: str) -> Plan:
+    def on_utterance(self, text: str, source: str = "panel") -> Plan:
         """语音、面板输入、命令行 --say 都走这一个入口。
 
         先记录用户输入和取快照，再问模型；先执行再记回复，
-        这样模型下一轮能看到工具到底成没成，而回复本身保持模型原话。
+        这样模型下一轮能看到工具到底成没成，而回复本身保持模型原话
+        （只有模型正文为空时才按工具结果补一句保底回复）。
 
         锁：面板 /chat 和语音线程可能同时进来，整轮必须串行，
         否则两句话会交错写进同一轮 history，模型看到的世界就乱了。
         """
         with self._utter_lock:
+            t0 = time.monotonic()
             self.ctx.note_utterance(text)
             plan = self.brain.handle(text, self.ctx.snapshot(text))
             self.execute(plan)
+            records = list(getattr(plan, "_records", []) or [])
+            if not (plan.reply or "").strip():
+                plan.reply = self._fallback_reply(plan, records)
+            failed = [r for r in records if not r.ok]
+            if failed and plan.reply:
+                note = str(failed[0].detail or "设备没有确认")
+                if note not in plan.reply:
+                    plan.reply = f"{plan.reply}（没办成：{note}）"
             if plan.reply:
                 self.ctx.note_reply(plan.reply)
+            elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+
+            primary = getattr(self.brain, "primary", None)
+            turn = {
+                "text": text,
+                "source": source,
+                "via": source,
+                "ts": time.time(),
+                "reply": plan.reply or "",
+                "confidence": float(getattr(plan, "confidence", 0.0) or 0.0),
+                "calls": [{"name": c.name, "args": dict(c.args or {})}
+                          for c in (plan.calls or [])],
+                "actions": [{"ok": bool(r.ok), "name": r.name,
+                             "args": dict(r.args or {}), "detail": str(r.detail or ""),
+                             "line": r.to_line()} for r in records],
+                "elapsed_ms": elapsed_ms,
+                "brain": {
+                    "mode": "cloud" if primary is not None else "local",
+                    "model": getattr(primary, "model", "") if primary is not None else "StubBrain",
+                    "degraded": bool(getattr(self.brain, "degraded", False)),
+                    "last_error": str(getattr(self.brain, "last_error", "") or "")[:400],
+                },
+            }
+            for callback in list(self._turn_listeners):
+                try:
+                    callback(turn)
+                except Exception as exc:
+                    print(f"[warn] turn listener 失败: {exc}")
+            try:
+                plan._turn = turn
+            except Exception:
+                pass
             return plan
 
     def lamp_demo(self, lamp: UsbLamp, text: str | None, microphone: int | None,
@@ -369,11 +511,23 @@ class Runtime:
         if self._with_panel:
             self._start_panel()
         print("[rt] 已启动，Ctrl+C 退出")
+        last_link_warn = 0.0
         try:
             while not self._stop.is_set():
                 if self.link is not None:
-                    self.link.poll(0.05)
-                frame = self.video.read(0.0)
+                    try:
+                        self.link.poll(0.05)
+                    except Exception as exc:
+                        # 串口/设备重启时任何链路异常都不能带崩主循环（Web 面板寄存在这里）
+                        now = time.monotonic()
+                        if now - last_link_warn > 5.0:
+                            last_link_warn = now
+                            print(f"[rt] 设备链路异常，继续运行等待重连：{exc}", flush=True)
+                        time.sleep(0.05)
+                try:
+                    frame = self.video.read(0.0)
+                except Exception:
+                    frame = None
                 if frame is None:
                     # read(0) 立即返回。离线或摄像头未接通时没有 poll() 帮忙让出 CPU，
                     # 不睡这一下主循环会空转到满核。
@@ -420,6 +574,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--real-brain", action="store_true", help="用云端 LLM 而不是 Stub")
     ap.add_argument("--offline", action="store_true", help="不连 ESP32，只跑上下文与大脑")
     ap.add_argument("--no-voice", action="store_true", help="不开麦克风（默认配了 appkey 就开）")
+    conn = ap.add_mutually_exclusive_group()
+    conn.add_argument("--serial", metavar="PORT", help="用 USB 串口连主控（覆盖配置）")
+    conn.add_argument("--wifi", action="store_true", help="用 WiFi TCP 连主控（忽略配置里的 serial_port）")
     ap.add_argument("--say", default=None, help="说一句话，跑完一轮就退出（验证上下文链路）")
     ap.add_argument("--dump", action="store_true", help="把组装好的 messages 打出来")
     demo = ap.add_mutually_exclusive_group()
@@ -494,6 +651,10 @@ def main(argv: list[str] | None = None) -> int:
             lamp.close()
 
     cfg = settings.load(a.cfg)
+    if a.serial:
+        cfg.setdefault("device", {})["serial_port"] = a.serial
+    elif a.wifi:
+        cfg.setdefault("device", {}).pop("serial_port", None)
     rt = Runtime(cfg, with_panel=not a.no_panel and not a.say,
                  stub_brain=not a.real_brain, connect_device=not a.offline)
     rt._with_voice = not a.say and not a.no_voice

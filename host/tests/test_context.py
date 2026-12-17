@@ -225,6 +225,88 @@ class TestRuntimeDispatch(unittest.TestCase):
         self.assertIn("完整", detail)
         rt.link.pose.assert_not_called()
 
+    def test_empty_tool_reply_gets_human_confirmation(self):
+        """模型只调工具不写正文时，面板和语音不能出现空白，要按结果补一句确认。"""
+        from unittest.mock import Mock
+
+        from lamp_host.brain.brain import ToolCall
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.brain.primary = Mock()
+        rt.brain.primary.handle.return_value = Plan(
+            calls=[ToolCall("arm.action", {"name": "nod"})], reply="")
+        plan = rt.on_utterance("点个头")
+        self.assertEqual(plan.reply, "好，我点个头。")
+        self.assertNotIn("✓", plan.reply)
+        self.assertIn("arm.action", rt.ctx.messages()[0]["content"])
+
+    def test_direct_action_word_bypasses_cloud_and_context(self):
+        from lamp_host.brain.brain import match_action_command
+        from lamp_host.brain.llm import DashScopeBrain
+
+        brain = DashScopeBrain({"api_key": "sk-test", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"})
+        # 明确的动作词直接映射固件动作名，不需要联网
+        for text, expected in (("点个头", "nod"), ("你现在动一下", "nod"),
+                               ("能动一下吗？", "nod"), ("摇摇头", "shake"),
+                               ("向左看", "look_l"), ("向右看", "look_r"),
+                               ("回待机位", "home"), ("打个招呼", "greet")):
+            self.assertEqual(match_action_command(text), expected, text)
+        for text in ("不要动一下", "点头是什么意思", "把灯开到百分之三十", "你好"):
+            self.assertIsNone(match_action_command(text), text)
+        plan = brain.handle("你现在动一下", ContextManager().snapshot("你现在动一下"))
+        self.assertEqual(plan.calls[0].name, "arm.action")
+        self.assertEqual(plan.calls[0].args["name"], "nod")
+        self.assertIn("点个头", plan.reply)
+
+    def test_bus_no_reply_blocks_fake_success(self):
+        from unittest.mock import Mock
+
+        from lamp_host.brain.brain import Plan, ToolCall
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.link = Mock()
+        rt.link.servo_bus_alive.return_value = (False, "舵机总线无回包")
+        rt.brain.primary = Mock()
+        rt.brain.primary.handle.return_value = Plan(
+            calls=[ToolCall("arm.action", {"name": "nod"})], reply="好，我点个头。")
+        plan = rt.on_utterance("点个头")
+        rt.link.action.assert_not_called()
+        self.assertIn("没办成", plan.reply)
+        self.assertIn("舵机总线无回包", plan.reply)
+
+    def test_unknown_arm_action_is_rejected_before_device(self):
+        from unittest.mock import Mock
+
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({}, with_panel=False, connect_device=False)
+        rt.link = Mock()
+        ok, detail = rt._dispatch("arm.action", {"name": "wave"})
+        self.assertFalse(ok)
+        self.assertIn("未知动作", detail)
+        rt.link.action.assert_not_called()
+
+    def test_voice_turn_is_announced_to_listeners(self):
+        from lamp_host.runtime import Runtime
+
+        rt = Runtime({"brain": {}}, with_panel=False, stub_brain=True,
+                     connect_device=False)
+        seen = []
+        rt.subscribe_turn(seen.append)
+        plan = rt.on_voice_utterance("亮一点")
+        self.assertEqual(plan.reply, "好的，调亮了。")
+        self.assertEqual(len(seen), 1)
+        turn = seen[0]
+        self.assertEqual(turn["source"], "voice")
+        self.assertEqual(turn["text"], "亮一点")
+        self.assertEqual(turn["reply"], "好的，调亮了。")
+        self.assertEqual(turn["actions"][0]["name"], "light.set")
+        self.assertIn("line", turn["actions"][0])
+        self.assertEqual(plan._turn["source"], "voice")
+        self.assertEqual(plan._turn["reply"], "好的，调亮了。")
+
     def test_tool_result_enters_context_but_reply_stays_model_words(self):
         """工具结果回填上下文，回复保持模型原话。
 

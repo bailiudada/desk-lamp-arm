@@ -150,7 +150,7 @@ class TestLlmHttp(MockServerCase):
                                      "tool_calls": [{"function": {"name": "arm_home",
                                                                   "arguments": "{坏"}}]}}],
         }).encode())
-        plan = self._brain().handle("回位", ContextManager().snapshot("回位"))
+        plan = self._brain().handle("抬头", ContextManager().snapshot("抬头"))
         self.assertEqual(plan.calls[0].name, "arm.home")
         self.assertEqual(plan.calls[0].args, {})
 

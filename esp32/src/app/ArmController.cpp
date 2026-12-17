@@ -47,9 +47,8 @@ void ArmController::startMotion(const JointAngles& target, uint16_t duration_ms)
     if (duration_ms == 0) {
         motion_.plan = planSegment(joints_, target, config_.limits);
     } else {
-        motion_.plan.duration_ms = duration_ms;
-        motion_.plan.accel_ratio = 0.0f;
-        motion_.plan.valid = true;
+        // 显式时长（动作库帧）也保留梯形加减速，不再用 accel_ratio=0 退化成线性。
+        motion_.plan = planFixedDuration(joints_, target, config_.limits, duration_ms);
     }
 
     motion_.start_ms = millis();

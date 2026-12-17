@@ -132,7 +132,10 @@ class StatusCache:
     # ------------------------------------------------------------ 轮询
     def _loop(self) -> None:
         while not self._stop.is_set():
-            self.refresh_once()
+            try:
+                self.refresh_once()
+            except Exception:              # 状态轮询线程不能因任何异常退出
+                pass
             self._stop.wait(self.interval)
 
     def refresh_once(self) -> DeviceSnapshot:

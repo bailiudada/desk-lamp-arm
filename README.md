@@ -45,6 +45,7 @@
 台灯项目框架/
 ├── README.md                     本文件
 ├── 快速上手.md                    新环境安装与运行入口
+├── 启动台灯.cmd                    PC 端总启动入口（双击进菜单：整套服务/语音联调/3D 调试台/自检）
 ├── 打开第三周联调.cmd              Windows 一键联调菜单（试音/试灯/查坐标/20 轮/离线语音）
 ├── 打开联合测试.cmd               S03 本机 USB 联合控制台入口
 ├── esp32/                         机械臂主控固件（PlatformIO）
@@ -77,6 +78,7 @@
 │   │   └── settings.demo.yaml     本机演示配置（假设备/端口 8090）
 │   ├── lamp_host/
 │   │   ├── runtime.py             组合根：设备连接 + 上下文 + 大脑 + 语音 + 面板
+│   │   ├── launcher.py            总启动入口：自检、主控发现、拉起整套服务/语音/调试台
 │   │   ├── world.py               桌面系 ↔ 固件系换算
 │   │   ├── cloud.py               阿里云地址与 IPv4/HTTPS 连接封装
 │   │   ├── link/                  DeviceLink、SerialTransport、USB 灯板/机械臂演示通道
@@ -91,7 +93,7 @@
 │   │   ├── tool_bench.py          LLM 工具调用基准
 │   │   └── tool_cases.yaml        基准用例
 │   ├── docs/02-接口契约.md        模块接口与协议契约
-│   └── tests/                     264 条单元测试
+│   └── tests/                     283 条单元测试
 ├── tools/
 │   ├── build_firmware.ps1         主控固件同步到纯英文路径后编译/烧录
 │   ├── camera/                    旧网络摄像头历史存档
@@ -283,11 +285,28 @@ flowchart LR
 
 ### 7.1 上位机
 
+**总启动入口**：双击仓库根的 `启动台灯.cmd`（或 `cd host` 后 `python -X utf8 -m lamp_host.launcher`），菜单可选：
+
+```
+1. 启动整套服务（Web 面板 + 大模型 + 视觉 + 语音）   ← 同时起 runtime（--real-brain，:8080，主线语音走百炼流式管线）和 vision.demo（写 runs/state.json）
+2. 语音联调（麦克风，20 轮，不运动）
+3. 语音联调（麦克风，20 轮，允许机械臂运动）  ← 运行前会要求确认机械臂周围清空
+4. 3D 调试台（只读）
+5. 3D 调试台（允许动作）
+6. 环境自检                                  ← 检查 Python、百炼 key、依赖、串口、主控、端口
+```
+
+也可直接开子命令：`python -X utf8 -m lamp_host.launcher full [--no-vision] [--no-voice] [--serial COM10|--wifi] [--offline] [--no-browser]`、
+`... voice [--count N] [--enable-motion] [--say 文字] [--serial COM10|--wifi]`、
+`... viewer [--allow-motion]`、`... check`。
+启动时会自动发现主控：先探测 `settings.yaml` 的 WiFi TCP（发送只读 `ver`），不通再逐个探测串口（区分主控 `LampArm` 与灯板 `LAMP` 应答）。`full` 模式自动开浏览器到面板，Ctrl+C 会把子进程一起停掉。
+`runtime.py` 也新增了 `--serial COMx` / `--wifi` 两个参数，可手动指定连接方式。
+
 ```bash
 cd host
 pip install -r requirements.txt
 
-python -m unittest discover -s tests          # 264 条，应全绿
+python -m unittest discover -s tests          # 283 条，应全绿
 python -m lamp_host.runtime --say "亮一点" --offline --dump
 python -X utf8 -m lamp_host.voice_demo --speaker-test
 python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline --say "把灯开到百分之三十"
@@ -339,13 +358,13 @@ arduino-cli upload -p COM12 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
 
 | 项目 | 状态 |
 |---|---|
-| 上位机测试 | 264 条全部通过（无硬件、无 key、无外网） |
+| 上位机测试 | 283 条全部通过（无硬件、无 key、无外网） |
 | 主控固件 | `pio test -e native` 30/30；`esp32dev` 编译成功 |
 | 灯板固件 | Arduino 编译成功（Flash ~20%） |
 | 语音链路软件 | 在线识别/本地口令/播报/控灯/查坐标/照射流程已实现并有单测与模拟主控验证 |
 | 离线语音识别 | 代码与测试保留，但模型未随仓库提供；放入 `host/models/...` 并安装 `sherpa-onnx` 后可用 |
 | 深度视觉 | 深度已接通（OpenNI2，Astra Pro 640×480@30，实测有效点约 88%），`detections[]` 输出 `frame/unit/x/y/z/n_points/valid/reason/mode`；4×4 外参 T 标定、RGB-D 对齐与 runtime 挂载待完成，未标定前 `mode=approx` 仅可查询 |
-| 主控 `voice.appkey` | 为空，主 `runtime.py` 的 NLS 语音链路默认关闭；第三周 `voice_demo` 使用百炼流式接口与本机密钥 |
+| 主线语音 | `runtime.py` 已换成与 `voice_demo` 同一套百炼流式管线：Paraformer 实时听写 + CosyVoice v3-flash（超时降级 Windows 本地中文语音），读 `DASHSCOPE_API_KEY` 或 DPAPI 加密的 `dashscope.key`；不再依赖 `voice.appkey`/NLS |
 | 灯光回执 | 主控串口 `OK light` 仅表示已发帧，灯板无回执 |
 | 真机标定 | L4 默认 17.70 cm 仍为夹爪尖端值；灯罩装好后需 `cfg l4` 实测并重标 |
 | 固件烧录 | 新固件需按上节烧录主控与灯板后再做真机验证 |

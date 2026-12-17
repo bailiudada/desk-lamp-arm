@@ -245,6 +245,24 @@ void test_max_joint_delta() {
     TEST_ASSERT_FLOAT_WITHIN(1e-3f, 25.0f, maxJointDelta(a, b));
 }
 
+void test_fixed_duration_keeps_smooth_trapezoid() {
+    // 动作库每帧都有显式时长，也必须算出非零 accel_ratio 走流式梯形，
+    // 否则 ArmController 会退化成舵机内部线性插值，起停很硬。
+    JointLimit limits[4] = {defaultLimit(), defaultLimit(), defaultLimit(), defaultLimit()};
+    const JointAngles rest{0.0f, 75.0f, -35.0f, 0.0f};
+    const JointAngles nod{0.0f, 62.0f, -22.0f, -26.0f};
+    const SegmentPlan plan = planFixedDuration(rest, nod, limits, 520);
+
+    TEST_ASSERT_TRUE(plan.valid);
+    TEST_ASSERT_EQUAL_UINT16(520, plan.duration_ms);
+    TEST_ASSERT_TRUE(plan.accel_ratio > 0.01f);
+    TEST_ASSERT_TRUE(plan.needsStreaming());
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, sampleProgress(plan, 0));
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, sampleProgress(plan, 520));
+    // 前 25% 时间的进度必须明显小于线性（有加速段）
+    TEST_ASSERT_TRUE(sampleProgress(plan, 130) < 0.25f);
+}
+
 /* ---------------- 末端长度运行时可标定 ---------------- */
 
 void test_link4_runtime_change() {
@@ -466,6 +484,7 @@ int main(int, char**) {
     RUN_TEST(test_stream_frame_throttled_to_tick);
     RUN_TEST(test_lerp_hits_endpoints);
     RUN_TEST(test_max_joint_delta);
+    RUN_TEST(test_fixed_duration_keeps_smooth_trapezoid);
 
     RUN_TEST(test_link4_runtime_change);
     RUN_TEST(test_link4_rejects_garbage);
