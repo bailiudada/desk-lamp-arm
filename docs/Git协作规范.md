@@ -56,22 +56,27 @@ D:\Embedded\lianghua/    ← 派生物，只用来编译，不在这里改代码
 
 ---
 
-## 二、分支模型：主干开发 + 短分支
+## 二、分支模型：主干开发 + 短分支 + PR 合入
+
+长期只保留 `main` 一条主干线，不设长期 `develop` / `release` 分支，也不多人共用一条功能分支。**后续所有功能、修复、文档改动统一走「短分支 + PR」合入 main，禁止直接改完 main 就 push。**
 
 不要 git-flow（`develop`/`release`/`hotfix` 那套），五个人用不上，只会增加合并次数。
 
 ```
 main ──●──●──────●──────●──────●──▶   永远可编译、测试全绿
         \        /       \    /
-         ●──●──●          ●──●        feat 分支，活不过 2 天
+         ●──●──●          ●─●        feat 分支，活不过 2 天
 ```
 
-规则只有四条：
+规则只有五条：
 
-1. `main` 上的任何提交都必须能通过测试（`host` 264 条 + `esp32` 30 条）
-2. 任何改动都从 `main` 切分支，**不直接在 main 上改**
-3. 分支活不过 2 天，做不完就拆小
-4. 合并用 PR（哪怕是私有仓库，也走 PR 留记录），合并前至少一个人看过
+1. `main` 上的任何提交都必须能通过测试（`host` 全量单测 + `esp32` native 单测，当前基线 295 条 + 31 条）
+2. 任何改动都从最新 `main` 切短分支，**不直接在 main 上改、不直接向 main push**
+3. 短分支只做一件事，活不过 2 天，做不完就拆小
+4. 推短分支后去 GitHub 开 PR，标题写清楚改了什么；合并前至少一个人 review，CI 三个 job 全绿后选 **Squash and merge** 合入
+5. 合并后立即删除这条短分支：本地 `git branch -d <branch>`，远程在 PR 页面点 **Delete branch**（或 `git push origin --delete <branch>`），不要在远程堆积已合并的历史分支
+
+标准流程：`git switch main && git pull` → `git switch -c <type>/<简短描述>` → 改代码 → 提交 → `git push -u origin <分支>` → GitHub 开 PR → review + CI 通过 → Squash and merge → 删分支。完整命令见 §六「每天怎么用」。
 
 ### 分支命名
 
@@ -82,6 +87,8 @@ docs/git-workflow             文档
 refactor/host-split-context   重构
 chore/ci-setup                杂务（CI、依赖、脚本）
 ```
+
+> 远程只保留 `main` 作为长期分支；已合入的旧功能分支清理掉即可，不要留作“备份”。
 
 ---
 
