@@ -127,16 +127,31 @@ def main() -> int:
     ap.add_argument("--corners", default=None,
                     help="不点击，直接给 4 个像素角点：\"u0,v0;u1,v1;u2,v2;u3,v3\"")
     ap.add_argument("--out", default=str(ROOT / "calib" / "paper_a4.json"))
+    ap.add_argument("--auto", action="store_true",
+                    help="自动识别 A4 纸四角，不用点击（纸需整张在画面内）")
+    ap.add_argument("--debug", action="store_true", help="--auto 时打印候选信息")
     args = ap.parse_args()
 
     if args.corners:
         corners = parse_corners(args.corners)
     else:
         frame = grab_frame(args.camera, args.image, args.width, args.height)
-        corners = interactive(frame)
-        if len(corners) != 4:
-            print("[取消] 没有点满 4 个角，未保存")
-            return 1
+        if args.auto:
+            from lamp_host.vision.paper_detect import detect_a4
+            corners = detect_a4(frame, debug=args.debug)
+            if corners is None:
+                dbg = ROOT / "runs" / "paper_auto_fail.png"
+                dbg.parent.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(dbg), frame)
+                print(f"[失败] 自动识别 A4 纸失败；已保存现场画面：{dbg}")
+                print("       纸要整张在画面里、四周留边、不要太斜；或用不带 --auto 的方式手动点 4 个角")
+                return 1
+            print(f"[auto] 识别到 A4 纸四角：{corners}")
+        else:
+            corners = interactive(frame)
+            if len(corners) != 4:
+                print("[取消] 没有点满 4 个角，未保存")
+                return 1
     try:
         calib = PaperCalibration(corners)
     except ValueError as e:

@@ -223,10 +223,13 @@ python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline-voice --count 
   - `mode=approx`（未开深度或未标定）：`x` 纵深、`y` 横向、`z=0`，仅可用于查询，照射被拒绝；
   - `mode=depth`（引擎收到 depth 帧且有 4×4 外参文件）：框内有效点云 x/y 中位数 + z 90 分位；无深度/点数不足时 `valid=false`，坐标为 null，`reason ∈ no_depth/sparse/no_calib/low_conf/out_of_desk`；
   - 4×4 外参 T 目前尚未实测标定：`vision.depth.calib` 指向 `Calib.save()` 产物（`Calib.from_points` 求 T，残差均值 ≤10mm、最大 ≤15mm）。
-- 深度后端：`vision.depth.backend: openni2`（Astra Pro 老款 OpenNI 协议）；`vision.depth.openni2_dir: null` 时读 `OPENNI2_REDIST`；另有 `enabled/serial/calib/min_points/max_range_cm` 等键（以 `config/settings.yaml` 为准）。实测 640×480@30 1mm，有效点约 88%。当前 demo 不自动开深度（没有 `--depth` 参数），深度经 `VisionEngine.process(frame, depth=...)` 与 `tools/phone_probe.py` 使用，`vision.depth.enabled` 尚未被 demo/runtime 消费。
+- 深度后端：`vision.depth.backend: openni2`（Astra Pro 老款 OpenNI 协议）；`vision.depth.openni2_dir: null` 时读 `OPENNI2_REDIST`；另有 `enabled/calib/color_hfov_deg/color_vfov_deg/min_points/max_range_cm` 等键（以 `config/settings.yaml` 为准）。实测 640×480@30 1mm，有效点约 88%。demo 默认按 `vision.depth.enabled` 开深度（`--no-depth` 关、`--dll-dir/--calib` 覆盖路径、`--depth` 强制开）；彩色检测框按视场角近似映射到深度框（未做 D2C），再按 `Calib` 输出桌面系坐标；`tools/calib_T.py` 用 A4 纸生成 4×4 外参 `host/calib/latest_T.json`。
+Astra Pro 的现场验证结果、手机 ArUco 标定和重定位命令见 [S02 视觉常用操作](../docs/S02视觉常用操作.md)。
+
 - 相机：UVC 按 DirectShow 名字选（`camera.uvc_index: astra`，`--camera astra`），DSHOW 优先、冷启动改格式约 10s；MJPEG 640×480@30。
 - `--ai-state runs/ai_scene.json`：`scene_v1` 精简快照，默认每 2 秒覆盖写（`--ai-jsonl` 追加一行/次，`--ai-every` 可调）；字段 `v/ts/updated/frame/person/objects/count/truncated/skeleton_order/note`，`person` 含 17 点 `skeleton` 与 `posture`，不取代 `state.json`。
 - A4 纸面坐标（`vision/paper.py`）：先 `python tools/paper_calib.py --camera astra` 拍一张、依次点 4 个纸角 P0→P1→P2→P3 保存到 `host/calib/paper_a4.json`（P0→P1 是长边 = x 正方向，P0→P3 是短边 = y 正方向，原点 = 纸中心，单位 cm）；然后 `python tools/paper_phone.py --camera astra --target 手机`，每 0.5s 原子覆盖写 `host/runs/paper_phone.json`（`--out` 可改）和标注图 `host/runs/paper_phone.png`。JSON 含 `paper`（尺寸/原点/轴）、`detections[]`（每个检测物在纸面的 `x/y`、`in_paper`、`footprint_cm`）与 `phone`（手机相对纸的 `x/y/distance_cm`）；框中心经单应变换投到纸面，要求纸平放、相机和纸不移动。
+- 无标记自定位（`vision/relocalize.py`，第四周 S1）：灯座被毛绒罩住无法贴标定板时，把整个桌面场景当参照。先确保 `host/calib/latest_T.json` 有效（`tools/calib_T.py` 生成），再 `python tools/map_capture.py --name desk1` 开窗口采集多帧 RGB-D（画面变化且间隔≥1s 自动抓帧、空格手动抓帧、A 开关自动、Q/B 结束并建图；`--no-window --duration --max-frames` 无头；`--build-only` 用已有帧重建），地图存 `host/maps/<name>/`（`frames/`、`capture.json`、`map.npz`、`map_meta.json`，`maps/latest.json` 指向最新）。摄像头被挪动后 `python tools/map_relocalize.py` 用 ORB 匹配 + 深度 3D 点 + `solvePnPRansac` 求新的 T，重投影中位 ≤8px 才写回 `host/calib/latest_T.json`（旧文件 `.bak`；`--dry-run` 只看结果），失败会打印原因且不覆盖原标定；环境变动大就重新采集地图。
 - `YoloDetector` / `YoloPose` 首次运行会下载 `yolo11n.pt` / `yolo11n-pose.pt`，模型文件也可预先放入 `host/`；当前检测类别是 COCO 80（38 个中文名），非 COCO 桌面物品需要自训后再替换 `vision.detector`。
 
 ## 7. 面板、3D 调试器与工具
@@ -291,11 +294,11 @@ python tools/tool_bench.py --json runs/bench.json
 
 ```bash
 pip install -r requirements.txt
-python -X utf8 -m unittest discover -s tests       # 283 条
+python -X utf8 -m unittest discover -s tests
 python -m unittest tests.test_cloud_api -v         # 云端 HTTP/WS mock
 ```
 
-测试覆盖：配置、上下文、工具契约、云端 HTTP/WS、链路协议/重连、串口传输、语音 pipeline、语音播报、`voice_demo`、离线口令、视觉基础/跟踪/姿态/深度/标定/scene_v1、面板、3D 调试器。全部测试不需要硬件、密钥或外网。
+测试覆盖：配置、上下文、工具契约、云端 HTTP/WS、链路协议/重连、串口传输、语音 pipeline、语音播报、`voice_demo`、离线口令、视觉基础/跟踪/姿态/深度/标定/无标记重定位/scene_v1、面板、3D 调试器。全部测试不需要硬件、密钥或外网。
 
 ## 10. 当前限制
 

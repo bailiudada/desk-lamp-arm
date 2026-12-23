@@ -21,7 +21,9 @@
          "frame": "desk", "unit": "cm",     # 坐标系/单位：见 docs/坐标系规范.md
          "x": 21.4, "y": 7.8, "z": 7.2,     # 桌面坐标 cm（无效时三者都是 null）
          "n_points": 128, "valid": true, "reason": null,
-         "mode": "depth"}                    # depth | approx
+         "mode": "depth",                    # depth | approx
+         # 仅 depth+valid 且开启稳定化时有：1.5s 滑窗中位数 + 稳定判定
+         "n_samples": 30, "std_cm": 0.6, "stable": true}
       ],
       "pose": {
         "present": true, "box": [...], "conf": 0.93,
@@ -51,6 +53,7 @@ from typing import Any
 from ..config import settings
 from .base import Detection, HunchMonitor, detections_to_ctx, pixel_to_desk
 from .posture import estimate as estimate_posture
+from .stabilize import CoordinateStabilizer
 from .track import BoxTracker
 from .yolo import YoloDetector, YoloPose
 
@@ -114,8 +117,23 @@ class VisionEngine:
         self.min_points = int(d.get("min_points", 30))
         self.max_mm = float(d.get("max_range_cm", 120.0)) * 10.0
         self.calib_file = d.get("calib") or ""
+        # 彩色/深度未做 D2C：彩色框先按视场角近似换算到深度像素再量。都可由配置覆盖。
+        self.color_hfov = float(d.get("color_hfov_deg", 80.9))
+        self.color_vfov = float(d.get("color_vfov_deg", 51.7))
+        # latest_T.json 里若带 A4 自标定的彩色内参 {fx,fy,cx,cy}，优先用它做彩→深框对齐
+        self.color_intrinsics = None
         self._calib = None
         self._calib_loaded = False
+
+        # 坐标时间稳定化：同一跟踪 id 的滑窗中位数 + 波动判定（灯座照准只认 stable）
+        st = v.get("stabilize", {}) or {}
+        self.stabilizer = (
+            CoordinateStabilizer(
+                window_s=float(st.get("window_s", 1.5)),
+                min_samples=int(st.get("min_samples", 8)),
+                max_std_cm=float(st.get("max_std_cm", 2.0)),
+            ) if bool(st.get("enabled", True)) else None
+        )
 
     # ---------------- 单帧处理 ----------------
     def detect(self, frame) -> list[Detection]:
@@ -161,10 +179,11 @@ class VisionEngine:
             pose["alert"] = bool(alert)
 
         calib = self._calibration() if depth is not None else None
-        det_json = [self._det_to_json(d, i, depth, calib)
+        now_ts = time.time() if now is None else float(now)
+        det_json = [self._det_to_json(d, i, depth, calib, (w, h), now=now_ts)
                     for d, i in zip(dets, ids)]
         if depth is not None and calib is not None and pose:
-            self._pose_depth(pose, depth, calib)
+            self._pose_depth(pose, depth, calib, (w, h))
 
         return {
             "source": "vision",
@@ -185,9 +204,29 @@ class VisionEngine:
                 from .depth import Calib
                 for cand in self._calib_candidates():
                     if cand.is_file():
+                        self._load_calib_fov(cand)
                         self._calib = Calib.load(cand)
                         break
         return self._calib
+
+    def _load_calib_fov(self, path) -> None:
+        """latest_T.json 若带 A4 自标定的彩色内参/视场角，优先用它做彩→深框对齐。"""
+        try:
+            import json
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+            ci = data.get("color_intrinsics")
+            if isinstance(ci, dict):
+                fx, fy = float(ci["fx"]), float(ci["fy"])
+                cx, cy = float(ci["cx"]), float(ci["cy"])
+                if fx > 10 and fy > 10:
+                    self.color_intrinsics = {"fx": fx, "fy": fy, "cx": cx, "cy": cy}
+            fov = data.get("color_fov_deg")
+            if fov and len(fov) == 2:
+                hf, vf = float(fov[0]), float(fov[1])
+                if 10.0 < hf < 170.0 and 10.0 < vf < 170.0:
+                    self.color_hfov, self.color_vfov = hf, vf
+        except Exception:
+            pass
 
     def _calib_candidates(self) -> list[Path]:
         p = Path(self.calib_file)
@@ -195,7 +234,8 @@ class VisionEngine:
         return [p, here / p, Path.cwd() / p]
 
     def _det_to_json(self, d: Detection, det_id: int,
-                     depth: Any, calib: Any) -> dict:
+                     depth: Any, calib: Any, frame_size=None,
+                     now: float | None = None) -> dict:
         box = list(d.box) if d.box else None
         center = ([round((box[0] + box[2]) / 2.0, 1),
                    round((box[1] + box[3]) / 2.0, 1)] if box else None)
@@ -206,24 +246,46 @@ class VisionEngine:
             # 没深度：pixel_to_desk 近似，mode=approx；只够指个大概方向
             item.update(measurement_fields(d.x, d.y, 0.0, n_points=0,
                                            mode="approx"))
-        elif calib is None:
+            return item
+
+        # 彩色框 → 深度像素框（FOV 近似对齐；有 D2C 时把两视场设成一致即可退化为恒等）
+        from .depth import color_box_to_depth_box
+        fw, fh = frame_size or (depth.intr.width or 640, depth.intr.height or 480)
+        box_d = color_box_to_depth_box(box, int(fw), int(fh), depth.intr,
+                                       hfov_deg=self.color_hfov,
+                                       vfov_deg=self.color_vfov,
+                                       color_intrinsics=self.color_intrinsics)
+        if calib is None:
             from .depth import sample_depth
-            _, n = sample_depth(depth.depth_mm, box, max_mm=self.max_mm)
+            _, n = sample_depth(depth.depth_mm, box_d, max_mm=self.max_mm)
             item.update(measurement_fields(None, None, None, n_points=n,
                                            mode="depth", reason="no_calib"))
         else:
             m = calib.measure_box(
-                depth.depth_mm, box, intr=depth.intr,
+                depth.depth_mm, box_d, intr=depth.intr,
                 min_points=self.min_points, max_mm=self.max_mm)
             m.update({"frame": "desk", "unit": "cm", "mode": "depth"})
             item.update(m)
+            if self.stabilizer is not None and item.get("valid"):
+                st = self.stabilizer.update(
+                    det_id, item.get("x"), item.get("y"), item.get("z"),
+                    time.time() if now is None else float(now))
+                for k in ("x", "y", "z", "n_samples", "std_cm", "stable"):
+                    if k in st:
+                        item[k] = st[k]
         return item
 
-    def _pose_depth(self, pose: dict, depth: Any, calib: Any) -> None:
+    def _pose_depth(self, pose: dict, depth: Any, calib: Any,
+                    frame_size=None) -> None:
         u, v = self._pose_center(pose.get("landmarks") or [])
         if u is None:
             return
-        from .depth import sample_depth
+        from .depth import color_to_depth_point, sample_depth
+        fw, fh = frame_size or (depth.intr.width or 640, depth.intr.height or 480)
+        u, v = color_to_depth_point(u, v, int(fw), int(fh), depth.intr,
+                                    hfov_deg=self.color_hfov,
+                                    vfov_deg=self.color_vfov,
+                                    color_intrinsics=self.color_intrinsics)
         z_mm, _ = sample_depth(depth.depth_mm, (u - 12, v - 12, u + 12, v + 12),
                                max_mm=self.max_mm, step=2)
         if z_mm is None:

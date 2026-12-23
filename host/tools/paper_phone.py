@@ -72,10 +72,13 @@ def draw_overlay(image, calib: PaperCalibration, report: dict):
         cv2.circle(vis, (int(round(cu)), int(round(cv_))), 4, color, -1)
     ph = report.get("phone", {})
     if ph.get("present"):
-        text = f"phone: x={ph['x']:.1f} y={ph['y']:.1f} cm  in_paper={ph['in_paper']}"
+        cu, cv_ = ph["center_px"]
+        cv2.arrowedLine(vis, (int(round(ox)), int(round(oy))),
+                        (int(round(cu)), int(round(cv_))), (0, 0, 255), 2, tipLength=0.08)
+        text = f"phone: x={ph['x']:.1f} y={ph['y']:.1f} cm  dist={ph['distance_cm']:.1f} cm  in_paper={ph['in_paper']}"
     else:
         text = "phone: not found"
-    cv2.putText(vis, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 255, 0), 2)
+    cv2.putText(vis, text, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
     return vis
 
 
@@ -98,22 +101,14 @@ def main() -> int:
     ap.add_argument("--once", action="store_true", help="取一帧就退出")
     ap.add_argument("--duration", type=float, default=0.0, help="运行几秒后退出（0=一直跑）")
     ap.add_argument("--no-window", action="store_true", help="不弹窗口")
+    ap.add_argument("--auto-calib", action="store_true",
+                    help="启动时自动识别 A4 纸并重写标定（标定文件不存在时也会自动识别）")
     args = ap.parse_args()
 
     calib_path = Path(args.calib)
-    if not calib_path.exists():
-        print(f"[失败] 找不到纸面标定文件：{calib_path}")
-        print("先运行：python tools/paper_calib.py   （在画面里依次点 4 个纸角 P0→P1→P2→P3）")
-        return 2
-    calib = PaperCalibration.load(calib_path)
-
     out_path = Path(args.out)
     img_path = Path(args.image)
     jsonl_path = Path(args.jsonl) if args.jsonl else None
-    print(f"[paper] 标定：{calib_path}")
-    print(f"[paper] 输出 JSON：{out_path.resolve()}")
-    print(f"[paper] 标注图：{img_path.resolve()}")
-    print("[paper] 原点=纸中心，x=长边 P0→P1，y=短边 P0→P3，单位 cm；Ctrl+C 退出")
 
     src = UvcSource(args.camera, width=args.width, height=args.height, fps=30.0)
     src.open()
@@ -123,6 +118,36 @@ def main() -> int:
         if first is None:
             print(f"[失败] 相机 {args.camera!r} 取不到帧（被占用或驱动异常）")
             return 1
+        if args.auto_calib or not calib_path.exists():
+            from lamp_host.vision.paper_detect import detect_a4
+            corners = detect_a4(first.image, debug=True)
+            if corners is None:
+                if calib_path.exists() and args.auto_calib:
+                    print("[paper] 自动识别 A4 纸失败：先继续用已有标定（纸/相机挪过的话结果不准）")
+                    print("       窗口里按 a 可随时重试自动标定；或运行 tools/paper_calib.py 手动点 4 个角")
+                    calib = PaperCalibration.load(calib_path)
+                elif args.no_window or args.once:
+                    print("[失败] 自动识别 A4 纸失败：让整张白纸平放在画面里（四角都在画面内、不要被手机/手挡住）")
+                    print("       白纸放在白桌上、画面过曝时纸边几乎看不见，可垫深色板或运行 tools/paper_calib.py 手动点 4 个角")
+                    return 2
+                else:
+                    # 窗口模式：先把画面开出来，用户按 a 随时重试自动识别；标定成功前不出纸面坐标
+                    print("[paper] 自动识别 A4 纸失败：窗口已打开，把整张白纸摆正后按 a 重试（或退出后运行 tools/paper_calib.py 手动点角）")
+                    print("[paper] 提示：白纸放在白桌上、画面过曝时纸边几乎看不见，可垫深色板/本子再按 a")
+                    calib = None
+            else:
+                calib = PaperCalibration(corners)
+                try:
+                    calib.save(calib_path)
+                    print(f"[paper] 自动识别 A4 纸成功，已保存标定：{calib_path}")
+                except OSError as e:
+                    print(f"[paper] 警告：标定写盘失败（{e}），本次仅内存使用")
+        else:
+            calib = PaperCalibration.load(calib_path)
+            print(f"[paper] 使用已有标定：{calib_path}（加 --auto-calib 可重新自动识别）")
+        print(f"[paper] 输出 JSON：{out_path.resolve()}")
+        print(f"[paper] 标注图：{img_path.resolve()}")
+        print("[paper] 原点=纸中心，x=长边 P0→P1，y=短边 P0→P3，单位 cm；Ctrl+C 退出")
         model = args.model
         if model is None:
             cand = ROOT / "yolo11n.pt"
@@ -141,6 +166,40 @@ def main() -> int:
             image = fr.image
             h, w = image.shape[:2]
             detections = det.detect(image)
+            if calib is None:
+                # 未标定：只显示实时画面 + 检测框，按 a 自动识别纸
+                if not args.no_window:
+                    vis = image.copy()
+                    for d in detections:
+                        if not d.box:
+                            continue
+                        x1, y1, x2, y2 = d.box
+                        cv2.rectangle(vis, (x1, y1), (x2, y2), (0, 200, 255), 2)
+                        cv2.putText(vis, f"{d.name} {d.conf:.2f}", (x1, max(14, y1 - 6)),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 200, 255), 2)
+                    cv2.putText(vis, "NO CALIB: put A4 in view, press a=auto detect, q=quit",
+                                (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 255), 2)
+                    cv2.imshow("paper phone", vis)
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in (ord("q"), 27):
+                        break
+                    if key == ord("a"):
+                        from lamp_host.vision.paper_detect import detect_a4
+                        cs = detect_a4(image, debug=True)
+                        if cs is None:
+                            print("[paper] 自动识别失败：白纸四角要都在画面内、边界看得清再按 a")
+                        else:
+                            calib = PaperCalibration(cs)
+                            try:
+                                calib.save(calib_path)
+                                print(f"[paper] 自动标定成功，已保存：{calib_path}")
+                            except OSError as e:
+                                print(f"[paper] 自动标定成功（写盘失败：{e}）")
+                if args.once or (args.duration and time.time() - t0 >= args.duration):
+                    break
+                if args.no_window:
+                    break
+                continue
             items = [{"name": d.name, "conf": d.conf,
                       "box": list(d.box) if d.box else None} for d in detections]
             report = paper_report(items, calib, target=args.target,
@@ -169,6 +228,19 @@ def main() -> int:
                 key = cv2.waitKey(1) & 0xFF
                 if key in (ord("q"), 27):
                     break
+                if key == ord("a"):
+                    from lamp_host.vision.paper_detect import detect_a4
+                    cs = detect_a4(image, debug=True)
+                    if cs is None:
+                        print("[paper] 自动识别失败：让整张白纸平放在画面里、四角露出来再按 a")
+                    else:
+                        calib = PaperCalibration(cs)
+                        try:
+                            calib.save(calib_path)
+                            print(f"[paper] 自动标定成功，已保存：{calib_path}")
+                        except OSError as e:
+                            print(f"[paper] 自动标定成功（写盘失败：{e}）")
+                        last_report = None          # 下一帧用新标定重算
             if args.once:
                 break
             if args.duration and time.time() - t0 >= args.duration:

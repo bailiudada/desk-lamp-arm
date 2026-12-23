@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import unittest
@@ -19,10 +20,12 @@ from lamp_host.vision.base import (Detection, HunchMonitor, NullDetector,
 try:                                    # CI 不装 numpy，深度用例整体跳过
     import numpy as np
     from lamp_host.vision.depth import (Calib, DepthFrame, Intrinsics,
-                                        camera_point, sample_depth)
+                                        camera_point, color_box_to_depth_box,
+                                        color_to_depth_point, sample_depth)
 except ModuleNotFoundError:             # pragma: no cover
     np = None
     Calib = DepthFrame = Intrinsics = camera_point = sample_depth = None
+    color_to_depth_point = color_box_to_depth_box = None
 from lamp_host.vision.paper import (PAPER_CORNERS_CM, PaperCalibration,
                                     paper_report)
 from lamp_host.vision.posture import (estimate as posture_estimate,
@@ -531,6 +534,21 @@ class TestEngineDepth(unittest.TestCase):
         self.assertEqual((d["x"], d["y"], d["z"]), (21.4, 7.8, 0.0))
         self.assertEqual(d["n_points"], 0)
 
+    def test_depth_box_is_aligned_from_color_box(self):
+        # 深度只在"彩色框按视场角映射后"的位置有效；若引擎拿彩色框原样采样会 no_depth
+        from lamp_host.vision.depth import color_box_to_depth_box
+        db = color_box_to_depth_box((100, 100, 200, 200), 640, 480, _intr(),
+                                    hfov_deg=80.9, vfov_deg=51.7)
+        z = np.zeros((480, 640), dtype=np.uint16)
+        z[max(0, db[1]):db[3], max(0, db[0]):db[2]] = 1000
+        p = self._engine(Calib(_scale_T(), 12.0)).process(
+            self._Frame(), now=0.0, depth=DepthFrame(z, _intr()))
+        d = p["detections"][0]
+        self.assertTrue(d["valid"])
+        self.assertEqual(d["mode"], "depth")
+        self.assertAlmostEqual(d["z"], 88.0, places=1)
+        self.assertEqual(d["box"], [100, 100, 200, 200])     # 输出的仍是彩色像素框
+
 
 class TestOpenNIBackend(unittest.TestCase):
     def test_missing_dll_raises_actionable_error(self):
@@ -735,6 +753,367 @@ class TestPaperFrame(unittest.TestCase):
         # 目标不在画面里
         r = paper_report([], c, target="手机", ts=3.0)
         self.assertFalse(r["phone"]["present"])
+
+
+class TestPaperDetectOrder(unittest.TestCase):
+    """paper_detect 的纯 Python 部分（CI 没有 cv2/numpy 也能跑）。"""
+
+    def test_order_paper_corners_landscape(self):
+        from lamp_host.vision.paper_detect import order_paper_corners
+        pts = [(300, 200), (300, 100), (150, 100), (150, 200)]
+        p = order_paper_corners(pts)
+        self.assertEqual(p[0], (150.0, 100.0))   # P0 = 左上
+        self.assertEqual(p[1], (300.0, 100.0))   # P0→P1 = 长边（x+，朝右）
+        self.assertEqual(p[2], (300.0, 200.0))
+        self.assertEqual(p[3], (150.0, 200.0))
+
+    def test_order_paper_corners_vertical_long_edge_points_up(self):
+        from lamp_host.vision.paper_detect import order_paper_corners
+        pts = [(200, 250), (100, 250), (100, 100), (200, 100)]
+        p = order_paper_corners(pts)
+        du, dv = p[1][0] - p[0][0], p[1][1] - p[0][1]
+        self.assertAlmostEqual(du, 0.0, places=6)
+        self.assertLess(dv, 0.0)                 # 长边朝画面上方
+        # P0→P3 是短边，与长边垂直
+        dot = (p[1][0] - p[0][0]) * (p[3][0] - p[0][0]) + (p[1][1] - p[0][1]) * (p[3][1] - p[0][1])
+        self.assertAlmostEqual(dot, 0.0, places=6)
+
+    def test_order_paper_corners_requires_four_points(self):
+        from lamp_host.vision.paper_detect import order_paper_corners
+        with self.assertRaises(ValueError):
+            order_paper_corners([(0, 0), (1, 1), (2, 2)])
+
+    def test_median_corners_aligned_and_jitter_reduced(self):
+        from lamp_host.vision.paper_detect import median_corners
+        a = [(0.0, 0.0), (300.0, 0.0), (300.0, 210.0), (0.0, 210.0)]
+        b = [(2.0, 1.0), (302.0, 1.0), (302.0, 211.0), (2.0, 211.0)]
+        c = [(1.0, 0.0), (301.0, 0.0), (301.0, 210.0), (1.0, 210.0)]
+        c_rot = c[1:] + c[:1]          # 循环移位的同一组点也要对齐
+        out = median_corners([a, b, c_rot])
+        self.assertEqual(out, [(1.0, 0.0), (301.0, 0.0), (301.0, 210.0), (1.0, 210.0)])
+        self.assertIsNone(median_corners([]))
+        self.assertIsNone(median_corners(None))
+
+    def test_detect_a4_import_without_numpy(self):
+        # 模块本身不导入 cv2/numpy；缺依赖时 detect_a4 才报错
+        import lamp_host.vision.paper_detect as pd
+        self.assertEqual(pd.A4_LONG_CM, 29.7)
+        self.assertEqual(pd.A4_SHORT_CM, 21.0)
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestColorDepthAlign(unittest.TestCase):
+    """彩色(80.9°×51.7°) → 深度(58.6°×45.9°) 的视场角近似映射。"""
+
+    def _depth_intr(self):
+        return Intrinsics(570.34, 570.34, 320.0, 240.0, 640, 480)
+
+    def test_center_maps_to_depth_principal_point(self):
+        u, v = color_to_depth_point(320.0, 240.0, 640, 480, self._depth_intr())
+        self.assertAlmostEqual(u, 320.0, places=3)
+        self.assertAlmostEqual(v, 240.0, places=3)
+
+    def test_wide_color_corner_falls_outside_depth_frame(self):
+        # 彩色视场角比深度大：彩色四角映射后落在深度画面之外（没做 D2C 的代价）
+        u, v = color_to_depth_point(0.0, 0.0, 640, 480, self._depth_intr())
+        self.assertLess(u, 0.0)
+        self.assertLess(v, 0.0)
+        u2, v2 = color_to_depth_point(640.0, 480.0, 640, 480, self._depth_intr())
+        self.assertGreater(u2, 640.0)
+        self.assertGreater(v2, 480.0)
+
+    def test_identity_when_fov_matches_depth(self):
+        intr = self._depth_intr()
+        hfov = 2.0 * math.degrees(math.atan(intr.cx / intr.fx))
+        vfov = 2.0 * math.degrees(math.atan(intr.cy / intr.fy))
+        for u, v in ((100.0, 80.0), (320.0, 240.0), (500.0, 400.0)):
+            u2, v2 = color_to_depth_point(u, v, 640, 480, intr,
+                                          hfov_deg=hfov, vfov_deg=vfov)
+            self.assertAlmostEqual(u2, u, places=6)
+            self.assertAlmostEqual(v2, v, places=6)
+
+    def test_box_maps_inside_and_returns_ints(self):
+        b = color_box_to_depth_box((160, 120, 480, 360), 640, 480, self._depth_intr())
+        self.assertIsInstance(b[0], int)
+        self.assertLessEqual(b[0], b[2])
+        self.assertLessEqual(b[1], b[3])
+        self.assertLess(b[0], 160)       # 彩色框在更广的视场里 → 映射后更靠内
+        self.assertGreater(b[2], 480)
+
+
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestCalibrateFromPaper(unittest.TestCase):
+    """A4 纸辅助标定：合成深度平面 z=1000mm，彩色/深度同视场（像素 1:1）。"""
+
+    def _frame(self, z_mm=1000):
+        return DepthFrame(np.full((480, 640), z_mm, dtype=np.uint16), _intr())
+
+    def _fov(self):
+        intr = _intr()
+        return (2.0 * math.degrees(math.atan(intr.cx / intr.fx)),
+                2.0 * math.degrees(math.atan(intr.cy / intr.fy)))
+
+    def _corners(self):
+        # 距 1m、fx=600 时，A4 半宽 14.85cm/0.1→148.5mm→89.1px，半高 10.5cm→63px
+        return [(320.0 - 89.1, 240.0 - 63.0), (320.0 + 89.1, 240.0 - 63.0),
+                (320.0 + 89.1, 240.0 + 63.0), (320.0 - 89.1, 240.0 + 63.0)]
+
+    def test_paper_corners_in_desk_axis_and_yaw(self):
+        from lamp_host.vision.calibrate import paper_corners_in_desk
+        pts = paper_corners_in_desk((0.0, 0.0), 0.0)
+        self.assertEqual([(round(x, 2), round(y, 2), round(z, 2)) for x, y, z in pts],
+                         [(-14.85, -10.5, 12.0), (14.85, -10.5, 12.0),
+                          (14.85, 10.5, 12.0), (-14.85, 10.5, 12.0)])
+        rot = paper_corners_in_desk((10.0, -5.0), 90.0)
+        self.assertAlmostEqual(rot[1][0], 10.0 + 10.5, places=6)   # y=-10.5 → +10.5
+        self.assertAlmostEqual(rot[1][1], -5.0 + 14.85, places=6)  # x=14.85 → +14.85
+
+    def test_fit_plane_rejects_outlier(self):
+        from lamp_host.vision.calibrate import fit_plane
+        pts = [(float(i * 5), float(j * 5), 1000.0)
+               for i in range(20) for j in range(20)]
+        pts.append((0.0, 0.0, 1300.0))          # 离群点
+        n, d, keep, rms = fit_plane(pts, tol_mm=15.0)
+        self.assertEqual(int(keep.sum()), 400)
+        self.assertEqual(len(pts), 401)
+        self.assertAlmostEqual(abs(n[2]), 1.0, places=6)
+        self.assertAlmostEqual(rms, 0.0, places=6)
+        self.assertAlmostEqual(d, -1000.0 * n[2], places=3)
+
+    def test_calibrate_from_paper_recovers_desk_points(self):
+        from lamp_host.vision.calibrate import calibrate_from_paper
+        hfov, vfov = self._fov()
+        calib, info = calibrate_from_paper(
+            self._corners(), (640, 480), self._frame(),
+            hfov_deg=hfov, vfov_deg=vfov)
+        self.assertLess(calib.residual_mm["mean"], 10.0)
+        self.assertLess(calib.residual_mm["max"], 15.0)
+        # 相机在纸上方、+z 向上 → 纸面 y 相对 P0→P3（朝相机）自动翻转
+        self.assertTrue(info["paper_axis_flipped"])
+        for i, (u, v) in enumerate(self._corners()):
+            ex, ey = PAPER_CORNERS_CM[i]
+            out = calib.to_desk(u, v, 1000, _intr())
+            self.assertAlmostEqual(out[0], ex, delta=0.1)
+            self.assertAlmostEqual(out[1], -ey, delta=0.1)   # y 翻转保 z 向上
+            self.assertAlmostEqual(out[2], 0.0, delta=0.1)   # 桌面系 z=0
+        # 桌上方的点（更靠近相机，depth 900mm）应得到正 z（向上）
+        up = calib.to_desk(320.0, 240.0, 900, _intr())
+        self.assertAlmostEqual(up[2], 10.0, delta=0.2)
+        self.assertEqual(info["corners_color_px"][0], [230.9, 177.0])
+        self.assertAlmostEqual(info["plane_rms_mm"], 0.0, places=3)
+        self.assertGreater(info["valid_points"], 1000)
+        self.assertEqual(info["inlier_points"], info["valid_points"])
+
+    def test_calibrate_with_offset_and_yaw(self):
+        from lamp_host.vision.calibrate import calibrate_from_paper
+        hfov, vfov = self._fov()
+        calib, info = calibrate_from_paper(
+            self._corners(), (640, 480), self._frame(),
+            origin_xy=(10.0, 5.0), yaw_deg=90.0, hfov_deg=hfov, vfov_deg=vfov)
+        self.assertEqual(info["paper_origin_cm"], [10.0, 5.0])
+        self.assertEqual(info["paper_yaw_deg"], 90.0)
+        self.assertTrue(info["paper_axis_flipped"])
+        # P1 局部 (x=+14.85, y=+10.5)（y 翻转后）绕 +z 转 90°：→ (10-10.5, 5+14.85)
+        out = calib.to_desk(320.0 + 89.1, 240.0 - 63.0, 1000, _intr())
+        self.assertAlmostEqual(out[0], -0.5, delta=0.1)
+        self.assertAlmostEqual(out[1], 19.85, delta=0.1)
+        self.assertAlmostEqual(out[2], 0.0, delta=0.1)
+
+    def test_paper_corners_in_desk_flip_y(self):
+        from lamp_host.vision.calibrate import paper_corners_in_desk
+        pts = paper_corners_in_desk((0.0, 0.0), 0.0, flip_y=True)
+        self.assertEqual([(round(x, 2), round(y, 2), round(z, 2)) for x, y, z in pts],
+                         [(-14.85, 10.5, 12.0), (14.85, 10.5, 12.0),
+                          (14.85, -10.5, 12.0), (-14.85, -10.5, 12.0)])
+
+    def test_calibrate_rejects_no_valid_depth(self):
+        from lamp_host.vision.calibrate import calibrate_from_paper
+        hfov, vfov = self._fov()
+        with self.assertRaises(ValueError):
+            calibrate_from_paper(self._corners(), (640, 480), self._frame(0),
+                                 hfov_deg=hfov, vfov_deg=vfov)
+
+class TestFitColorIntrinsics(unittest.TestCase):
+    """彩色没有 D2C：A4 自标定彩色内参（fx=fy 方形像素 + 主点 cx/cy，Astra Pro 实测主点右偏）。"""
+
+    def _scene(self, f_c=500.0, cx_c=365.0, cy_c=230.0):
+        """合成：纸面倾斜放在 1m 处；深度相机看斜平面；彩色为针孔 (f_c, cx_c, cy_c)。"""
+        intr = _intr()
+        th_x, th_y = math.radians(8.0), math.radians(6.0)
+        cx_, sx_ = math.cos(th_x), math.sin(th_x)
+        cy_, sy_ = math.cos(th_y), math.sin(th_y)
+        Rx = np.array([[1, 0, 0], [0, cx_, -sx_], [0, sx_, cx_]])
+        Ry = np.array([[cy_, 0, sy_], [0, 1, 0], [-sy_, 0, cy_]])
+        R = Rx @ Ry
+        T = np.array([0.0, 0.0, 1000.0])
+        q = np.array([(-148.5, -105.0, 0.0), (148.5, -105.0, 0.0),
+                      (148.5, 105.0, 0.0), (-148.5, 105.0, 0.0)])
+        P = (R @ q.T).T + T
+        n = R[:, 2]
+        d = -float(n @ T)
+        vs, us = np.mgrid[0:480, 0:640]
+        dirs = np.stack([(us - intr.cx) / intr.fx, (vs - intr.cy) / intr.fy,
+                         np.ones_like(us, dtype=np.float64)], axis=-1)
+        denom = dirs @ n
+        lam = np.where(np.abs(denom) > 1e-9, -d / denom, 0.0)
+        depth = np.clip(np.where(lam > 0, lam, 0), 0, 65535).astype(np.uint16)
+        frame = DepthFrame(depth, intr)
+        color = [(cx_c + f_c * X / Z, cy_c + f_c * Y / Z) for X, Y, Z in P]
+        return frame, color
+
+    def test_fit_recovers_square_pinhole_and_orders_corners(self):
+        from lamp_host.vision.calibrate import fit_color_intrinsics
+        frame, color = self._scene()
+        scrambled = [color[2], color[3], color[0], color[1]]   # 循环移位（仍是绕纸一圈）
+        out = fit_color_intrinsics(scrambled, (640, 480), frame)
+        self.assertAlmostEqual(out["fx"], 500.0, delta=1.0)
+        self.assertAlmostEqual(out["fy"], 500.0, delta=1.0)
+        self.assertAlmostEqual(out["cx"], 365.0, delta=1.5)
+        self.assertAlmostEqual(out["cy"], 230.0, delta=1.5)
+        self.assertLess(out["rms_mm"], 1.0)
+        cam = out["corners_cam_mm"]
+        dist = [math.sqrt(sum(c * c for c in p[:3])) for p in cam]
+        self.assertEqual(max(range(4), key=lambda i: dist[i]), 0)   # P0 最远
+        self.assertEqual(min(range(4), key=lambda i: dist[i]), 2)   # P2 最近
+        e01 = math.dist(cam[0], cam[1])
+        e03 = math.dist(cam[0], cam[3])
+        self.assertAlmostEqual(e01, 297.0, delta=2.0)               # P0→P1 长边
+        self.assertAlmostEqual(e03, 210.0, delta=2.0)               # P0→P3 短边
+
+    def test_calibrate_with_fit_fov_recovers_transform(self):
+        from lamp_host.vision.calibrate import calibrate_from_paper
+        frame, color = self._scene()
+        # 不给 fit_fov：默认 80.9°/51.7° 中心近似与真实 (500,365,230) 不符 → 残差超标
+        with self.assertRaises(ValueError):
+            calibrate_from_paper(color, (640, 480), frame)
+        calib, info = calibrate_from_paper(color, (640, 480), frame, fit_fov=True)
+        self.assertLess(calib.residual_mm["mean"], 10.0)
+        self.assertLess(calib.residual_mm["max"], 15.0)
+        ci = info["color_intrinsics"]
+        self.assertAlmostEqual(ci["fx"], 500.0, delta=1.0)
+        self.assertAlmostEqual(ci["cx"], 365.0, delta=1.5)
+        self.assertEqual(len(info["color_fov_deg"]), 2)
+        # 该合成里角点顺序（P0 远、P2 近、x/y 都朝相机）已使 x×y 朝上 → 无需翻转
+        self.assertFalse(info["paper_axis_flipped"])
+        idx = {tuple(p): i for i, p in enumerate(info["corners_cam_mm"])}
+        for cam in info["corners_cam_mm"]:
+            i = idx[tuple(cam)]
+            out = (calib.matrix @ np.array([cam[0], cam[1], cam[2], 1.0]))[:3]
+            self.assertAlmostEqual(out[0], PAPER_CORNERS_CM[i][0], delta=0.15)
+            self.assertAlmostEqual(out[1], PAPER_CORNERS_CM[i][1], delta=0.15)
+            self.assertAlmostEqual(out[2], 12.0, delta=0.15)
+        # 朝相机方向的点（沿纸面法向往相机移 100mm = 升高 10cm）→ 世界 z 应升到 22
+        cc = np.array(info["corners_cam_mm"], dtype=np.float64)
+        n = np.cross(cc[1] - cc[0], cc[3] - cc[0])
+        n = n / np.linalg.norm(n)
+        if float(n @ (-cc.mean(axis=0))) < 0:
+            n = -n
+        up = (calib.matrix @ np.array([*(cc[0] + 100.0 * n), 1.0]))[:3]
+        self.assertAlmostEqual(up[2], 22.0, delta=0.3)
+
+
+class TestCoordinateStabilizer(unittest.TestCase):
+    """坐标时间稳定化：滑窗中位数 + 波动判定（纯 Python，CI 不依赖 numpy）。"""
+
+    def test_median_and_stable(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer(window_s=1.0, min_samples=3, max_std_cm=1.0)
+        out = None
+        for i in range(4):
+            out = s.update(7, 10.0 + (i % 2) * 0.4, 5.0, 2.0, now=0.1 * i)
+        self.assertEqual(out["x"], 10.2)          # 10.0/10.4/10.0/10.4 中位数
+        self.assertEqual(out["n_samples"], 4)
+        self.assertTrue(out["stable"])
+        self.assertLessEqual(out["std_cm"], 1.0)
+
+    def test_unstable_on_jitter(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer(window_s=1.0, min_samples=3, max_std_cm=1.0)
+        for i, x in enumerate((10.0, 14.0, 18.0, 22.0)):
+            out = s.update(1, x, 0.0, 0.0, now=0.1 * i)
+        self.assertFalse(out["stable"])
+        self.assertGreater(out["std_cm"], 1.0)
+
+    def test_window_prunes_old_samples(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer(window_s=0.5, min_samples=2, max_std_cm=5.0)
+        s.update(1, 1.0, 0.0, 0.0, now=0.0)
+        s.update(1, 2.0, 0.0, 0.0, now=0.2)
+        out = s.update(1, 9.0, 0.0, 0.0, now=1.0)  # 旧样本全部过期
+        self.assertEqual(out["n_samples"], 1)
+        self.assertEqual(out["x"], 9.0)
+        self.assertFalse(out["stable"])
+
+    def test_none_is_not_stable(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer()
+        self.assertEqual(s.update(1, None, 0.0, 0.0, 0.0), {"stable": False})
+
+    def test_engine_applies_stabilizer(self):
+        if np is None:
+            self.skipTest("需要 numpy")
+        from lamp_host.vision.engine import VisionEngine
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+
+        class _Det:
+            def detect(self, frame):
+                return [Detection("杯子", 0.9, box=(100, 100, 200, 200), x=21.4, y=7.8)]
+
+            def close(self):
+                pass
+
+        class _Pose:
+            def estimate(self, frame):
+                return None
+
+            def close(self):
+                pass
+
+        eng = VisionEngine({}, detector=_Det(), pose=_Pose())
+        eng.stabilizer = CoordinateStabilizer(window_s=1.5, min_samples=3, max_std_cm=2.0)
+        eng._calib = Calib(_scale_T(), 12.0)
+        eng._calib_loaded = True
+        depth = DepthFrame(np.full((480, 640), 1000, dtype=np.uint16), _intr())
+        outs = []
+        for i in range(4):
+            p = eng.process(type("F", (), {"shape": (480, 640, 3)})(),
+                            now=0.1 * i, depth=depth)
+            outs.append(p["detections"][0])
+        self.assertEqual(outs[0]["n_samples"], 1)
+        self.assertFalse(outs[0]["stable"])
+        self.assertEqual(outs[-1]["n_samples"], 4)
+        self.assertTrue(outs[-1]["stable"])
+        self.assertIn("std_cm", outs[-1])
+
+
+class TestRelocalizeMath(unittest.TestCase):
+    """方案1（无标记建图/重定位）里不依赖 cv2 的数学部分。"""
+
+    def test_color_intrinsics_from_fov(self):
+        from lamp_host.vision.relocalize import color_intrinsics
+        fx, fy, cx, cy = color_intrinsics(640, 480, 80.9, 51.7)
+        self.assertAlmostEqual(
+            fx, 320.0 / math.tan(math.radians(80.9) / 2.0), places=6)
+        self.assertAlmostEqual(
+            fy, 240.0 / math.tan(math.radians(51.7) / 2.0), places=6)
+        self.assertEqual((cx, cy), (320.0, 240.0))
+
+    def test_T_from_pnp_roundtrip(self):
+        if np is None:
+            self.skipTest("需要 numpy")
+        from lamp_host.vision.relocalize import T_from_pnp
+        ang = math.radians(30.0)
+        R = np.array([[math.cos(ang), 0.0, math.sin(ang)],
+                      [0.0, 1.0, 0.0],
+                      [-math.sin(ang), 0.0, math.cos(ang)]])
+        t_cm = np.array([50.0, -20.0, 900.0])
+        T = T_from_pnp(R, t_cm)
+        for p in (np.array([10.0, 20.0, -5.0]),
+                  np.array([-40.0, 5.0, 3.0])):
+            cam_mm = (R @ p + t_cm) * 10.0      # pnP 给「桌点→相机 cm」
+            out = (T @ np.append(cam_mm, 1.0))[:3]
+            for got, want in zip(out, p):
+                self.assertAlmostEqual(got, want, places=6)
 
 
 if __name__ == "__main__":
