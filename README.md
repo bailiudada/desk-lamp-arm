@@ -93,7 +93,7 @@
 │   │   ├── tool_bench.py          LLM 工具调用基准
 │   │   └── tool_cases.yaml        基准用例
 │   ├── docs/02-接口契约.md        模块接口与协议契约
-│   └── tests/                     283 条单元测试
+│   └── tests/                    单元测试
 ├── tools/
 │   ├── build_firmware.ps1         主控固件同步到纯英文路径后编译/烧录
 │   ├── camera/                    旧网络摄像头历史存档
@@ -306,7 +306,7 @@ flowchart LR
 cd host
 pip install -r requirements.txt
 
-python -m unittest discover -s tests          # 283 条，应全绿
+python -m unittest discover -s tests          # 应全绿
 python -m lamp_host.runtime --say "亮一点" --offline --dump
 python -X utf8 -m lamp_host.voice_demo --speaker-test
 python -X utf8 -m lamp_host.voice_demo --arm-port COM10 --offline --say "把灯开到百分之三十"
@@ -358,12 +358,12 @@ arduino-cli upload -p COM12 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
 
 | 项目 | 状态 |
 |---|---|
-| 上位机测试 | 283 条全部通过（无硬件、无 key、无外网） |
+| 上位机测试 | 全部通过（无硬件、无 key、无外网） |
 | 主控固件 | `pio test -e native` 30/30；`esp32dev` 编译成功 |
 | 灯板固件 | Arduino 编译成功（Flash ~20%） |
 | 语音链路软件 | 在线识别/本地口令/播报/控灯/查坐标/照射流程已实现并有单测与模拟主控验证 |
 | 离线语音识别 | 代码与测试保留，但模型未随仓库提供；放入 `host/models/...` 并安装 `sherpa-onnx` 后可用 |
-| 深度视觉 | 深度已接通（OpenNI2，Astra Pro 640×480@30，实测有效点约 88%），`detections[]` 输出 `frame/unit/x/y/z/n_points/valid/reason/mode`；4×4 外参 T 标定、RGB-D 对齐与 runtime 挂载待完成，未标定前 `mode=approx` 仅可查询 |
+| 深度视觉 | Astra Pro 真机已跑通手机 ArUco 标定、YOLO11 识别、OpenNI2 深度与桌面系 3D 坐标输出。固定机位建图和小幅挪动后的无标记重定位已完成现场试算，坐标一致性和照准待联调。见 [S02 视觉常用操作](docs/S02视觉常用操作.md)。 |
 | 主线语音 | `runtime.py` 已换成与 `voice_demo` 同一套百炼流式管线：Paraformer 实时听写 + CosyVoice v3-flash（超时降级 Windows 本地中文语音），读 `DASHSCOPE_API_KEY` 或 DPAPI 加密的 `dashscope.key`；不再依赖 `voice.appkey`/NLS |
 | 灯光回执 | 主控串口 `OK light` 仅表示已发帧，灯板无回执 |
 | 真机标定 | L4 默认 17.70 cm 仍为夹爪尖端值；灯罩装好后需 `cfg l4` 实测并重标 |

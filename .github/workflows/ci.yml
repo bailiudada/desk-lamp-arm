@@ -1,4 +1,4 @@
-﻿name: CI
+name: CI
 
 on:
   push:
@@ -20,12 +20,10 @@ jobs:
         with:
           python-version: "3.11"
 
-      # 只装纯 Python 的小包：opencv/numpy/sounddevice 在代码里都是惰性导入，
-      # 单测不需要，装了反而慢三分钟。pyserial / websocket-client 是 USB 演示
-      # 和 Paraformer 的正式依赖，测试会真的 import，必须装。
-      # 面板的 38 条在下面的 panel job 里单独装依赖跑；这里缺依赖时会 skip。
+      # Install NumPy and headless OpenCV for calibration and mapping tests.
+      # The panel job installs the additional web dependencies.
       - name: 安装测试依赖
-        run: pip install pyyaml pyserial "websocket-client<2"
+        run: pip install pyyaml pyserial "websocket-client<2" numpy opencv-python-headless
 
       - name: 跑单测
         run: python -m unittest discover -s tests -v

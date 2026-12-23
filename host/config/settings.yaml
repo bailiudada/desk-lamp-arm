@@ -13,6 +13,17 @@ world:
   # 改了它，所有 z 一起平移，不需要动 safety.pose_bounds（那一块也是桌面系表达）。
   desk_height_cm: 12.0
 
+calibration:
+  # ---- A4 纸标定（做法 A）：纸与灯座同桌面、同朝向，只有 xy 平移，改这里不用动代码 ----
+  # 纸张坐标系（右手系，z 向上）：原点=纸中心，+x=长边指向相机侧，
+  # +y 由右手定则 y=z×x 决定（标定时自动翻转成让 z 朝上的方向，不要求短边朝相机），cm。
+  # 灯座桌面系 D：原点=底座旋转轴∩桌面，+x 前 / +y 左 / +z 上，cm。
+  # paper_offset_cm = 纸中心在灯座桌面系里的 [x, y]（cm）；
+  # [0.0, 0.0] 表示纸中心与灯座轴在桌面上的投影重合 → 纸张坐标系=灯座桌面系（测试用）。
+  # 改完重跑 tools/calib_T.py 即生效；装配后量一次偏移填进来即可。
+  paper_offset_cm: [0.0, 0.0]
+  paper_yaw_deg: 0.0
+
 device:
   # ESP32 在实验室路由上的地址。首次用串口 `wifi 玖号公寓 <WiFi密码>` 配好，
   # 之后它每次上电自动连上并拿到 DHCP 地址。固件加 mDNS 后可改成 lamp.local
@@ -131,15 +142,25 @@ vision:
   hunch_cooldown_s: 30.0        # 提醒后多久不再重复
   track_iou: 0.3                # 物品 id 跟踪的 IoU 匹配阈值
 
+  # ---- 坐标时间稳定化（给灯座用）：同一跟踪 id 的滑窗中位数 + 波动判定 ----
+  # 单帧深度坐标会抖 ±几 cm；建议灯座照准只认 valid=true 且 stable=true 的坐标。
+  stabilize:
+    enabled: true
+    window_s: 1.5               # 时间窗（秒）：窗口内样本取中位数
+    min_samples: 8              # 至少这么多帧才判稳定（30fps 约 0.27s）
+    max_std_cm: 2.0             # 三轴标准差最大值 <= 此值才判稳定（cm）
+
   # ---- 深度相机（S05 接入 / S07 标定，见 docs/坐标系规范.md）----
   # 没有这一路时 vision 走 pixel_to_desk 兜底，坐标只够"大概指个方向"，
   # payload 里 mode=approx。深度接上后 mode=depth，坐标才可用于照准。
   depth:
-    enabled: false
+    enabled: true               # 现用 Astra Pro 已接深度；没插/没装 OpenNI 时 demo 自动退回 approx
     backend: openni2            # openni2 = Astra Pro 老款（OpenNI 协议）；orbbec_sdk = pyorbbecsdk2 新设备
     openni2_dir: null           # null = 读 OPENNI2_REDIST；否则填 …\OpenNI2\Redist
     serial: ""                  # ASTRA PRO 序列号，多台相机时锁定同一台
-    calib: "calib/latest_T.json"  # 4×4 外参产物，相机一移动就重标
+    calib: "calib/latest_T.json"  # 4×4 外参产物（tools/calib_T.py 生成），相机一移动就重标
+    color_hfov_deg: 80.9        # 彩色视场角（无 D2C，彩色框→深度框按视场角近似）
+    color_vfov_deg: 51.7
     min_points: 30              # 框内有效点少于此值判 sparse，坐标返回 null
     max_range_cm: 120           # 超过此距离的点按噪点丢弃
 
