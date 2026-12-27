@@ -1,0 +1,63 @@
+{
+  "version": 2,
+  "name": "开心1",
+  "label": "开心1",
+  "loop": false,
+  "steps": [
+    {
+      "x": 23.2,
+      "y": -21.9,
+      "z": 27.6,
+      "pitch": 0.0,
+      "move_ms": 800,
+      "hold_ms": 300
+    },
+    {
+      "x": 25.9,
+      "y": -19.4,
+      "z": 22.2,
+      "pitch": 0.0,
+      "move_ms": 800,
+      "hold_ms": 300
+    },
+    {
+      "x": 26.6,
+      "y": -10.2,
+      "z": 22.9,
+      "pitch": -2.9,
+      "move_ms": 800,
+      "hold_ms": 300
+    },
+    {
+      "x": 23.6,
+      "y": 9.5,
+      "z": 24.3,
+      "pitch": -7.2,
+      "move_ms": 800,
+      "hold_ms": 300
+    },
+    {
+      "x": 15.8,
+      "y": 18.3,
+      "z": 31.3,
+      "pitch": -7.2,
+      "move_ms": 800,
+      "hold_ms": 300
+    },
+    {
+      "x": 25.2,
+      "y": -3.3,
+      "z": 31.8,
+      "pitch": 0.0,
+      "move_ms": 800,
+      "hold_ms": 300
+    }
+  ],
+  "metadata": {
+    "description": "开心1",
+    "enabled": true,
+    "allow_autonomous": true,
+    "restore_pose": false,
+    "restore_light": false
+  }
+}

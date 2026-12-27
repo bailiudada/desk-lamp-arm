@@ -13,18 +13,16 @@ from __future__ import annotations
 
 import time
 import unittest
-from dataclasses import dataclass
 from types import SimpleNamespace
 
 try:
     import numpy as np
     from fastapi.testclient import TestClient
 
-    from lamp_host.brain.brain import Plan, StubBrain, ToolCall
+    from lamp_host.brain.brain import Plan, ToolCall
     from lamp_host.brain.context import ContextManager
-    from lamp_host.brain.llm import FallbackBrain
     from lamp_host.config import settings
-    from lamp_host.link.device_link import ArmState, DeviceLink, Event
+    from lamp_host.link.device_link import ArmState, Event
     from lamp_host.panel.app import PanelRuntime
     from lamp_host.panel.draw import OverlayRenderer
     from lamp_host.panel.hub import (PanelHub, describe_device_event,
@@ -121,7 +119,7 @@ class FakeRuntime:
         self.video = None
         self.voice = None
         self.ctx = ContextManager()
-        self.brain = FallbackBrain(None, StubBrain())
+        self.brain = None
         self.panel = None
 
     def on_utterance(self, text):
@@ -147,6 +145,37 @@ class FakeVideo:
 
 # ---------------------------------------------------------------- Hub
 class TestPanelHub(unittest.TestCase):
+    def test_session_log_survives_clear_and_rollover(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            hub = PanelHub(event_limit=800)
+            hub.start_log(Path(tmp))
+            path = hub.archive.path
+            hub.log("VOICE", "你说：开心一点")
+            for i in range(805):
+                hub.log("EVT", str(i))
+            hub.clear()
+            hub.log("TOOL", "呼吸动作正在循环，请先停止 token=private-value", level="error")
+            hub.stop_log()
+            lines = path.read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(lines), 808)
+            self.assertIn("你说：开心一点", lines[1])
+            self.assertIn("ERROR TOOL 呼吸动作正在循环", lines[-1])
+            self.assertNotIn("private-value", lines[-1])
+            hub.start_log(Path(tmp))
+            self.assertNotEqual(path, hub.archive.path)
+            hub.stop_log()
+
+    def test_log_failure_does_not_block_hub(self):
+        from pathlib import Path
+        hub = PanelHub()
+        hub.start_log(Path(__file__))
+        self.assertIsNone(hub.archive)
+        self.assertTrue(hub.log_error)
+        hub.log("EVT", "ok")
+        self.assertEqual(hub.recent()[-1]["text"], "ok")
+
     def test_publish_sequence_and_recent(self):
         hub = PanelHub(event_limit=10)
         a = hub.publish("log", "info", "PANEL", "first")
@@ -300,6 +329,16 @@ class PanelCase(unittest.TestCase):
         self.assertIn("上位机调试面板", r.text)
         self.assertIn("/static/app.js", r.text)
 
+    def test_stop_tracking_leaves_light_and_arm_alone(self):
+        from lamp_host.tracking import Tracker, Target
+        rt = self.panel.rt
+        rt.panel = self.panel
+        rt.tracking = Tracker(rt)
+        rt.tracking.target = Target("abc-1","鼠标",(24,0,2),(15,0,16,-40),True)
+        self.assertTrue(self.client.get("/api/state").json()["tracking"]["active"])
+        self.assertTrue(self.client.post("/api/tracking/stop",json={}).json()["ok"])
+        self.assertFalse(self.client.get("/api/state").json()["tracking"]["active"])
+
     def test_state_shape(self):
         r = self.client.get("/api/state")
         self.assertEqual(r.status_code, 200)
@@ -307,7 +346,7 @@ class PanelCase(unittest.TestCase):
         for key in ("device", "world", "brain", "video", "overlay",
                     "actions", "presets", "limits"):
             self.assertIn(key, data)
-        self.assertEqual(data["brain"]["mode"], "local")
+        self.assertEqual(data["brain"]["mode"], "manual")
         self.assertEqual(data["device"]["host"], "127.0.0.1")
 
     def test_chat_runs_through_utterance(self):
@@ -329,11 +368,21 @@ class PanelCase(unittest.TestCase):
         self.assertTrue(r.json()["ok"])
         self.assertIn(("light", 42, 30), self.panel.rt.link.calls)
 
-    def test_pose_rejects_out_of_bounds(self):
+    def test_pose_projects_out_of_bounds(self):
         r = self.client.post("/api/pose", json={"x": 99, "y": 0, "z": 10,
                                                 "pitch": -30})
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("安全范围", r.json()["detail"])
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["adjusted"])
+        self.assertLessEqual(r.json()["pose"][0], 37)
+
+    def test_pose_inside_bounds_but_unreachable(self):
+        from tools.arm_viewer.kinematics import WorldPose, inverse
+        r = self.client.post("/api/pose", json={"x": 35, "y": 25, "z": 10,
+                                                "pitch": -40})
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.json()["adjusted"])
+        x, y, z, pitch = r.json()["pose"]
+        self.assertTrue(inverse(WorldPose(x, y, round(z-12, 1), pitch)).ok)
 
     def test_action_whitelist(self):
         r = self.client.post("/api/action", json={"name": "fly"})
@@ -461,7 +510,7 @@ class TestPanelAuth(unittest.TestCase):
 class TestOfflinePanel(unittest.TestCase):
     def test_offline_runtime_still_serves_chat_and_placeholder(self):
         cfg = settings.load()
-        rt = Runtime(cfg, with_panel=False, stub_brain=True, connect_device=False)
+        rt = Runtime(cfg, with_panel=False, manual_only=True, connect_device=False)
         panel = PanelRuntime(rt, cfg)
         try:
             with panel_client(panel) as client:

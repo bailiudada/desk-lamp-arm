@@ -1,23 +1,14 @@
-"""PC 端总启动入口：环境自检、主控发现、一键拉起整套服务。
-
-用法（在 host 目录）：
-
-    python -X utf8 -m lamp_host.launcher            # 交互菜单（双击 启动台灯.cmd）
-    python -X utf8 -m lamp_host.launcher full       # Web 面板 + 运行时 + 视觉
-    python -X utf8 -m lamp_host.launcher voice      # 语音联调（voice_demo）
-    python -X utf8 -m lamp_host.launcher viewer     # 3D 调试台
-    python -X utf8 -m lamp_host.launcher check      # 只做环境自检
-
-这里只负责「发现设备 → 拼命令行 → 起子进程 → 看住进程」，业务全在
-runtime / voice_demo / vision.demo / tools.arm_viewer 里，不重复实现。
-"""
+"""小灯统一入口。全功能、快速调试和模拟共用面板与 3D 调试台。"""
 from __future__ import annotations
 
 import argparse
 import importlib.util
+import http.client
+from contextlib import contextmanager
 import os
 import socket
 import subprocess
+import tempfile
 import sys
 import time
 import webbrowser
@@ -30,8 +21,6 @@ from .config import settings
 HOST_DIR = Path(__file__).resolve().parents[1]   # <仓库>/host
 RUNTIME_MODULE = "lamp_host.runtime"
 VISION_MODULE = "lamp_host.vision.demo"
-VOICE_MODULE = "lamp_host.voice_demo"
-VIEWER_MODULE = "tools.arm_viewer"
 
 
 class LaunchError(RuntimeError):
@@ -189,43 +178,16 @@ def build_runtime_cmd(python: str, *, real_brain: bool = True, device: Device | 
 
 
 def build_vision_cmd(python: str, *, camera: str = "astra", state: str = "runs/state.json",
+                     video_out: str | None = None,
                      no_window: bool = True) -> list[str]:
     cmd = _python_prefix(python) + ["-m", VISION_MODULE, "--camera", camera, "--state", state]
+    if video_out:
+        cmd += ["--video-out", video_out]
     if no_window:
         cmd.append("--no-window")
     return cmd
 
 
-def build_voice_cmd(python: str, *, device: Device | None = None, count: int = 20,
-                    enable_motion: bool = False, offline: bool = False,
-                    offline_voice: bool = False, say: str | None = None) -> list[str]:
-    cmd = _python_prefix(python) + ["-m", VOICE_MODULE]
-    if say is not None:
-        cmd += ["--say", say]
-    else:
-        cmd += ["--count", str(count)]
-    if offline:
-        cmd.append("--offline")
-    if offline_voice:
-        cmd.append("--offline-voice")
-    if enable_motion:
-        cmd.append("--enable-motion")
-    # 串口要显式传；WiFi 不传 --arm-port，voice_demo 会按 settings 走 TCP。
-    if device is not None and device.kind == "serial":
-        cmd += ["--arm-port", device.target]
-    return cmd
-
-
-def build_viewer_cmd(python: str, *, port: str | None = None, allow_motion: bool = False) -> list[str]:
-    cmd = _python_prefix(python) + ["-m", VIEWER_MODULE]
-    if port:
-        cmd += ["--port", port]
-    if allow_motion:
-        cmd.append("--allow-motion")
-    return cmd
-
-
-# ---------------------------------------------------------------- 进程管理
 def _terminate(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
         return
@@ -282,9 +244,9 @@ def run_check(cfg_path: str | None = None) -> int:
         key_ok = bool(local_key())
     except Exception:
         key_ok = False
-    print(f"  百炼 key: {'已配置（DPAPI 可读）' if key_ok else '未配置 → 大模型/听写会降级'}")
+    print(f"  百炼 key: {'已配置（DPAPI 可读）' if key_ok else '未配置，云端听写和决策可能不可用'}")
 
-    print(f"  主线语音 : 百炼流式 Paraformer + CosyVoice/Windows"
+    print(f"  主线语音 : 百炼 Qwen Audio 3.1 Streaming + CosyVoice/Windows"
           f"（{'已有 key，麦克风可用则自动开启' if key_ok else '缺百炼 key → 语音自动关闭'}）")
 
     for label, module in (("fastapi/uvicorn", "fastapi"), ("opencv", "cv2"),
@@ -301,14 +263,108 @@ def run_check(cfg_path: str | None = None) -> int:
 
     host, port = _panel_address(cfg)
     print(f"  面板   : {host}:{port} " + ("（已被占用/已在运行）" if _port_open(host, port) else "（空闲）"))
-    print(f"  3D调试台: 127.0.0.1:8765 " + ("（已被占用/已在运行）" if _port_open("127.0.0.1", 8765) else "（空闲）"))
+    print(f"  3D调试台: http://{host}:{port}/viewer/（与主面板共用端口）")
     return 0
+
+
+def _fresh_calibration(cfg: dict, camera: str, env: dict, output: Path) -> None:
+    from .vision.depth import Calib
+    import numpy as np
+
+    offset = settings.get(cfg, "calibration.paper_offset_cm", [0, 0])
+    yaw = settings.get(cfg, "calibration.paper_yaw_deg", 0)
+    try:
+        side = float(settings.get(cfg, "calibration.marker_cm", 5.2))
+        height = float(settings.get(cfg, "calibration.phone_height_cm", 0.8))
+        if not (np.isfinite(side) and np.isfinite(height) and side > 0 and height >= 0):
+            raise ValueError
+    except (TypeError, ValueError) as exc:
+        raise LaunchError("请检查标记黑框边长和手机屏幕离桌高度（cm）") from exc
+    print(f"[1/3] 手机 ArUco 标定 · 黑框边长 {side:g} cm，屏幕离桌 {height:g} cm")
+    print(f"标记中心偏移 {offset} cm，朝向 {yaw}°。图片在 host/tools/calib_marker_4x4_50_id0.png")
+    print("手机全屏显示标记，屏幕向上平放。绿框出现后按空格标定，Q / Esc 取消。", flush=True)
+    cmd = _python_prefix(sys.executable) + [
+        "-u", "-m", "tools.calib_marker", "--camera", camera,
+        "--marker-id", "0", "--marker-cm", str(side), "--phone-height-cm", str(height),
+        "--auto-continue", "--out", str(output),
+    ]
+    rc = subprocess.call(cmd, cwd=str(HOST_DIR), env=env)
+    if rc or not output.is_file():
+        raise LaunchError("标定失败或取消，未启动联调。请重新打开启动入口。")
+    try:
+        result = Calib.load(output)
+        residual = result.residual_mm or {}
+        mean, peak = float(residual["mean"]), float(residual["max"])
+        if not (0 <= mean <= 10 and mean <= peak <= 15
+                and np.isfinite(result.matrix).all()
+                and np.linalg.matrix_rank(result.matrix) == 4):
+            raise ValueError("外参矩阵无效或误差超限")
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise LaunchError(f"本轮标定数据无效，未启动联调。{exc}") from exc
+    print(f"[1/3] 标定通过，平均误差 {mean:g} mm，最大误差 {peak:g} mm。可以拿走手机，保持相机不动。", flush=True)
+
+
+def _wait_depth(vision, ready: Path, timeout: float = 90) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if vision.poll() is not None:
+            raise LaunchError(f"视觉进程退出（code={vision.returncode}），未启动联调。")
+        if ready.is_file():
+            return
+        time.sleep(0.2)
+    raise LaunchError("未收到本轮已标定的深度画面，请检查 Astra、OpenNI2 和视觉模型。")
+
+
+def existing_panel(cfg, no_browser=False):
+    host, port = _panel_address(cfg)
+    if not _port_open(host, port):
+        return False
+    client = http.client.HTTPConnection(host, port, timeout=2)
+    try:
+        client.request("GET", "/")
+        page = client.getresponse().read(16384)
+        if b'id="panel-token"' not in page or b'href="/viewer/"' not in page:
+            raise LaunchError(f"端口 {port} 已被其他服务占用，请检查旧面板。")
+    except (OSError, http.client.HTTPException) as exc:
+        raise LaunchError(f"端口 {port} 正忙，请检查已有服务。") from exc
+    finally:
+        client.close()
+    url = f"http://{host}:{port}/"
+    print(f"[launch] 已有服务运行，直接复用 {url}。换模式请先点停止全部。")
+    if not no_browser:
+        webbrowser.open(url)
+    return True
+
+
+@contextmanager
+def single_launch():
+    # 标定完成前 8080 尚未监听，双击两次也不能同时占相机。
+    folder = HOST_DIR / "runs"
+    folder.mkdir(exist_ok=True)
+    with (folder / "launcher.lock").open("a+b") as handle:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise LaunchError("另一启动或调试进程正在运行，请勿重复开启。") from exc
+        yield
 
 
 def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: bool = False,
              no_browser: bool = False, serial: str | None = None, wifi: bool = False,
-             camera: str = "astra", no_voice: bool = False) -> int:
+             camera: str = "astra", no_voice: bool = False, debug=False) -> int:
     cfg = settings.load(cfg_path)
+    cfg.setdefault("panel", {})["host"] = "127.0.0.1"
+    if existing_panel(cfg, no_browser):
+        return 0
+    if debug:
+        no_vision = no_voice = True
+    fresh = not offline and not no_vision
     notes: list[str] = []
     if offline:
         device = None
@@ -328,9 +384,14 @@ def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: b
             device = Device("wifi", target, "配置值，等待重连")
 
     python = sys.executable
-    runtime_cmd = build_runtime_cmd(python, real_brain=True, device=device, offline=offline,
+    runtime_cmd = build_runtime_cmd(python, real_brain=not debug, device=device, offline=offline,
                                     no_voice=no_voice)
-    vision_cmd = None if no_vision else build_vision_cmd(python, camera=camera)
+    runtime_cmd.append("--unified")
+    if debug:
+        runtime_cmd.append("--debug-only")
+    vision_cmd = None if no_vision else build_vision_cmd(
+        python, camera=camera, state=settings.get(cfg, "vision.state") or "runs/state.json",
+        video_out=settings.get(cfg, "vision.frame") or "runs/frame.jpg")
     lines = [f"设备   : {device.describe() if device else '离线（不连设备）'}",
              f"运行时 : {' '.join(runtime_cmd[3:])}"]
     if vision_cmd:
@@ -340,12 +401,34 @@ def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: b
     runtime = None
     vision = None
 
+    env = dict(os.environ)
+    if camera == "astra" and not env.get("OPENNI2_REDIST"):
+        sdk_root = HOST_DIR / "runs" / "astra-pro-deps" / "openni-sdk"
+        dll = next(sdk_root.glob("OpenNI_*/Win64-Release/sdk/libs/OpenNI2.dll"), None)
+        if dll:
+            env["OPENNI2_REDIST"] = str(dll.parent)
+    env["LAMP_CFG"] = str(Path(cfg["_path"]).resolve())
+    env["PYTHONUNBUFFERED"] = "1"
+
     def _spawn_runtime() -> subprocess.Popen:
-        env = dict(os.environ)
-        env["PYTHONUNBUFFERED"] = "1"   # 日志重定向时也实时落盘，方便排查
         return subprocess.Popen(runtime_cmd, cwd=str(HOST_DIR), env=env)
 
     try:
+        if fresh:
+            latest = HOST_DIR / (settings.get(cfg, "vision.depth.calib") or "calib/latest_T.json")
+            latest.parent.mkdir(parents=True, exist_ok=True)
+            # 每次独立的空目录。标定工具取消时也可能返回 0，绝不检查上轮的 latest_T。
+            with tempfile.TemporaryDirectory(prefix="startup-", dir=latest.parent) as folder:
+                output = Path(folder) / "T.json"
+                ready = Path(folder) / "depth.ready"
+                _fresh_calibration(cfg, camera, env, output)
+                print("[2/3] 正在加载物品检测、人体姿态和深度视觉…", flush=True)
+                vision_cmd += ["--depth", "--calib", str(output), "--ready-file", str(ready)]
+                vision = subprocess.Popen(vision_cmd, cwd=str(HOST_DIR), env=env)
+                _wait_depth(vision, ready)
+                # 视觉已将本轮外参加载到内存，成功后才原子更新供独立工具使用的副本。
+                output.replace(latest)
+            print("[3/3] 启动主控连接、云端大模型、主动感知和控制面板…", flush=True)
         runtime = _spawn_runtime()
         runtime_started_at = time.monotonic()
         host, port = _panel_address(cfg)
@@ -354,8 +437,8 @@ def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: b
             print(f"[launch] 运行时提前退出（code={runtime.returncode}）")
             return runtime.returncode or 1
 
-        if vision_cmd:
-            vision = subprocess.Popen(vision_cmd, cwd=str(HOST_DIR))
+        if vision_cmd and vision is None:
+            vision = subprocess.Popen(vision_cmd, cwd=str(HOST_DIR), env=env)
             time.sleep(1.0)
             if vision.poll() is not None:
                 print(f"[launch] 视觉进程启动后退出（code={vision.returncode}），面板继续运行；"
@@ -364,20 +447,23 @@ def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: b
 
         url = f"http://{host}:{port}/"
         if panel_ready:
-            print(f"[launch] Web 面板已就绪：{url}")
+            print(f"[launch] 主面板 {url}   3D 调试 {url}viewer/   手机配对 {url}show")
             if not no_browser:
                 try:
                     webbrowser.open(url)
                 except Exception:
                     pass
         else:
-            print(f"[launch] 面板端口 {host}:{port} 未在 25 秒内就绪，请看上面的 [panel] 日志。")
-        print("[launch] 全部服务运行中，按 Ctrl+C 停止。", flush=True)
+            raise LaunchError(f"面板端口 {host}:{port} 未就绪，请检查运行时日志。")
+        print("[launch] 启动完成，点主面板的「停止全部」或按 Ctrl+C 退出。", flush=True)
 
         warned_vision = False
         restart_delay = 1.0
         while True:
             rc = runtime.poll()
+            if rc == 0:
+                print("[launch] 已收到退出请求，关闭其余服务。")
+                return 0
             if rc is not None:
                 # 运行时（同时承载 Web 面板）崩溃时自动拉起：单次异常退出不能把面板永久打死。
                 uptime = time.monotonic() - runtime_started_at
@@ -400,8 +486,15 @@ def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: b
                 warned_vision = True
                 print(f"[launch] 视觉进程已退出（code={vision.returncode}），其余服务继续运行。")
             time.sleep(0.5)
+    except OSError as exc:
+        raise LaunchError(f"无法启动联调，{exc}") from exc
     except KeyboardInterrupt:
         print("\n[launch] 正在停止…")
+        if runtime is not None and runtime.poll() is None:
+            try:
+                runtime.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                pass
         return 0
     finally:
         if vision is not None:
@@ -410,98 +503,44 @@ def run_full(cfg_path: str | None = None, *, offline: bool = False, no_vision: b
             _terminate(runtime)
 
 
-def _resolve_voice_device(cfg: dict, serial: str | None, wifi: bool) -> Device | None:
-    if serial:
-        return Device("serial", serial, "手动指定")
-    if wifi:
-        dev = cfg.get("device", {}) or {}
-        return Device("wifi", f"{dev.get('host', '192.168.1.23')}:{dev.get('port', 8266)}", "手动指定")
-    return discover_device(cfg)
-
-
-def run_voice(cfg_path: str | None = None, *, serial: str | None = None, wifi: bool = False,
-              count: int = 20, enable_motion: bool = False, offline: bool = False,
-              offline_voice: bool = False, say: str | None = None, yes: bool = False) -> int:
-    cfg = settings.load(cfg_path)
-    device = _resolve_voice_device(cfg, serial, wifi)
-    if device is None:
-        raise LaunchError("未找到机械臂主控：插好 USB 串口，或确认主控已连上 WiFi 后再试。")
-    if offline_voice and device.kind != "serial":
-        raise LaunchError("--offline-voice 只能走 USB 串口：请传 --serial COMx。")
-    if enable_motion and not yes and sys.stdin.isatty():
-        answer = input("确认机械臂周围已清空、限位可靠，允许本轮运动？[y/N] ").strip().lower()
-        if answer not in ("y", "yes"):
-            print("已取消。")
-            return 1
-    cmd = build_voice_cmd(sys.executable, device=device, count=count, enable_motion=enable_motion,
-                          offline=offline, offline_voice=offline_voice, say=say)
-    _print_plan("语音联调", [f"设备   : {device.describe()}", f"命令   : {' '.join(cmd[3:])}"])
-    return subprocess.call(cmd, cwd=str(HOST_DIR))
-
-
-def run_viewer(*, port: str | None = None, allow_motion: bool = False) -> int:
-    cfg = settings.load()
-    if not port:
-        device = discover_device(cfg)
-        if device is None or device.kind != "serial":
-            raise LaunchError("3D 调试台目前只支持 USB 串口：请插好主控并传 --port COMx。")
-        port = device.target
-    cmd = build_viewer_cmd(sys.executable, port=port, allow_motion=allow_motion)
-    _print_plan("3D 调试台", [f"串口   : {port}", f"命令   : {' '.join(cmd[3:])}"])
-    return subprocess.call(cmd, cwd=str(HOST_DIR))
-
-
 # ---------------------------------------------------------------- 交互菜单
-MENU = """\
-机械臂台灯 · PC 启动台
-  1. 启动整套服务（Web 面板 + 大模型 + 视觉 + 语音）
-  2. 语音联调（麦克风，20 轮，不运动）
-  3. 语音联调（麦克风，20 轮，允许机械臂运动）
-  4. 3D 调试台（只读）
-  5. 3D 调试台（允许动作）
-  6. 环境自检
-  0. 退出
+HOTSPOT = str(HOST_DIR / "config" / "settings.hotspot.yaml")
+MENU = """
+小灯 · 统一启动
+  1  全部启动    手机标定 → 视觉、语音、主面板、手机遥控、3D 真机调试
+  2  快速调试    主面板、手机遥控、3D 真机调试，跳过标定和云端
+  3  离线模拟    主面板和 3D 预览，不连接真机
+  4  环境自检
+  0  退出
 """
 
 
-def interactive_menu(cfg_path: str | None = None) -> int:
-    while True:
-        print("\n" + MENU)
-        try:
-            choice = input("选择: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return 0
-        try:
-            if choice == "1":
-                return run_full(cfg_path)
-            if choice == "2":
-                return run_voice(cfg_path)
-            if choice == "3":
-                return run_voice(cfg_path, enable_motion=True)
-            if choice == "4":
-                return run_viewer()
-            if choice == "5":
-                return run_viewer(allow_motion=True)
-            if choice == "6":
-                run_check(cfg_path)
-                continue
-            if choice in ("0", "q", "Q"):
-                return 0
-            print("无效选项，请输入 0-6。")
-        except LaunchError as exc:
-            print(f"[launch] {exc}")
-            return 1
-        except KeyboardInterrupt:
-            print("\n已中断。")
-            return 130
+def interactive_menu():
+    print(MENU, flush=True)
+    if sys.platform == "win32" and sys.stdin.isatty():
+        key = subprocess.call(["choice", "/C", "12340", "/N", "/T", "5", "/D", "1",
+                               "/M", "5 秒后自动全部启动，按数字选择："])
+        option = str(key) if 1 <= key <= 4 else "0"
+    else:
+        option = input("选择 [1]: ").strip() or "1"
+    if option == "1":
+        return run_full(HOTSPOT, wifi=True)
+    if option in ("2", "3"):
+        return run_full(HOTSPOT, debug=True, offline=option=="3", wifi=option=="2")
+    if option == "4":
+        return run_check(HOTSPOT)
+    return 0
 
 
-# ---------------------------------------------------------------- CLI
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="python -m lamp_host.launcher", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="mode")
+    sub.add_parser("menu", help="统一启动菜单")
+    for name, label in (("debug", "真机调试与展示"), ("simulate", "不连接设备的离线模拟")):
+        option = sub.add_parser(name, help=label)
+        option.add_argument("--cfg", default=HOTSPOT)
+        option.add_argument("--no-browser", action="store_true")
 
     p_full = sub.add_parser("full", help="启动整套服务：Web 面板 + 运行时（大模型）+ 视觉进程")
     p_full.add_argument("--cfg", default=None)
@@ -514,22 +553,6 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--serial", metavar="PORT", help="强制走 USB 串口")
     g.add_argument("--wifi", action="store_true", help="强制走 WiFi TCP（settings.device）")
 
-    p_voice = sub.add_parser("voice", help="启动语音联调 voice_demo")
-    p_voice.add_argument("--cfg", default=None)
-    p_voice.add_argument("--count", type=int, default=20)
-    p_voice.add_argument("--enable-motion", action="store_true", help="允许机械臂照射运动")
-    p_voice.add_argument("--yes", action="store_true", help="跳过运动前确认")
-    p_voice.add_argument("--offline", action="store_true", help="离线文字输入（配合 --say 单轮）")
-    p_voice.add_argument("--offline-voice", action="store_true", help="本地离线语音（仅 USB 串口）")
-    p_voice.add_argument("--say", default=None, help="只测一句文字口令")
-    g = p_voice.add_mutually_exclusive_group()
-    g.add_argument("--serial", metavar="PORT", help="强制走 USB 串口")
-    g.add_argument("--wifi", action="store_true", help="强制走 WiFi TCP")
-
-    p_view = sub.add_parser("viewer", help="启动 3D 调试台")
-    p_view.add_argument("--port", metavar="PORT", default=None)
-    p_view.add_argument("--allow-motion", action="store_true")
-
     p_check = sub.add_parser("check", help="只做环境自检")
     p_check.add_argument("--cfg", default=None)
     return ap
@@ -539,30 +562,29 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = build_parser()
     if not argv:
-        args = ap.parse_args([])
-        if sys.stdin.isatty():
-            try:
-                return interactive_menu()
-            except LaunchError as exc:
-                print(f"[launch] {exc}")
-                return 1
-        ap.print_help()
-        return 0
+        if not sys.stdin.isatty():
+            ap.print_help()
+            return 0
+        argv = ["menu"]
     args = ap.parse_args(argv)
     try:
-        if args.mode == "full":
-            return run_full(args.cfg, offline=args.offline, no_vision=args.no_vision,
-                            no_browser=args.no_browser, serial=args.serial, wifi=args.wifi,
-                            camera=args.camera, no_voice=args.no_voice)
-        if args.mode == "voice":
-            return run_voice(args.cfg, serial=args.serial, wifi=args.wifi, count=args.count,
-                             enable_motion=args.enable_motion, offline=args.offline,
-                             offline_voice=args.offline_voice, say=args.say, yes=args.yes)
-        if args.mode == "viewer":
-            return run_viewer(port=args.port, allow_motion=args.allow_motion)
-        if args.mode == "check":
-            return run_check(args.cfg)
-        ap.print_help()
+        cfg = settings.load(getattr(args, "cfg", HOTSPOT))
+        if existing_panel(cfg, getattr(args, "no_browser", False)):
+            return 0
+        with single_launch():
+            if args.mode == "menu":
+                return interactive_menu()
+            if args.mode in ("debug", "simulate"):
+                return run_full(args.cfg, debug=True, offline=args.mode=="simulate",
+                                wifi=args.mode=="debug", no_browser=args.no_browser)
+            if args.mode == "full":
+                return run_full(args.cfg, offline=args.offline, no_vision=args.no_vision,
+                                no_browser=args.no_browser, serial=args.serial, wifi=args.wifi,
+                                camera=args.camera, no_voice=args.no_voice)
+            if args.mode == "check":
+                return run_check(args.cfg)
+        return 0
+    except (KeyboardInterrupt, EOFError):
         return 0
     except LaunchError as exc:
         print(f"[launch] {exc}")

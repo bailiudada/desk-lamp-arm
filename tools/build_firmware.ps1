@@ -99,6 +99,9 @@ Set-Content -Path (Join-Path $BuildDir "_BUILD_DIR.txt") -Value $warning -Encodi
 # --- build ---
 Push-Location $BuildDir
 try {
+    # pio 会把进度/尺寸等写到 stderr，PS 5.1 在 ErrorActionPreference=Stop 下会把
+    # NativeCommandError 当异常，导致编译完就中断（upload 没执行）。改看退出码。
+    $ErrorActionPreference = "Continue"
     if ($Upload) {
         Write-Host "[build] pio run -e esp32dev -t upload --upload-port $Port" -ForegroundColor Cyan
         Write-Host "        (make sure no serial monitor is holding the port)" -ForegroundColor DarkGray
@@ -108,6 +111,8 @@ try {
         Write-Host "[build] pio run -e esp32dev" -ForegroundColor Cyan
         pio run -e esp32dev
     }
-    exit $LASTEXITCODE
+    $code = $LASTEXITCODE
+    if ($code -ne 0) { throw "pio failed with exit code $code" }
+    exit 0
 }
 finally { Pop-Location }

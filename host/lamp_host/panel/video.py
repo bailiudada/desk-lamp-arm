@@ -10,13 +10,76 @@
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 from collections import deque
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from .draw import OverlayRenderer
+from .hub import normalize_overlay
+from .origin import load_origin
+
+
+class VisionStateOverlay:
+    """直接读视觉进程写出的 ``runs/state.json`` 作为面板叠加层数据。
+
+    S02 的 vision.demo 不是 POST /api/overlay，而是把最新一帧原子写进 state 文件；
+    面板在这里兜底读取（检测框 + 坐标 + 骨架），并把桌面原点/三轴投影一起带上。
+    """
+
+    def __init__(self, path=None, max_age: float = 3.0, origin_path=None):
+        self.path = Path(path) if path else None
+        self.max_age = float(max_age)
+        self.origin_path = Path(origin_path) if origin_path else None
+        self._mtime = None
+        self._data: dict | None = None
+        self._origin = None
+        self._origin_mtime = None
+
+    def _origin_now(self):
+        if self.origin_path is None:
+            return None
+        try:
+            m = self.origin_path.stat().st_mtime_ns
+        except OSError:
+            return None
+        if m != self._origin_mtime:
+            self._origin = load_origin(self.origin_path)
+            self._origin_mtime = m
+        return self._origin
+
+    def get(self) -> dict | None:
+        if self.path is None:
+            return None
+        try:
+            st = self.path.stat()
+            if st.st_mtime_ns != self._mtime:
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    self._data = raw
+                    self._mtime = st.st_mtime_ns
+        except (OSError, ValueError):
+            return None
+        if not self._data:
+            return None
+        try:
+            ts = float(self._data.get("ts") or 0.0)
+        except (TypeError, ValueError):
+            ts = 0.0
+        age = time.time() - ts
+        if age > self.max_age or age < -5.0:
+            return None
+        payload = dict(self._data)
+        payload["source"] = "vision"
+        origin = self._origin_now()
+        if origin:
+            payload["origin"] = origin
+        data = normalize_overlay(payload)
+        data["age_s"] = round(max(0.0, age), 2)
+        return data
 
 
 def _mask_url(url: str) -> str:
@@ -30,11 +93,12 @@ class FrameEncoder:
 
     def __init__(self, video, hub, cache=None, renderer: OverlayRenderer | None = None,
                  fps: float = 10.0, max_width: int = 960, jpeg_quality: int = 70,
-                 rt=None):
+                 rt=None, overlay_source=None):
         self.video = video
         self.hub = hub
         self.cache = cache
         self._rt = rt
+        self.overlay_source = overlay_source
         self.renderer = renderer or OverlayRenderer(max_width=max_width,
                                                     jpeg_quality=jpeg_quality)
         self.fps = max(1.0, min(30.0, float(fps)))
@@ -125,12 +189,33 @@ class FrameEncoder:
         span = max(1e-6, recent[-1] - recent[0])
         return round((len(recent) - 1) / span, 1)
 
-    def _info(self) -> dict:
+    def current_overlay(self) -> dict | None:
+        """叠加层数据：优先 hub（/api/overlay），没有或过期时读视觉进程的 state 文件。"""
+        overlay = None
+        if self.hub is not None:
+            try:
+                overlay = self.hub.overlay()
+            except Exception:
+                overlay = None
+        if overlay is not None:
+            return overlay
+        if self.overlay_source is not None:
+            try:
+                return self.overlay_source.get()
+            except Exception:
+                return None
+        return None
+
+    def _info(self, overlay=None) -> dict:
         snap = self.cache.snapshot() if self.cache is not None else {}
         status = (snap or {}).get("status") or {}
         pose = (snap or {}).get("pose") or {}
         summary = self.hub.overlay_summary() if self.hub else {}
-        overlay = self.hub.overlay() if self.hub else None
+        if overlay is None:
+            overlay = self.current_overlay()
+            if overlay is not None:
+                summary = {"count": len(overlay.get("detections") or []),
+                           "age_s": overlay.get("age_s")}
 
         light = status.get("light") or {}
         light_text = "—"
@@ -170,8 +255,8 @@ class FrameEncoder:
     def _encode(self, frame) -> None:
         image = frame.image
         h, w = image.shape[:2]
-        overlay = self.hub.overlay() if self.hub else None
-        info = self._info()
+        overlay = self.current_overlay()
+        info = self._info(overlay)
         info["fps"] = self._measured_fps()
         data = self.renderer.annotate(image, overlay, info)
         if not data:
@@ -191,12 +276,12 @@ class FrameEncoder:
         self._publish(data, meta)
 
     def _encode_placeholder(self, idle: float) -> None:
-        detail = "等待 RTSP 视频流"
-        hint = "检查 USB 网卡 192.168.1.100 / 摄像头 192.168.1.10:554"
+        detail = "等待视觉进程写出的画面（runs/frame.jpg）"
+        hint = "检查 vision.demo --video-out runs/frame.jpg 是否在跑"
         key = "offline"
         if self.video is None or not getattr(self.video, "url", ""):
             title = "未配置摄像头"
-            detail = "camera.stream_vision 为空"
+            detail = "camera 未配置视频源"
             hint = "本页面仍可看状态、调灯光、用文字对话"
             key = "novideo"
         else:

@@ -30,6 +30,10 @@ Save-Download 'https://dl.orbbec3d.com/dist/openni2/v2.3.0.86-beta6/Orbbec_OpenN
 Save-Download 'https://dl.orbbec3d.com/dist/drivers/win32/astra-win32-driver-4.3.0.22.zip' $driverZip
 Expand-Archive -LiteralPath $sdkZip -DestinationPath $sdkDir -Force
 Expand-Archive -LiteralPath $driverZip -DestinationPath $driverDir -Force
+# Orbbec 的 release zip 内还套了一层同名 zip，需要再解一层
+Get-ChildItem -LiteralPath $sdkDir -Recurse -Filter *.zip -File | ForEach-Object {
+    Expand-Archive -LiteralPath $_.FullName -DestinationPath $sdkDir -Force
+}
 
 $sdkDll = Get-ChildItem -LiteralPath $sdkDir -Recurse -Filter OpenNI2.dll -File |
     Where-Object { $_.DirectoryName -match '\\Win64-Release\\sdk\\libs$' } | Select-Object -First 1

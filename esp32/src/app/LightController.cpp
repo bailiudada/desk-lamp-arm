@@ -1,7 +1,5 @@
 #include "LightController.h"
 
-#include <math.h>
-
 namespace learm {
 
 namespace {
@@ -10,8 +8,6 @@ namespace {
 constexpr uint8_t kRampStep = 2;
 /** 渐变刷新周期 */
 constexpr uint32_t kRampPeriodMs = 5;
-/** 呼吸周期 */
-constexpr float kBreathPeriodMs = 3000.0f;
 /** 闪烁：每次亮灭各 110ms */
 constexpr uint32_t kFlashHalfMs = 110;
 
@@ -77,14 +73,6 @@ bool LightController::preset(LightPreset p) {
     return true;
 }
 
-void LightController::setBreathing(bool on) {
-    if (breathing_ == on) return;
-    breathing_ = on;
-    breathe_ms_ = 0;
-    // 关掉呼吸时不立刻把亮度拉回目标值：交给渐变去收敛。
-    // 直接赋值会在退出待机、动作启动的瞬间看到一次亮度突跳。
-}
-
 void LightController::flash(uint8_t times) {
     if (times == 0) return;
     scene_ = -1;  // 提醒闪烁是静态亮度帧，先退出灯板自播的场景灯效
@@ -122,19 +110,7 @@ void LightController::update(uint32_t now) {
         const uint8_t next_bri = approach(out_bri_, target_bri_, kRampStep);
         const uint8_t next_cct = approach(out_cct_, target_cct_, kRampStep);
 
-        uint8_t bri = next_bri;
-        uint8_t cct = next_cct;
-
-        /* ---- 3) 呼吸叠加：只调制亮度，不改色温 ---- */
-        if (breathing_ && target_bri_ > 0) {
-            breathe_ms_ += kRampPeriodMs;
-            const float phase = (float)(breathe_ms_ % (uint32_t)kBreathPeriodMs) / kBreathPeriodMs;
-            const float wave = sinf(phase * 6.2831853f);  // -1..1
-            const float scale = 0.86f + 0.14f * wave;     // 0.72..1.00，避免完全熄灭
-            bri = (uint8_t)(next_bri * scale);
-        }
-
-        if (bri != out_bri_ || cct != out_cct_) push(bri, cct);
+        if (next_bri != out_bri_ || next_cct != out_cct_) push(next_bri, next_cct);
     }
 }
 

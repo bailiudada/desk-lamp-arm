@@ -7,7 +7,7 @@
 <!-- 本次会话的随机令牌，由服务端替换 __PANEL_TOKEN__；JS 从这里读取 -->
 <meta id="panel-token" name="panel-token" content="__PANEL_TOKEN__">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234cc2ff'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23081019'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%237ee787'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=unified-1">
 </head>
 <body>
 
@@ -27,6 +27,9 @@
     <span class="badge" id="badge-ws"><i class="dot"></i><span>实时通道…</span></span>
   </div>
   <div class="top-actions">
+    <a href="/viewer/" target="_blank" rel="noopener">3D 调试</a>
+    <a href="/show" target="_blank" rel="noopener">手机遥控</a>
+    <button id="quit-all" hidden class="ghost">停止全部</button>
     <span class="clock" id="clock">--:--:--</span>
     <button class="ghost" id="btn-help" title="快捷键与接入说明">?</button>
   </div>
@@ -79,6 +82,11 @@
           <button class="danger" id="btn-stop">急停</button>
           <button id="btn-home">回零</button>
           <button id="btn-sync">回读同步</button>
+        </div>
+        <div class="subcard" id="tracking-box" hidden>
+          <h3>持续跟踪</h3>
+          <p id="tracking-status" role="status"></p>
+          <button id="btn-unfollow">停止跟踪</button>
         </div>
 
         <div class="subcard">
@@ -143,10 +151,11 @@
         </div>
 
         <div class="subcard">
-          <h3>动作库 <span class="mini">12 个预设</span></h3>
+          <h3>动作库 <span class="mini">12 个预设 · 1 个组合</span></h3>
           <div class="btn-grid" style="grid-template-columns:repeat(3,1fr)">
             <button data-action="nod">点头</button>
             <button data-action="shake">摇头</button>
+            <button id="btn-sajiao" title="先摇头，再点头，最后回正">撒娇</button>
             <button data-action="greet">打招呼</button>
             <button data-action="look_l">向左看</button>
             <button data-action="look_r">向右看</button>
@@ -158,9 +167,13 @@
             <button data-action="breathe">呼吸</button>
             <button data-action="home">回零点</button>
           </div>
-          <div class="hint">动作是固件里的非阻塞关键帧队列，中途再点会返回 BUSY。</div>
+          <div class="hint">动作依次执行。撒娇会先摇头再点头。急停会取消排队中的动作。</div>
         </div>
 
+        <div class="subcard">
+          <h3>自定义动作 <button class="small" id="reload-actions">刷新</button></h3>
+          <div id="custom-actions" class="btn-grid"></div>
+        </div>
         <div class="subcard">
           <h3>行为模式</h3>
           <div class="btn-grid" style="grid-template-columns:repeat(5,1fr)" id="mode-buttons">
@@ -209,10 +222,16 @@
 
       <!-- ================= 状态 ================= -->
       <div class="tab-panel" id="tab-state">
+        <div class="subcard"><h3>主动感知</h3>
+        <div id="senses" style="line-height:1.9;white-space:pre-wrap"></div>
+        <button id="reminders">提醒</button> <button id="posture">标定正常坐姿</button>
+        <p class="hint">坐直保持约 5 秒。取最大人体框，低头与手机使用仅为估计。标定只在本次运行有效。</p>
+        <details><summary id="inspect">查看最近一次云端决策</summary>
+        <pre id="decision" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:340px;overflow:auto"></pre></details></div>
         <div class="subcard"><h3>设备与网络</h3><div id="st-device"></div></div>
         <div class="subcard"><h3>机械臂</h3><div id="st-arm"></div></div>
         <div class="subcard"><h3>灯光</h3><div id="st-light"></div></div>
-        <div class="subcard"><h3>世界状态（喂给大模型的上下文）</h3><div id="st-world"></div><div id="st-objects" style="margin-top:8px"></div></div>
+        <div class="subcard"><h3>本地世界状态与桌面物品记忆</h3><div id="st-world"></div><div id="st-objects" style="margin-top:8px"></div></div>
         <div class="subcard"><h3>视觉叠加</h3><div id="st-vision"></div><div id="st-overlay" style="margin-top:8px"></div></div>
         <div class="subcard"><h3>大脑 <button class="small ghost" id="btn-brain-reset">重试云端</button></h3><div id="st-brain"></div></div>
         <div class="subcard"><h3>视频</h3><div id="st-video"></div></div>
@@ -222,10 +241,10 @@
 
       <!-- ================= 对话 ================= -->
       <div class="tab-panel" id="tab-chat">
-        <div class="chat-empty" id="chat-empty">在下方输入一句话，走的是和语音完全相同的 <code>Runtime.on_utterance()</code>：<br>记上下文 → 快照 → 大脑 → 回填工具结果。</div>
+        <div class="chat-empty" id="chat-empty">在下方输入一句话，走的是和语音完全相同的 <code>Runtime.on_utterance()</code>：<br>感知快照 → 云端决策 → 校验 → 执行回执。</div>
         <div class="chat-log" id="chat-log"></div>
         <div class="typing hidden" id="chat-typing">小灯正在想…</div>
-        <div class="hint" id="chat-status">没有 API key 时会自动降级到本地规则（StubBrain），仍能识别「亮一点」「点个头」等固定说法。</div>
+        <div class="hint" id="chat-status">云端不可用时不会执行语音动作，仍可手动控制。</div>
       </div>
 
       <!-- ================= 日志 ================= -->
@@ -245,7 +264,7 @@
         </div>
         <div class="btn-row" style="margin-bottom:8px">
           <button class="small ghost" id="btn-log-clear">清空显示</button>
-          <span class="hint" style="margin:0">最多保留 800 条；「设备事件」来自固件 EVT，命令与工具结果会标成功/失败。</span>
+          <span class="hint" style="margin:0">页面最多保留 800 条。<span id="log-archive"></span></span>
         </div>
         <div class="log-list" id="log-list"><div class="log-empty">还没有日志。连上设备或敲一条命令试试。</div></div>
       </div>
@@ -254,7 +273,8 @@
 </main>
 
 <footer class="chatbar">
-  <div class="chat-hint">Enter 发送<br>面板输入与语音共用同一条决策链路</div>
+  <button id="always" class="ghost" title="开启后麦克风音频连续送云端识别，处理和播报时暂停">开启持续聆听</button>
+  <button class="ghost" id="btn-mic" title="点一下开始录音，说完自动结束；录音中再点一下取消">点一下说话</button>
   <input id="chat-input" type="text" placeholder="说一句话，例如「亮一点」「点个头」「把灯调暖」…" autocomplete="off">
   <button class="primary" id="btn-send">发送</button>
 </footer>
@@ -303,6 +323,6 @@
   </div>
 </dialog>
 
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=spot-1"></script>
 </body>
 </html>

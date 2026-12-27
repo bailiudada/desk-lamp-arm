@@ -1,0 +1,17 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta id="key" content="__PANEL_TOKEN__"><title>小灯 · 手机遥控配对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6ef;color:#153f38;font:16px/1.6 "Microsoft YaHei",sans-serif}
+main{max-width:880px;margin:8vh auto;padding:20px}header,section,nav{display:flex;align-items:center;justify-content:space-between;gap:18px}header{margin-bottom:32px}header b{letter-spacing:2px}a{color:#11615b}h1{font-size:32px;letter-spacing:-1px;margin:10px 0}small,p{color:#526962}section{border:1px solid #d9dfd4;background:white;padding:36px;border-radius:26px;box-shadow:0 16px 36px #18372c09}article{flex:1;min-width:0}select,button{display:block;width:100%;padding:14px;font:inherit;border:1px solid #ccd6ce;border-radius:14px;color:inherit;background:white;margin-top:12px}button{font-weight:bold;background:#174f48;color:white;cursor:pointer;border:0}button:disabled{opacity:.55}#off{background:#fbe7dc;color:#a03825}aside{text-align:center;background:#eff4e7;min-width:296px;border-radius:20px;padding:24px}img{width:224px;max-width:100%;image-rendering:pixelated;border-radius:10px}#pin{font:700 26px monospace;letter-spacing:5px;margin:8px}#peer,#online{display:inline-block;font-size:14px;background:#d7ecbe;padding:5px 12px;border-radius:20px}#warn{color:#aa491c;font-size:14px}#err{color:#a72825}#empty{font-size:50px;padding:40px 0}nav{margin-top:14px} [hidden]{display:none!important}@media(max-width:720px){section{display:block;padding:18px}aside{margin-top:20px;min-width:0}main{margin:0 auto}}
+</style>
+<main><header><b>◒　小灯　/　展示控制</b><a href="/">电脑调试面板 ↗</a></header>
+<section><article><span id="online">检查主控…</span><h1>用手机控制小灯</h1>
+<p>电脑和台灯连上同一个手机热点。选择电脑的无线网卡，开启后用手机相机扫码。</p>
+<label>电脑局域网地址<select id="ip"></select></label>
+<p id="warn"></p><button id="on">开启手机遥控</button><button id="off" hidden>关闭遥控并撤销配对</button>
+<p id="err" role="alert"></p></article>
+<aside><span id="peer">尚未开启</span><div id="empty">⌗</div><div id="pair" hidden><p><img id="qr" alt="手机遥控配对二维码"></p>
+<a id="address" target="_blank" rel="noreferrer"></a><div id="pin"></div><small>手动打开地址时输入上方 4 位配对码</small></div></aside></section>
+<p>仅在可信热点使用。无法连接时，检查手机与电脑是否互通，以及 Windows 防火墙是否允许该网络访问手机地址的端口。切换网络后重新开启即可换码。</p><button id="quit" hidden>停止全部</button></main>
+<script src="/static/pair.js"></script></html>

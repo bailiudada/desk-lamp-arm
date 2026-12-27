@@ -1,51 +1,10 @@
-"""I3 的上下文层：把散落的状态整理成「模型每轮都能读懂的一封信」。
-
-为什么单独一层，而不是让 brain 自己拼
---------------------------------------
-1. 每轮现拼 system prompt 必然漏字段：今天忘了姿态，明天忘了灯光，模型就开始瞎猜。
-2. 历史无限增长会烧光 token，并且把最早的指令（"你是台灯，不是聊天机器人"）冲掉。
-3. 视觉结果、姿态、模式是「世界状态」，必须每轮刷新——不能指望模型自己记得上一帧看到了什么。
-4. 工具执行完必须回填，否则模型不知道上一步到底成没成，会重复调、或者以为已经调过了。
-
-三类数据的生命周期不一样，所以分开存
-------------------------------------
-* 世界状态（mode / posture / objects / 灯光 / 机械臂位姿）：**只保留当前值**，整体覆盖，不做历史。
-* 对话流水（user / assistant）：按轮保留，超限压成一行摘要。
-* 最近动作（工具调用结果）：只留最后 3 条，渲染进 system prompt 的「刚才发生了什么」。
-
-记忆（memory）是给 ``memory.recall`` 工具用的 KV，容量固定，LRU 淘汰。
-"""
+"""维护面板世界状态及工具执行记录。对话历史由 CloudAgent 统一管理。"""
 from __future__ import annotations
 
 import time
-from collections import OrderedDict, deque
+from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Any, Callable
-
-# ---------------------------------------------------------------- 默认人格
-
-DEFAULT_PERSONA = (
-    "你是桌上一盏机械臂台灯，叫「小灯」。你能转头、点头、把灯头对准桌面上的东西，也能调亮度色温。"
-    "说话简短、口语化，一到两句就够，不要念说明书。"
-    "用户让你做事就调工具，别只嘴上答应；做完用一句话确认。"
-    "不确定物品在哪时先调 vision.find，不要凭空猜坐标。"
-)
-
-
-@dataclass
-class Context:
-    """递给 Brain 的信封。
-
-    history 已经是「system + 裁剪后的对话 + 本轮用户话」的成品 messages，
-    brain 侧不要再自己拼——拼法只允许有一处。
-    """
-
-    history: list[dict] = field(default_factory=list)
-    objects: list[dict] = field(default_factory=list)   # 视觉结果
-    posture: str = "unknown"                            # upright / hunch / away
-    mode: str = "idle"
-    now: str = ""
+from typing import Any
 
 
 @dataclass
@@ -66,7 +25,7 @@ class WorldState:
     last_event: str = ""
 
     def to_line(self) -> str:
-        """压成一行给 system prompt。中文标签比字段名好读，模型少犯错。"""
+        """面板与视觉诊断使用的单行摘要。"""
         parts = [f"模式={self.mode}", f"姿态={self.posture}"]
         if self.arm:
             parts.append("灯头位置=(%.1f, %.1f, %.1f) 俯仰=%.0f"
@@ -98,7 +57,7 @@ class WorldState:
 
 @dataclass
 class ActionRecord:
-    """一次工具调用的结果，回填给模型看。"""
+    """记录单个执行步骤的结果。"""
 
     name: str
     args: dict[str, Any]
@@ -113,55 +72,10 @@ class ActionRecord:
         return f"{self.name}({arg}) → {verdict}{extra}"
 
 
-def render_system_prompt(persona: str, state: WorldState,
-                         actions: list[ActionRecord],
-                         memory: dict[str, str]) -> str:
-    """纯函数，方便单测。顺序固定：人格 → 硬规则 → 世界状态 → 最近动作 → 记忆。"""
-    blocks = [persona.strip()]
-
-    blocks.append(
-        "硬规则：\n"
-        "1. 你只能通过工具动作，绝不能自己编造关节角度或直接给舵机数值。\n"
-        "2. 坐标单位是厘米，原点在底座，x 向前、y 向左、z 向上。用户明确要求指向并给出完整坐标时，调用 arm_point_at，由程序核对限位。仅查询物品位置时用 vision_find。\n"
-        "3. 涉及安全（越界、会撞到人、看不懂指令）时，宁可不做，也要说清原因。\n"
-        "4. 用户没让你动的时候不要主动动机械臂，只回答；闲聊、问候、提问时不要调用任何工具。\n"
-        "5. 用户明确要求执行动作或查询工具数据时，输出对应的工具调用；每次调用工具时正文里也要带一句简短自然的中文确认，不能留空。调用前不要用文字宣称完成。\n"
-        "6. 工具返回失败时，把失败原因照实告诉用户（例如「视觉没接入，查不到位置」），"
-        "绝不说「好了」「已经照过去了」。宁可承认做不到，也不要编造成功。"
-    )
-
-    blocks.append("当前状态：" + state.to_line())
-
-    if actions:
-        blocks.append("刚才做了什么：\n" + "\n".join("- " + a.to_line() for a in actions))
-
-    if memory:
-        kv = "；".join(f"{k}={v}" for k, v in list(memory.items())[:8])
-        blocks.append("记住的事：" + kv)
-
-    return "\n\n".join(blocks)
-
-
 class ContextManager:
-    """会话上下文的唯一持有者。runtime 每轮问它要快照，别自己拼 messages。
-
-    线程安全：只用一把粗锁。上下文操作都是微秒级，不值得更细的粒度。
-    """
-
-    def __init__(self, persona: str = DEFAULT_PERSONA, max_turns: int = 6,
-                 max_chars: int = 6000, max_actions: int = 3,
-                 memory_size: int = 32,
-                 now_fn: Callable[[], datetime] | None = None):
-        self.persona = persona
-        self.max_turns = max(1, max_turns)
-        self.max_chars = max(500, max_chars)
+    def __init__(self, max_actions: int = 3):
         self.state = WorldState()
-        self._history: deque[dict] = deque()
         self._actions: deque[ActionRecord] = deque(maxlen=max_actions)
-        self._memory: OrderedDict[str, str] = OrderedDict()
-        self._memory_size = memory_size
-        self._summary: str = ""      # 被裁掉的历史压成的一句话
-        self._now = now_fn or datetime.now
 
     # ---------------- 世界状态 ----------------
     def update_world(self, **kwargs: Any) -> None:
@@ -175,6 +89,14 @@ class ContextManager:
     def set_objects(self, objects: list[dict]) -> None:
         self.state.objects = list(objects or [])
         self.state.vision_ts = time.time()
+
+    def clear_objects(self) -> None:
+        """视觉结果过期或视觉进程退出：清空物品并把视觉退回「未接入」。
+
+        不能留着旧坐标——模型会拿几秒前的数据去照准。
+        """
+        self.state.objects = []
+        self.state.vision_ts = None
 
     @property
     def vision_ready(self) -> bool:
@@ -206,81 +128,8 @@ class ContextManager:
             self.state.online = not (a and a[0] == "down")
 
     # ---------------- 对话流水 ----------------
-    def note_utterance(self, text: str) -> None:
-        text = (text or "").strip()
-        if text:
-            self._history.append({"role": "user", "content": text})
-
-    def note_reply(self, text: str) -> None:
-        text = (text or "").strip()
-        if text:
-            self._history.append({"role": "assistant", "content": text})
-
     def note_action(self, name: str, args: dict | None = None,
-                    ok: bool = True, detail: str = "") -> None:
-        self._actions.append(ActionRecord(name, args or {}, ok, detail))
-
-    # ---------------- 记忆 ----------------
-    def remember(self, key: str, value: str) -> None:
-        self._memory[key] = str(value)
-        self._memory.move_to_end(key)
-        while len(self._memory) > self._memory_size:
-            self._memory.popitem(last=False)
-
-    def recall(self, key: str, default: str = "") -> str:
-        if key in self._memory:
-            self._memory.move_to_end(key)
-            return self._memory[key]
-        return default
-
-    # ---------------- 裁剪 ----------------
-    def _compact(self) -> None:
-        """超轮次或超字数时，从最早的对话开始压。
-
-        不调 LLM 做摘要——那要多一次网络往返，还会在断网时把整条链路卡住。
-        这里只做机械压缩：保留「用户说了什么」的骨架，丢掉寒暄。
-        """
-        def chars() -> int:
-            return sum(len(m["content"]) for m in self._history) + len(self._summary)
-
-        while self._history and (len(self._history) > self.max_turns * 2 or chars() > self.max_chars):
-            old = self._history.popleft()
-            piece = ("用户：" if old["role"] == "user" else "我：") + old["content"]
-            piece = piece[:60]
-            self._summary = (self._summary + "；" + piece) if self._summary else piece
-            if len(self._summary) > 400:
-                self._summary = "…" + self._summary[-380:]
-
-    # ---------------- 输出 ----------------
-    def messages(self, utterance: str | None = None) -> list[dict]:
-        """组装成 OpenAI / DashScope 通用的 messages 列表。
-
-        utterance 给了就临时追加一条 user（还没入库），方便「先请求、后落库」，
-        失败重试时不会在历史里留下重复的用户消息。
-        """
-        self._compact()
-        msgs: list[dict] = [{"role": "system",
-                             "content": render_system_prompt(
-                                 self.persona, self.state,
-                                 list(self._actions), dict(self._memory))}]
-        if self._summary:
-            msgs.append({"role": "system", "content": "更早的对话摘要：" + self._summary})
-        msgs.extend(dict(m) for m in self._history)
-        if utterance and utterance.strip():
-            msgs.append({"role": "user", "content": utterance.strip()})
-        return msgs
-
-    def snapshot(self, utterance: str | None = None) -> Context:
-        """给 Brain.handle() 用的信封。history 已裁剪，objects/posture 是当前值。"""
-        self._compact()
-        return Context(
-            history=self.messages(utterance),
-            objects=list(self.state.objects),
-            posture=self.state.posture,
-            mode=self.state.mode,
-            now=self._now().strftime("%H:%M"),
-        )
-
-    def stats(self) -> dict:
-        return {"turns": len(self._history) // 2, "actions": len(self._actions),
-                "memory": len(self._memory), "summarized": bool(self._summary)}
+                    ok: bool = True, detail: str = "") -> ActionRecord:
+        record = ActionRecord(name, args or {}, ok, detail)
+        self._actions.append(record)
+        return record

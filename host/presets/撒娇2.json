@@ -1,0 +1,55 @@
+{
+  "version": 2,
+  "name": "撒娇2",
+  "label": "撒娇2",
+  "loop": false,
+  "steps": [
+    {
+      "x": 25.4,
+      "y": -12.9,
+      "z": 26.4,
+      "pitch": 0.0,
+      "move_ms": 800,
+      "hold_ms": 100
+    },
+    {
+      "x": 28.7,
+      "y": 8.8,
+      "z": 27.0,
+      "pitch": 0.0,
+      "move_ms": 800,
+      "hold_ms": 100
+    },
+    {
+      "x": 25.8,
+      "y": 7.7,
+      "z": 27.2,
+      "pitch": -7.7,
+      "move_ms": 800,
+      "hold_ms": 100
+    },
+    {
+      "x": 21.8,
+      "y": -13.0,
+      "z": 27.5,
+      "pitch": -7.7,
+      "move_ms": 800,
+      "hold_ms": 100
+    },
+    {
+      "x": 22.3,
+      "y": -0.4,
+      "z": 29.4,
+      "pitch": -7.7,
+      "move_ms": 800,
+      "hold_ms": 100
+    }
+  ],
+  "metadata": {
+    "description": "撒娇2",
+    "enabled": true,
+    "allow_autonomous": true,
+    "restore_pose": false,
+    "restore_light": false
+  }
+}

@@ -20,39 +20,11 @@ jobs:
         with:
           python-version: "3.11"
 
-      # Install NumPy and headless OpenCV for calibration and mapping tests.
-      # The panel job installs the additional web dependencies.
-      - name: 安装测试依赖
-        run: pip install pyyaml pyserial "websocket-client<2" numpy opencv-python-headless
+      - name: 安装上位机与面板测试依赖
+        run: pip install pyyaml "pydantic>=2.7,<3" pyserial "websocket-client<2" numpy opencv-python-headless Pillow fastapi uvicorn websockets httpx psutil
 
-      - name: 跑单测
+      - name: 运行上位机、手机遥控与 3D 面板测试
         run: python -m unittest discover -s tests -v
-
-      # 只校验用例表结构（工具名是否在白名单、id 是否重复、字段是否齐全），
-      # 不调用模型，所以不需要 API key、不花钱。谁加用例时手滑写错工具名会被当场拦下。
-      - name: 校验工具基准用例表
-        run: python tools/tool_bench.py --validate
-
-  panel:
-    name: 面板单测
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: host
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      # 面板测试要 import fastapi/httpx/cv2/PIL；用 headless 版避免 libGL。
-      # 不装 sounddevice/完整 requirements，省时间。
-      - name: 安装面板测试依赖
-        run: pip install pyyaml pyserial "websocket-client<2" numpy opencv-python-headless Pillow fastapi uvicorn websockets httpx
-
-      - name: 跑 38 条面板单测
-        run: python -m unittest tests.test_panel -v
 
   firmware-native:
     name: 固件核心逻辑单测

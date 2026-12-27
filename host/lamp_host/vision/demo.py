@@ -14,9 +14,7 @@
 
 * 绿框 = 检测到的物品（框上方是 id/名称/置信度，框下方是 (x, y, z) cm 坐标；无深度时显示原因）；
 * 红框 = 人；骨架按 COCO-17 画，只画置信度够的点；
-* 左上角显示前倾角、是否驼背、FPS；底部显示当前坐标所属坐标系：
-  xy 偏移为 0 时是纸张坐标系（=灯座桌面系），非 0 时是灯座桌面系。
-* 坐标来自 ``settings.yaml`` 的 ``calibration.paper_offset_cm``（由 calib_T.py 写进 T）。
+* 手机 ArUco 标定生成本轮外参，结合深度计算物品在灯座桌面系的位置。
 
 JSON 契约见 ``vision/engine.py`` 的模块文档；每一帧都打印会刷屏，默认 1 秒打一条。
 """
@@ -30,7 +28,7 @@ from pathlib import Path
 from ..config import settings
 from ..video.source import UvcSource
 from .engine import VisionEngine
-from .statefile import write_state
+from .statefile import write_bytes, write_state
 from .aiview import to_ai_snapshot
 
 # COCO-17 骨架连线（0 鼻, 1/2 眼, 3/4 耳, 5/6 肩, 7/8 肘, 9/10 腕,
@@ -121,8 +119,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="每隔几秒打一条 JSON（0 = 不打）")
     ap.add_argument("--jsonl", default=None, help="把每帧 JSON 追加写到这个文件")
     ap.add_argument("--state", default=None,
-                    help="每秒整份覆盖写这个 JSON 文件（给其他进程轮询最新状态）")
-    ap.add_argument("--state-every", type=float, default=1.0,
+                    help="定期整份覆盖写这个 JSON 文件（给其他进程轮询最新状态）")
+    ap.add_argument("--ready-file", help="首次写出已标定的深度帧后通知启动器")
+    ap.add_argument("--state-every", type=float, default=0.15,
                     help="--state 的覆盖间隔（秒）")
     ap.add_argument("--ai-state", default=None,
                     help="给大模型看的最新场景快照（scene_v1）每 --ai-every 秒覆盖写")
@@ -132,6 +131,12 @@ def main(argv: list[str] | None = None) -> int:
                     help="--ai-state/--ai-jsonl 的写入间隔（秒，默认 2）")
     ap.add_argument("--overlay-url", default=None,
                     help="把结果推到面板，如 http://127.0.0.1:8080")
+    ap.add_argument("--video-out", default=None,
+                    help="把最新彩色帧写成 JPEG 文件（如 runs/frame.jpg），供面板 MJPEG 直播")
+    ap.add_argument("--video-fps", type=float, default=10.0,
+                    help="--video-out 的帧率上限（默认 10）")
+    ap.add_argument("--video-quality", type=int, default=75,
+                    help="--video-out 的 JPEG 质量（默认 75）")
     ap.add_argument("--duration", type=float, default=0.0, help="跑几秒后退出（0=一直跑）")
     ap.add_argument("--no-window", action="store_true", help="无头模式（服务器/CI）")
     ap.add_argument("--depth", action="store_true", default=None,
@@ -194,6 +199,10 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             print(f"[vision] 深度打开失败：{exc}；本次退回无深度近似坐标")
             depth_src = None
+    if depth_src is None and a.ready_file:
+        src.close()
+        print("[vision] 本轮要求已标定深度，未能打开深度设备。")
+        return 2
     if depth_src is None:
         print("[vision] 未启用深度：坐标为 pixel_to_desk 近似（mode=approx，z=0）")
     out_path = Path(a.jsonl) if a.jsonl else None
@@ -204,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
     if state_path:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"[vision] 最新状态每 {a.state_every:g} 秒覆盖写到 {state_path}")
+    video_path = Path(a.video_out) if a.video_out else None
+    if video_path:
+        video_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[vision] 实时画面每 {a.video_fps:g} fps 写到 {video_path}（供面板直播）")
     ai_state = Path(a.ai_state) if a.ai_state else None
     ai_log = Path(a.ai_jsonl) if a.ai_jsonl else None
     for _p in (ai_state, ai_log):
@@ -221,7 +234,12 @@ def main(argv: list[str] | None = None) -> int:
     start = time.monotonic()
     last_print = 0.0
     last_overlay = 0.0
+    last_video = 0.0
+    last_video_err = -1e9
+    video_interval = 1.0 / max(1.0, float(a.video_fps or 10.0))
     last_state = 0.0
+    last_state_err = -1e9
+    retry_depth_at = 0.0
     last_ai = 0.0
     fps = 0.0
     n = 0
@@ -234,17 +252,22 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 fr = src.read(timeout=1.0)
                 if fr is None:
+                    empty = engine.process(None)
+                    if state_path:
+                        try:
+                            write_state(state_path, empty)
+                        except OSError:
+                            pass
                     time.sleep(0.01)
                     continue
 
                 df = None
-                if depth_src is not None:
+                if depth_src is not None and t0 >= retry_depth_at:
                     try:
                         _, df = depth_src.read()
                     except Exception as exc:
-                        print(f"[vision] 读深度失败：{exc}；后面按无深度处理")
-                        depth_src = None
-                        df = None
+                        print(f"[vision] 读深度失败：{exc}，暂停照射并在 1 秒后重试")
+                        retry_depth_at = time.monotonic() + 1.0
                 payload = engine.process(fr.image, depth=df)
                 n += 1
                 dt = time.monotonic() - t0
@@ -256,9 +279,31 @@ def main(argv: list[str] | None = None) -> int:
                     last_state = time.monotonic()
                     try:
                         write_state(state_path, payload, indent=2)
-                    except OSError as exc:   # 被别的程序锁住时不要拖垮 demo
-                        print(f"[vision] 写 {state_path} 失败：{exc}，后续不再尝试")
-                        state_path = None
+                        if a.ready_file and df is not None and engine._calibration() is not None:
+                            # 启动器收到信号会移走临时标定文件，本进程固定使用本轮已加载的外参。
+                            engine.calib_file = ""
+                            Path(a.ready_file).touch()
+                            a.ready_file = None
+                    except OSError as exc:   # 被别的程序短暂占用/锁住：下个周期继续重试，别永久停写
+                        now = time.monotonic()
+                        if now - last_state_err >= 10.0:
+                            print(f"[vision] 写 {state_path} 失败：{exc}（稍后重试）")
+                            last_state_err = now
+                if video_path and time.monotonic() - last_video >= video_interval:
+                    last_video = time.monotonic()
+                    try:
+                        import cv2 as _cv2
+                        ok, buf = _cv2.imencode(
+                            ".jpg", fr.image,
+                            [int(_cv2.IMWRITE_JPEG_QUALITY),
+                             max(30, min(95, int(a.video_quality)))])
+                        if ok:
+                            write_bytes(video_path, buf.tobytes())
+                    except OSError as exc:
+                        now = time.monotonic()
+                        if now - last_video_err >= 10.0:
+                            print(f"[vision] 写 {video_path} 失败：{exc}（稍后重试）")
+                            last_video_err = now
                 if (ai_state or ai_log) and time.monotonic() - last_ai >= a.ai_every:
                     last_ai = time.monotonic()
                     snap = to_ai_snapshot(payload)

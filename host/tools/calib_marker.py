@@ -131,6 +131,8 @@ def main() -> int:
     ap.add_argument("--desk-height", type=float, default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-frame", default=None)
+    ap.add_argument("--auto-continue", action="store_true",
+                    help="成功后自动关闭标定窗口并返回启动器")
     ap.add_argument("--no-window", action="store_true")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
@@ -156,6 +158,7 @@ def main() -> int:
     vfov = float(dcfg.get("color_vfov_deg", 51.7))
     out_path = Path(args.out) if args.out else ROOT / "calib" / "latest_T.json"
     frame_path = Path(args.save_frame) if args.save_frame else ROOT / "runs" / "calib_marker_frame.png"
+    frame_path.parent.mkdir(parents=True, exist_ok=True)
     ci_override = None
     if args.color_intrinsics:
         vals = [float(x) for x in args.color_intrinsics.split(",")]
@@ -163,7 +166,9 @@ def main() -> int:
             print("--color-intrinsics 需要 fx,fy,cx,cy 四个数")
             return 2
         ci_override = vals
-    color_intr = _load_color_intrinsics(out_path, dcfg, args.width, args.height, ci_override)
+    # 总入口输出到本轮独立目录，仅沿用相机内参，不读取旧桌面变换 T。
+    source = ROOT / (dcfg.get("calib") or "calib/latest_T.json") if args.auto_continue else out_path
+    color_intr = _load_color_intrinsics(source, dcfg, args.width, args.height, ci_override)
     if color_intr:
         print(f"[marker] 彩色内参：fx={color_intr['fx']:.2f} fy={color_intr['fy']:.2f} "
               f"cx={color_intr['cx']:.2f} cy={color_intr['cy']:.2f}（来自已有标定）")
@@ -331,12 +336,17 @@ def main() -> int:
         print("[marker] 预览窗口已打开：把手机平放、屏幕朝上显示标记；出现绿框后按 空格/C 标定，Q/ESC 退出")
         win, rwin = "calib_marker", "calib_marker_result"
         last = None
+        deadline = time.monotonic() + 30
         while True:
             fr = src.read(timeout=0.5)
             if fr is None:
+                if time.monotonic() >= deadline:
+                    print("[marker] 30 秒未收到相机画面，请检查相机连接和占用。")
+                    return 1
                 if cv2.waitKey(1) & 0xFF in (27, ord("q"), ord("Q")):
                     break
                 continue
+            deadline = time.monotonic() + 30
             gray = cv2.cvtColor(fr.image, cv2.COLOR_BGR2GRAY)
             found = _detect_marker(cv2, gray, det, args.marker_id)
             if found is None:
@@ -390,6 +400,8 @@ def main() -> int:
                 write_state(out_path, payload, indent=2)
                 print(f"[marker] 标定成功：残差均值 {calib.residual_mm['mean']}mm、最大 {calib.residual_mm['max']}mm")
                 print(f"[marker] 已写入 {out_path}")
+                if args.auto_continue:
+                    return 0
                 # 结果窗口一直停留，按 Q/ESC 或关闭窗口才退出
                 res = overlay(image0, px, f"T ok: rms={calib.residual_mm['mean']}mm max={calib.residual_mm['max']}mm",
                               True, "Press Q/ESC or close this window to exit")

@@ -37,7 +37,61 @@ class VideoSource(Protocol):
     def meta(self) -> dict: ...
 
 
-class RtspSource:
+class _FrameSource:
+    """只保存最新帧，所有视频来源共用读取和订阅逻辑。"""
+    def __init__(self, url: str):
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._frame: Frame | None = None
+        self._seq = 0
+        self._subs: list[Callable[[Frame], None]] = []
+        self._meta = {"url": url, "width": 0, "height": 0, "fps": 0.0}
+
+    def _publish(self, img, now: float) -> None:
+        self._seq += 1
+        frame = Frame(image=img, ts=now, index=self._seq)
+        with self._lock:
+            self._frame = frame
+        for callback in self._subs:
+            try:
+                callback(frame)
+            except Exception:
+                pass
+
+    def read(self, timeout: float = 0.0) -> Frame | None:
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if self._frame is not None:
+                    return self._frame
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.01)
+
+    def subscribe(self, cb: Callable[[Frame], None]) -> None:
+        self._subs.append(cb)
+
+    @property
+    def meta(self) -> dict:
+        return dict(self._meta)
+
+
+class _CaptureSource(_FrameSource):
+    def __init__(self, url: str):
+        super().__init__(url)
+        self._cap = None
+
+    def _release(self) -> None:
+        if self._cap is not None:
+            try:
+                self._cap.release()
+            except Exception:
+                pass
+            self._cap = None
+
+
+class RtspSource(_CaptureSource):
     """OpenCV 拉 RTSP，后台线程解码，只保留最新一帧。
 
     不做帧队列：视觉要的是「现在」，积压的旧帧只会让联动变慢。
@@ -56,14 +110,7 @@ class RtspSource:
             ("rtsp://", "http://", "https://", "udp://", "rtmp://"))
         self._frame_interval = 0.0
         self._want = (width, height)
-        self._cap = None
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._frame: Frame | None = None
-        self._seq = 0
-        self._subs: list[Callable[[Frame], None]] = []
-        self._meta = {"url": url, "width": 0, "height": 0, "fps": 0.0}
+        super().__init__(url)
 
     # ---------------- 生命周期 ----------------
     def open(self) -> None:
@@ -81,14 +128,6 @@ class RtspSource:
         self._release()
 
     # ---------------- 内部 ----------------
-    def _release(self) -> None:
-        if self._cap is not None:
-            try:
-                self._cap.release()
-            except Exception:
-                pass
-            self._cap = None
-
     def _loop(self) -> None:
         import cv2
         while not self._stop.is_set():
@@ -111,41 +150,15 @@ class RtspSource:
                 self._stop.wait(self.reconnect_s)
                 continue
 
-            self._seq += 1
-            fr = Frame(image=img, ts=time.monotonic(), index=self._seq)
-            with self._lock:
-                self._frame = fr
-            for cb in self._subs:
-                try:
-                    cb(fr)
-                except Exception:
-                    pass
+            self._publish(img, time.monotonic())
 
             if self._frame_interval:
                 wait = self._frame_interval - (time.monotonic() - started)
                 if wait > 0:
                     self._stop.wait(wait)
 
-    # ---------------- 对外 ----------------
-    def read(self, timeout: float = 0.0) -> Frame | None:
-        deadline = time.monotonic() + timeout
-        while True:
-            with self._lock:
-                if self._frame is not None:
-                    return self._frame
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.01)
 
-    def subscribe(self, cb: Callable[[Frame], None]) -> None:
-        self._subs.append(cb)
-
-    @property
-    def meta(self) -> dict:
-        return dict(self._meta)
-
-
-class UvcSource:
+class UvcSource(_CaptureSource):
     """UVC 摄像头（PC 自带 / 深度相机的 RGB）取流，契约与 ``RtspSource`` 一致。
 
     * Windows 用 DirectShow 打开，比 MSMF 快且稳；Linux 用 V4L2；
@@ -166,14 +179,7 @@ class UvcSource:
         self.mjpg = bool(mjpg)
         self._want = (int(width), int(height), float(fps))
         self._backend = backend
-        self._cap = None
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
-        self._lock = threading.Lock()
-        self._frame: Frame | None = None
-        self._seq = 0
-        self._subs: list[Callable[[Frame], None]] = []
-        self._meta = {"url": f"uvc:{index}", "width": 0, "height": 0, "fps": 0.0}
+        super().__init__(f"uvc:{index}")
 
     # ---------------- 生命周期 ----------------
     def open(self) -> None:
@@ -188,14 +194,6 @@ class UvcSource:
         self._release()
 
     # ---------------- 内部 ----------------
-    def _release(self) -> None:
-        if self._cap is not None:
-            try:
-                self._cap.release()
-            except Exception:
-                pass
-            self._cap = None
-
     def _resolve_source(self, cv2):
         """数字原样用；"astra"/"orbbec"/"auto"/设备名片段按 DirectShow 名称表解析成序号。
 
@@ -326,31 +324,66 @@ class UvcSource:
                 self._stop.wait(self.reconnect_s)
                 continue
 
-            self._seq += 1
-            fr = Frame(image=img, ts=time.monotonic(), index=self._seq)
-            with self._lock:
-                self._frame = fr
-            for cb in self._subs:
-                try:
-                    cb(fr)
-                except Exception:
-                    pass
+            self._publish(img, time.monotonic())
 
-    # ---------------- 对外 ----------------
-    def read(self, timeout: float = 0.0) -> Frame | None:
-        deadline = time.monotonic() + timeout
-        while True:
-            with self._lock:
-                if self._frame is not None:
-                    return self._frame
-            if time.monotonic() >= deadline:
-                return None
-            time.sleep(0.01)
 
-    def subscribe(self, cb: Callable[[Frame], None]) -> None:
-        self._subs.append(cb)
+class FileFrameSource(_FrameSource):
+    """读取视觉进程原子写出的最新 JPEG（如 ``runs/frame.jpg``），契约同 ``RtspSource``。
 
-    @property
-    def meta(self) -> dict:
-        return dict(self._meta)
+    为什么走文件而不是让面板再开一次 UVC：Astra Pro 的彩色通道被视觉进程独占，
+    同一摄像头不能被两个进程同时打开；vision.demo 每帧写一张 JPEG（临时文件+替换），
+    面板的编码线程盯着 mtime，有新图就解码并叠加坐标/原点。
+    """
 
+    def __init__(self, path: str, poll_s: float = 0.02):
+        self.url = str(path or "")
+        self.poll_s = max(0.005, float(poll_s))
+        super().__init__(self.url)
+        self._sig = None
+        self._stamps: list[float] = []
+
+    # ---------------- 生命周期 ----------------
+    def open(self) -> None:
+        if not self.url or (self._thread and self._thread.is_alive()):
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="frame-file", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=2.0)
+            self._thread = None
+
+    # ---------------- 内部 ----------------
+    def _loop(self) -> None:
+        import cv2
+        import numpy as np
+        from pathlib import Path
+        target = Path(self.url)
+        while not self._stop.is_set():
+            try:
+                st = target.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                if sig != self._sig:
+                    raw = target.read_bytes()
+                    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        self._sig = sig
+                        now = time.monotonic()
+                        self._publish(img, now)
+                        self._stamps = [t for t in self._stamps if now - t <= 2.0]
+                        self._stamps.append(now)
+                        fps = 0.0
+                        if len(self._stamps) >= 2:
+                            span = max(1e-6, self._stamps[-1] - self._stamps[0])
+                            fps = round((len(self._stamps) - 1) / span, 1)
+                        h, w = img.shape[:2]
+                        self._meta = {"url": self.url, "width": int(w), "height": int(h),
+                                      "fps": float(fps)}
+            except OSError:
+                pass
+            except Exception:
+                pass
+            self._stop.wait(self.poll_s)

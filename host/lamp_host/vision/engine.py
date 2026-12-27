@@ -55,6 +55,7 @@ from .base import Detection, HunchMonitor, detections_to_ctx, pixel_to_desk
 from .posture import estimate as estimate_posture
 from .stabilize import CoordinateStabilizer
 from .track import BoxTracker
+from .memory import DeskMemory
 from .yolo import YoloDetector, YoloPose
 
 
@@ -81,6 +82,9 @@ class VisionEngine:
         cfg = cfg or {}
         v = settings.get(cfg, "vision", {}) or {}
         self.cfg = v
+        self.memory = DeskMemory(v.get("memory_ttl_s"))
+        self._calib_stamp = None
+        self._memory_frame = None
         self.conf = float(v.get("conf", 0.35))
         self.threshold = float(v.get("hunch_angle_deg", 25.0))
         self.span_cm = float(v.get("desk_span_cm", 40.0))
@@ -157,6 +161,9 @@ class VisionEngine:
         不会假装有测量值。
         """
         if frame is None:
+            if self.stabilizer:
+                self.stabilizer.reset()
+            self.memory.reset()
             return self._empty_payload()
 
         mode = "depth" if depth is not None else "approx"
@@ -180,8 +187,22 @@ class VisionEngine:
 
         calib = self._calibration() if depth is not None else None
         now_ts = time.time() if now is None else float(now)
-        det_json = [self._det_to_json(d, i, depth, calib, (w, h), now=now_ts)
+        raw = []
+        det_json = [self._det_to_json(d, i, depth, calib, (w, h), now=now_ts, raw=raw)
                     for d, i in zip(dets, ids)]
+        memory = {}
+        if depth is not None and calib is not None:
+            key = (calib, w, h, depth.intr.width, depth.intr.height)
+            if self._memory_frame != key:
+                self.memory.reset()
+                self._memory_frame = key
+            memory["memory"] = self.memory.update(
+                raw, now_ts, lambda box: self._center_depth(box, depth, w, h))
+        elif self._memory_frame is not None:
+            self._memory_frame = None
+            if self.stabilizer:
+                self.stabilizer.reset()
+            self.memory.reset()
         if depth is not None and calib is not None and pose:
             self._pose_depth(pose, depth, calib, (w, h))
 
@@ -190,6 +211,7 @@ class VisionEngine:
             "ts": round(time.time(), 3),
             "frame": {"width": int(w), "height": int(h)},
             "detections": det_json,
+            **memory,
             "depth": {"available": depth is not None, "mode": mode},
             "pose": pose,
         }
@@ -197,6 +219,19 @@ class VisionEngine:
     # ---------------- 深度 ----------------
     def _calibration(self):
         """懒加载 4×4 外参；找不到就返回 None（坐标会标 no_calib）。"""
+        if self.calib_file:
+            try:
+                path = next((p for p in self._calib_candidates() if p.is_file()), None)
+                stamp = (path, path.stat().st_mtime_ns) if path else None
+            except OSError:
+                stamp = None
+            if stamp != self._calib_stamp:
+                self._calib_stamp = stamp
+                self._calib_loaded = False
+                self.color_intrinsics = None
+                self.memory.reset()
+                if self.stabilizer:
+                    self.stabilizer.reset()
         if not self._calib_loaded:
             self._calib_loaded = True
             self._calib = None
@@ -205,7 +240,10 @@ class VisionEngine:
                 for cand in self._calib_candidates():
                     if cand.is_file():
                         self._load_calib_fov(cand)
-                        self._calib = Calib.load(cand)
+                        try:
+                            self._calib = Calib.load(cand)
+                        except (ValueError, OSError, KeyError, TypeError):
+                            self._calib = None
                         break
         return self._calib
 
@@ -233,9 +271,19 @@ class VisionEngine:
         here = Path(__file__).resolve().parents[2]      # host/
         return [p, here / p, Path.cwd() / p]
 
+    def _center_depth(self, box, depth, w, h):
+        from .depth import color_box_to_depth_box, sample_depth
+        x, y, r, b = color_box_to_depth_box(
+            box, w, h, depth.intr, hfov_deg=self.color_hfov,
+            vfov_deg=self.color_vfov, color_intrinsics=self.color_intrinsics)
+        dx, dy = (r-x)//4, (b-y)//4
+        z, count = sample_depth(depth.depth_mm, (x+dx, y+dy, r-dx, b-dy),
+                                max_mm=self.max_mm)
+        return z if count >= 30 else None
+
     def _det_to_json(self, d: Detection, det_id: int,
                      depth: Any, calib: Any, frame_size=None,
-                     now: float | None = None) -> dict:
+                     now: float | None = None, raw=None) -> dict:
         box = list(d.box) if d.box else None
         center = ([round((box[0] + box[2]) / 2.0, 1),
                    round((box[1] + box[3]) / 2.0, 1)] if box else None)
@@ -266,6 +314,16 @@ class VisionEngine:
                 min_points=self.min_points, max_mm=self.max_mm)
             m.update({"frame": "desk", "unit": "cm", "mode": "depth"})
             item.update(m)
+            if raw is not None:
+                # 用深度相机内参和中心深度估算物品长边，单位 cm。
+                observed = dict(item)
+                if item.get("valid") and depth.intr.fx > 0 and depth.intr.fy > 0:
+                    mm = self._center_depth(box, depth, fw, fh)
+                    if mm:
+                        x1, y1, x2, y2 = box_d
+                        observed["size_cm"] = round(mm / 10 * max(
+                            (x2-x1)/depth.intr.fx, (y2-y1)/depth.intr.fy), 1)
+                raw.append(observed)
             if self.stabilizer is not None and item.get("valid"):
                 st = self.stabilizer.update(
                     det_id, item.get("x"), item.get("y"), item.get("z"),

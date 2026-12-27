@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#f5f6ef"><title>小灯 · 展示遥控</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6ef;color:#183e38;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Microsoft YaHei",sans-serif;-webkit-tap-highlight-color:transparent}
+main{max-width:540px;margin:auto;padding:calc(15px + env(safe-area-inset-top)) 18px 160px}
+[hidden]{display:none!important}button,input{font:inherit;color:inherit}button{cursor:pointer;touch-action:manipulation;border:0;border-radius:16px;min-height:48px;background:#fff;font-weight:650;padding:10px 12px;transition:transform .1s}
+button:active{transform:scale(.96)}button:disabled{opacity:.46;cursor:default}header,.row,nav,.status,footer div{display:flex;align-items:center;justify-content:space-between;gap:8px}
+header{margin:4px 0 17px}h1{margin:0;font-size:22px;font-weight:800;letter-spacing:.5px}h2{font-size:17px;margin:21px 0 12px}small{font-size:12px;color:#607770;font-weight:500}
+mark{font-size:12px;font-weight:700;background:#e2e9de;color:#576a63;border-radius:24px;padding:6px 10px}
+mark.live{background:#d6efbc;color:#2b592a}.logo{display:inline-grid;place-content:center;width:34px;height:34px;color:#d7f888;background:#15483e;border-radius:12px;margin-right:8px;vertical-align:middle}
+.status{background:#164d43;border-radius:22px;padding:17px;color:white;position:relative;overflow:hidden;min-height:124px}
+.status small{color:#c1dacd}.status strong{font-size:23px;display:block;margin:5px 0;max-width:225px}
+.status svg{width:115px;height:110px;position:absolute;right:4px;bottom:0}
+nav{margin:17px 0;background:#e5eae0;border-radius:16px;padding:4px;gap:0}nav button{background:none;flex:1;padding:7px;min-height:40px;color:#62736b;border-radius:13px}
+nav button.selected{background:white;color:#164d43;box-shadow:0 2px 4px #164d4310}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.grid.three{grid-template-columns:repeat(3,minmax(0,1fr))}
+.grid button,.card{border:1px solid #dde4d9;box-shadow:0 2px 1px #25443905;overflow-wrap:anywhere}
+#scenes button{text-align:left;padding:14px;min-height:122px;display:flex;flex-direction:column;align-items:flex-start;justify-content:space-between}
+#scenes h2{grid-column:1/-1;margin:8px 0 0}
+#scenes [data-scene=welcome],#scenes [data-scene=proud]{background:#e3f5ba}
+#scenes [data-scene=angry],#scenes [data-scene=phone]{background:#ffe1cb}
+#scenes [data-scene=shy]{background:#ffe1e4}
+#scenes [data-scene=night]{background:#e4e3fb}
+#scenes [data-scene=curious],#scenes [data-scene=study]{background:#daefe9}
+#scenes b{font-size:17px;margin:8px 0 1px}#scenes i{font-style:normal;font-size:12px}
+.icon{display:inline-flex;align-items:center;justify-content:center;background:#153f3810;border-radius:12px;width:36px;height:36px}
+#scenes .row{width:100%}#scenes small{color:#52675d}.card{border-radius:18px;background:white;padding:16px}
+#actions button,#presets button{min-height:57px}.on,button.primary{background:#164d43;color:#fff}
+.card p{margin:4px 0 10px}input[type=range]{accent-color:#226a54;width:100%;height:32px;margin:2px 0 12px}
+footer{position:fixed;bottom:0;left:0;right:0;background:#fffefa;border-top:1px solid #d8ded4;padding:10px 18px calc(13px + env(safe-area-inset-bottom));z-index:3}
+footer div,#msg{max-width:504px;margin:auto}#msg{font-size:13px;line-height:18px;overflow:auto;max-height:54px;margin-bottom:9px}#msg.error{color:#ab322c}
+footer button{flex:1;background:#e9efe6;font-size:16px}#stop{flex:1.4;background:#b93832;color:white}
+#login{margin:12vh auto 0;max-width:380px}#login input{font:24px monospace;letter-spacing:4px;text-align:center;width:100%;border:1px solid #bccdc3;padding:14px;border-radius:14px;margin:14px 0}
+#login button,.wide{width:100%}#problem{color:#ab322c}.quiet{background:#e7eee6}#tracking{margin-top:10px}
+@media(max-width:360px){main{padding-left:12px;padding-right:12px}.status svg{width:88px}#scenes button{padding:11px}button{padding:8px;font-size:14px}.status strong{max-width:175px}}
+#spot{display:grid;grid-template-columns:repeat(3,1fr);gap:7px;margin:12px 0}
+#spot button{padding:8px;background:#e6f1e9}
+#spot [data-dir="forward"],#spot [data-dir="backward"]{grid-column:2}
+#spot [data-dir="left"]{grid-column:1}
+#spot #centerSpot{background:#164d43;color:white}
+#spotStep{border:1px solid #cbd8ce;border-radius:10px;padding:8px;background:#fff;color:inherit;font:inherit}
+</style></head>
+<body><main>
+<header><h1><span class="logo">◒</span>小灯遥控</h1><mark id="badge">等待连接</mark></header>
+<div id="login" class="card"><h2>连接电脑上的小灯</h2><small>输入电脑展示页上的 4 位配对码</small>
+<input id="pin" type="text" inputmode="numeric" maxlength="4" autocomplete="one-time-code" placeholder="0000" aria-label="配对码">
+<button class="primary" id="pair">配对</button><p id="problem" role="alert"></p></div>
+<div id="app" hidden>
+<div class="status"><div><small id="mode">机械臂状态</small><strong id="arm">正在连接</strong><small id="light">灯光数据待更新</small></div>
+<svg viewBox="0 0 130 125" aria-hidden="true">
+<path d="M32 66L0 118H69L56 62" fill="#def496" opacity=".16"/>
+<ellipse cx="57" cy="113" rx="53" ry="6" fill="#103c34"/>
+<path d="M86 103L105 61L64 32L49 49" stroke="#b6d6bf" fill="none" stroke-width="10" stroke-linejoin="round"/>
+<g fill="#efefd7" stroke="#164d43" stroke-width="3"><circle cx="105" cy="61" r="10"/><circle cx="64" cy="32" r="8"/><path d="M57 112Q57 98 78 98H95Q113 98 113 112Z"/></g>
+<g transform="rotate(23 44 56)"><path d="M15 66Q17 33 44 33Q71 33 73 66Z" fill="#e4fc96"/><ellipse cx="44" cy="66" rx="29" ry="6" fill="#fffde4"/><path d="M29 47v5m11-5v5" stroke="#173e34" stroke-width="4" stroke-linecap="round"/></g>
+<path d="M14 27l3 7 7 3-7 2-3 7-2-7-7-2 7-3Z" fill="#f3c47c"/></svg></div>
+<button class="wide quiet" id="tracking" hidden></button>
+<nav><button class="selected">展示场景</button><button>动作库</button><button>灯光设置</button></nav>
+<section><div class="row"><h2 style="margin:0 0 10px">开场与收尾</h2><small>电脑播报 · 配合动作</small></div>
+<div id="scenes" class="grid"></div>
+<h2>主动感知</h2><div class="row card"><div><b>自动提醒</b><br><small id="sense"></small></div><button id="reminders" class="quiet"></button></div>
+<p><small>展示场景由你手动触发，不计入真实检测。语音从电脑播放，请打开电脑扬声器。</small></p></section>
+<section hidden><h2>我的预设</h2><div id="presets" class="grid"></div><h2>基础动作</h2><div id="actions" class="grid three"></div>
+<h2>设备维护</h2><div class="card"><p id="pose"></p><button class="quiet wide" id="sync">回读舵机并同步姿态</button></div></section>
+<section hidden><div class="grid three" id="moods"></div><h2>光斑微调</h2><div class="card">
+<label class="row" for="spotStep">每次移动<select id="spotStep"><option value="1">1 厘米</option><option value="3" selected>3 厘米</option><option value="5">5 厘米</option><option value="10">10 厘米</option></select></label>
+<div id="spot"><button data-dir="forward">↑ 前</button><button data-dir="left">← 左</button>
+<button id="centerSpot" title="回到跟踪物品中心">居中</button><button data-dir="right">右 →</button><button data-dir="backward">↓ 后</button></div>
+<small id="offset"></small></div><h2>照明调节</h2><div class="card">
+<label class="row" for="bri">亮度 <b id="bv"></b></label><input id="bri" type="range" min="0" max="100">
+<label class="row" for="cct">色温 · 暖 → 冷 <b id="cv"></b></label><input id="cct" type="range" min="0" max="100">
+<button class="primary wide" id="apply">应用灯光</button></div><h2>光斑范围</h2>
+<div id="focus" class="grid three"></div><p><small>切换档位后，本次跟踪保持手动聚光。</small></p></section>
+</div></main>
+<footer hidden><p id="msg" role="status" aria-live="polite">正在连接</p><div>
+<button id="home">回零</button><button id="stop">■　急停</button></div></footer>
+<script>
+const $=id=>document.getElementById(id), footer=document.querySelector('footer');
+let key=sessionStorage.getItem('show')||'', state, sending=false, dirty=false, connected=false, toastUntil=0, layout='', polling=false;
+const icons={
+angry:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M6 8l4 2m4 0 4-2M9 11v1m6-1v1M8 17q4-4 8 0',
+shy:'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M6 10q2 2 4 0m4 0q2 2 4 0M5 14h2m10 0h2M10 16q2 2 4 0',
+curious:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0M15 15l6 6M8 8q0-3 3-2t-1 5m0 2v.2',
+proud:'M10 3l2.5 6 6 2-6 2.5L10 20l-2.5-6.5L1 11l6.5-2ZM19 2v5m-2.5-2.5h5M19 16v5m-2.5-2.5h5',
+study:'M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14',
+night:'M20 15A9 9 0 0 1 9 3a9 9 0 1 0 11 12ZM17 3v6m-3-3h6',
+
+phone:'M8 2h8q2 0 2 2v16q0 2-2 2H8q-2 0-2-2V4q0-2 2-2M11 19h2',
+strict:'M12 3L2 21h20L12 3M12 10v4m0 3v.2',
+posture:'M8 3a2 2 0 1 0 0 4 2 2 0 1 0 0-4M8 10v5q0 2 2 2h6l2 5M4 10v7q0 3 3 3h6M12 11h9M19 3v5m-2-2 2 2 2-2',
+rest:'M2 12Q12-2 22 12Q12 26 2 12ZM15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0',
+welcome:'M4 14V9q0-2 2-1l2 3V4q2-2 3 0v6-7q2-2 3 0v7-5q2-2 3 0v7-4q2-2 3 0v6a8 8 0 0 1-16 0',
+praise:'M12 2l3 7 7 1-5 5 1 7-6-4-6 4 1-7-5-5 7-1Z'};
+const msg=(s,bad=false)=>{$('msg').textContent=s;$('msg').className=bad?'error':'';};
+function login(){key='';sessionStorage.removeItem('show');$('login').hidden=false;$('app').hidden=footer.hidden=true;$('badge').textContent='请配对';}
+async function request(path, body, pin){
+  const ctl=new AbortController(), timer=setTimeout(()=>ctl.abort(),path==='/state'?3000:9000);
+  try{
+    const r=await fetch(path,{method:body?'POST':'GET',cache:'no-store',signal:ctl.signal,
+      headers:{'Content-Type':'application/json','X-Show-Key':key,'X-Show-Pin':pin||''},
+      body:body?JSON.stringify(body):undefined});
+    if(r.status===401){login();throw Error('配对已失效');}
+    const d=await r.json();
+    if(!r.ok)throw Error(d.detail||'请求被拒绝');return d;
+  }finally{clearTimeout(timer);}
+}
+async function pair(){
+  const pin=$('pin').value.trim();
+  if(!/^\d{4}$/.test(pin)){$('problem').textContent='请输入 4 位数字';return;}
+  $('pair').disabled=true;
+  try{const d=await request('/pair',{},pin);key=d.key;sessionStorage.setItem('show',key);$('pin').value='';$('problem').textContent='';await poll();}
+  catch(e){$('problem').textContent=e.message;}finally{$('pair').disabled=false;}
+}
+function button(parent,text,cmd,arg){
+  const b=document.createElement('button');b.textContent=text;b.onclick=()=>send(cmd,arg);
+  $(parent).append(b);return b;
+}
+function fill(d){
+  const next=JSON.stringify([d.scenes,d.actions,d.presets]);if(layout===next)return;layout=next;
+  for(const id of ['scenes','presets','actions','moods','focus'])$(id).replaceChildren();
+  const order=['welcome','night','angry','shy','curious','proud','study','rest','phone','strict','posture','praise'];
+  for(const id of order){
+    const s=d.scenes[id];if(!s)continue;
+    if(id==='angry'||id==='study'){
+      const h=document.createElement('h2');h.textContent=id==='angry'?'情绪表演':'学习与监督';$('scenes').append(h);
+    }
+    const b=button('scenes','','scene',id);
+    b.dataset.scene=id;
+    b.innerHTML='<div class="row"><span class="icon"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path/></svg></span><i>▶</i></div><b></b><small></small>';
+    b.querySelector('path').setAttribute('d',icons[id]);b.querySelector('b').textContent=s.title;
+    b.querySelector('small').textContent=s.action+' · 语音';b.title=s.text;
+  }
+  for(const [id,label] of Object.entries(d.presets))button('presets',label,'preset',id);
+  if(!$('presets').children.length)$('presets').textContent='暂无可用预设';
+  for(const [id,label] of Object.entries(d.actions))button('actions',label,'action',id);
+  for(const [name,brightness,cct] of [['阅读',80,50],['专注',90,70],['暖光',45,18],['夜灯',12,12],['全亮',100,50],['关灯',0,50]])
+    button('moods',name,'light',{brightness,cct});
+  for(const [name,v] of [['分散',0],['适中',400],['集中',800]])button('focus',name,'focus',v);
+}
+function values(){$('bv').textContent=$('bri').value+'%';$('cv').textContent=$('cct').value;}
+function controls(){
+  const busy=sending||state?.busy||!connected;
+  document.querySelectorAll('#scenes button,#presets button,#actions button,#spot button,#focus button,#moods button,#home,#apply,#sync').forEach(b=>{
+    b.disabled=busy||(b.id==='centerSpot'&&!state?.tracking.active)||(!state?.online&&!b.closest('#scenes')&&b.id!=='sync');
+  });
+}
+function render(d){
+  state=d;connected=true;fill(d);
+  $('login').hidden=true;$('app').hidden=footer.hidden=false;
+  $('badge').className=d.online?'live':'';$('badge').textContent=d.online?'● 主控在线':'○ 主控离线';
+  $('arm').textContent=!d.online?'仅语音演示':d.moving?'动作执行中':d.busy?'正在执行':d.arm==='IDLE'?'准备就绪':d.arm||'等待设备';
+  $('mode').textContent=d.online?'机械臂  /  '+({idle:'待机',manual:'手动',sleep:'休眠'}[d.mode]||d.mode||'连接中'):'电脑已连接';
+  $('light').textContent=d.online?'亮度 '+(d.light.brightness??'—')+'%　色温 '+(d.light.cct??'—'):'检查台灯供电和网络';
+  $('tracking').hidden=!d.tracking.active;
+  const [dx,dy]=d.tracking.offset_cm||[0,0];
+  $('offset').textContent=d.tracking.active?'跟踪偏移 · '+(dx<0?'后':'前')+Math.abs(dx)+' / '+(dy<0?'右':'左')+Math.abs(dy)+' 厘米':'按台灯方向移动，跟踪时可回到物品中心。';
+  $('tracking').textContent=d.tracking.active?d.tracking.name+' · '+d.tracking.state+'　停止跟踪':'';
+  $('pose').textContent=d.online?'灯头位置  '+['x','y','z'].map(k=>d.pose[k]??'—').join(' / ')+' cm':'主控未连接';
+  $('reminders').textContent=d.reminders?'暂停':'开启';$('reminders').disabled=!d.perception;
+  $('sense').textContent=!d.perception?'完整联调时可用':d.reminders?'已开启 · 真实检测':'已暂停 · 手动场景可用';
+  if(!dirty){$('bri').value=d.light.brightness??70;$('cct').value=d.light.cct??50;values();}
+  if(Date.now()>toastUntil)msg(d.result.message,!d.result.ok);
+  controls();
+}
+async function poll(){
+  if(!key||polling)return;
+  polling=true;
+  try{const d=await request('/state');render(d);}
+  catch(e){connected=false;controls();$('badge').textContent='连接中断';$('badge').className='';msg('手机与电脑断开，正在重连…',true);}
+  finally{polling=false;}
+}
+async function send(cmd,arg){
+  if(sending&&cmd!=='stop'&&cmd!=='unfollow')return;
+  sending=true;controls();msg('正在发送…');
+  try{const d=await request('/do',{cmd,arg});msg(d.message,!d.ok);toastUntil=Date.now()+900;
+    if(cmd==='light')dirty=false;
+  }catch(e){msg(e.name==='AbortError'?'未收到确认，请先检查设备':e.message,true);toastUntil=Date.now()+3500;}
+  finally{sending=false;controls();poll();}
+}
+document.querySelectorAll('nav button').forEach((b,i)=>b.onclick=()=>{
+  document.querySelectorAll('nav button').forEach(t=>t.classList.toggle('selected',t===b));
+  document.querySelectorAll('section').forEach((s,j)=>s.hidden=i!==j);
+});
+$('home').onclick=()=>send('action','home');$('stop').onclick=()=>send('stop');
+document.querySelectorAll('#spot [data-dir]').forEach(b=>b.onclick=()=>send('nudge_spot',{direction:b.dataset.dir,distance_cm:Number($('spotStep').value)}));
+$('centerSpot').onclick=()=>send('center_spot');
+$('sync').onclick=()=>send('sync');$('tracking').onclick=()=>send('unfollow');
+$('reminders').onclick=()=>send('reminders',!state.reminders);
+$('bri').oninput=$('cct').oninput=()=>{dirty=true;values();};
+$('apply').onclick=()=>send('light',{brightness:+$('bri').value,cct:+$('cct').value});
+$('pair').onclick=pair;$('pin').onkeydown=e=>{if(e.key==='Enter')pair();};
+if(/^#\d{4}$/.test(location.hash)){$('pin').value=location.hash.slice(1);history.replaceState(null,'','/');pair();}else poll();
+setInterval(()=>{if(!document.hidden)poll();},1400);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)poll();});
+</script></body></html>

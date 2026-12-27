@@ -55,6 +55,29 @@ class FakeSpeaker:
 
 
 class BailianVoicePipelineTests(unittest.TestCase):
+    def test_push_waits_for_microphone_and_submits_once(self):
+        phases = []
+
+        @contextmanager
+        def recognize_once(*args, on_listening, **kwargs):
+            phases.append(pipe.phase)
+            on_listening()
+            phases.append(pipe.phase)
+            yield "你好", 1.0, None
+
+        def handle(text):
+            phases.append(pipe.phase)
+            self.assertEqual(text, "你好")
+            return SimpleNamespace(reply="你好呀")
+
+        pipe = BailianVoicePipeline(("url", "key"), handle,
+                                    recognize_fn=recognize_once, speaker_factory=FakeSpeaker)
+        result = pipe.listen_once()
+        self.assertEqual(phases, ["connecting", "listening", "thinking"])
+        self.assertEqual(pipe.phase, "idle")
+        self.assertTrue(result["ok"])
+        self.assertEqual(FakeSpeaker.instances[0].spoken, [("你好呀", None)])
+
     def setUp(self):
         FakeSpeaker.instances = []
 
@@ -140,7 +163,11 @@ class RuntimeBuildVoiceTests(unittest.TestCase):
         self.assertIs(voice, cls.return_value)
         check.assert_called_once_with(device=2, channels=1, dtype="int16", samplerate=16000)
         cls.assert_called_once_with(("wss://h/api-ws/v1/inference", "k"), rt.on_voice_utterance,
-                                    microphone=2, speak_reply=True, natural_tts=True)
+                                    microphone=2, speak_reply=True, natural_tts=True,
+                                    asr_kwargs=dict(model="qwen-audio-3.1-asr-flash-streaming",
+                                                    hotwords=rt._voice_hotwords,
+                                                    on_model=rt._asr_event,
+                                                    max_sentence_silence=1500))
 
     def test_hotword_vocabulary_is_forwarded_to_recognize(self):
         seen = {}

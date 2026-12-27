@@ -151,6 +151,8 @@ class StatusCache:
 
         try:
             st = self.link.status()
+            status_error = (getattr(self.link, "last_error", "") or "status 未确认"
+                            if not getattr(self.link, "last_ok", True) else "")
         except Exception as exc:                       # 断线、超时、无链路
             snap.connected = False
             snap.online = False
@@ -197,15 +199,18 @@ class StatusCache:
         status["ik"] = ik
 
         snap.connected = self._transport_connected()
-        snap.online = bool(snap.connected and getattr(self.link, "last_ok", True))
+        reply_error = status_error or status.get("pose_error") or (
+            getattr(self.link, "last_error", "") or "get 未确认"
+            if not getattr(self.link, "last_ok", True) else "")
+        snap.online = bool(snap.connected and not reply_error)
         snap.status = status
         snap.pose = pose
         snap.joints = joints
         snap.ik = ik
-        snap.last_ok = bool(getattr(self.link, "last_ok", True))
+        snap.last_ok = not reply_error
         snap.latency_ms = round((time.perf_counter() - t0) * 1000, 1)
         if not snap.last_ok:
-            snap.error = "设备回 ERR（命令被拒绝或固件未实现）"
+            snap.error = str(reply_error)
         self._store(snap)
         return snap
 

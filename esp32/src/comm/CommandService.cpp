@@ -396,7 +396,7 @@ void CommandService::textStatus() {
              ar.current() ? ar.stepIndex() : 0, ar.busy() ? "yes" : "no", ar.playCount(),
              ar.lastError() ? "  err=" : "", ar.lastError() ? ar.lastError() : "");
     textLine("light: out=%u/%u  target=%u/%u  breathing=%s  module=%s",
-             app_->light().outputBrightness(), app_->light().targetColorTemp(),
+             app_->light().outputBrightness(), app_->light().outputColorTemp(),
              app_->light().targetBrightness(), app_->light().targetColorTemp(),
              app_->light().breathing() ? "on" : "off",
              app_->light().present() ? "present" : "NOT CONNECTED");
@@ -521,6 +521,7 @@ void CommandService::handleTextImpl(char* line) {
         t.z = num(3, 15.0f);
         t.pitch = num(4, -30.0f);
         const ArmResult r = app_->moveWorld(t, ms_arg(5));
+        if (r != ArmResult::Accepted && r != ArmResult::Ok) cmd_failed_ = true;
         textLine("pose %s  ik=%s", resultText(r), statusText(app_->arm().lastIkStatus()));
         if (r == ArmResult::Accepted || r == ArmResult::Ok) textPose();
         return;
@@ -537,6 +538,7 @@ void CommandService::handleTextImpl(char* line) {
         t.elbow = num(3, -45.0f);
         t.wrist = num(4, 0.0f);
         const ArmResult r = app_->moveJoints(t, ms_arg(5));
+        if (r != ArmResult::Accepted && r != ArmResult::Ok) cmd_failed_ = true;
         textLine("joint %s  ik=%s", resultText(r), statusText(app_->arm().lastIkStatus()));
         if (r == ArmResult::Accepted || r == ArmResult::Ok) textPose();
         return;
