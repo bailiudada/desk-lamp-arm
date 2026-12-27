@@ -150,8 +150,10 @@ size_t NetLink::write(const uint8_t* data, size_t len) {
     size_t sent = 0;
     for (uint8_t i = 0; i < client_count_; ++i) {
         if (!clients_[i] || !clients_[i].connected()) continue;
-        // 对端不收数据时 write 会阻塞整个主循环，所以先问可写空间够不够
-        if ((size_t)clients_[i].availableForWrite() < len) continue;
+        // ESP32 core 3.x 的 NetworkClient 没有重写 availableForWrite()，继承 Print
+        // 默认返回 0。以前用 availableForWrite() < len 预检会让这里永远跳过，
+        // 导致 TCP 能收命令却一个回包都发不出去（OK 哨兵和 EVT 都只走了串口）。
+        // 直接 write：内部自带 select 与重试，reply 都很短，不会长时间阻塞。
         if (clients_[i].write(data, len) == len) ++sent;
     }
     return sent;

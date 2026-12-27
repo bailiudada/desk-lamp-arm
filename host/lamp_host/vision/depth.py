@@ -88,6 +88,66 @@ def camera_point(u: float, v: float, z_mm: float,
     return x, y, z_mm
 
 
+# ASTRA PRO 彩色规格表视场角（H 80.9° / V 51.7°）。没做 D2C 时用它把彩色像素
+# 近似换算到深度像素；差距见图：彩色更广，同一个物体在彩色里比在深度里"小"。
+COLOR_HFOV_DEG = 80.9
+COLOR_VFOV_DEG = 51.7
+
+
+def _color_ray(u: float, v: float, color_w: int, color_h: int,
+               hfov_deg: float, vfov_deg: float,
+               color_intrinsics: dict | None):
+    """彩色像素 → 深度相机的归一化视线 (xn, yn)。
+
+    有 ``color_intrinsics``（A4 自标定产物：fx/fy/cx/cy，像素）时直接按针孔模型
+    反投影；否则退回规格 FOV + 画面中心近似。
+    """
+    if color_intrinsics:
+        fx_c = float(color_intrinsics["fx"])
+        fy_c = float(color_intrinsics["fy"])
+        cx_c = float(color_intrinsics["cx"])
+        cy_c = float(color_intrinsics["cy"])
+        if fx_c > 0 and fy_c > 0:
+            return (u - cx_c) / fx_c, (v - cy_c) / fy_c
+    fx_c = color_w / (2.0 * np.tan(np.radians(hfov_deg) / 2.0))
+    fy_c = color_h / (2.0 * np.tan(np.radians(vfov_deg) / 2.0))
+    return (u - color_w / 2.0) / fx_c, (v - color_h / 2.0) / fy_c
+
+
+def color_to_depth_point(u: float, v: float, color_w: int, color_h: int,
+                         intr: Intrinsics, *,
+                         hfov_deg: float = COLOR_HFOV_DEG,
+                         vfov_deg: float = COLOR_VFOV_DEG,
+                         color_intrinsics: dict | None = None) -> tuple[float, float]:
+    """彩色像素 → 深度像素（针孔近似：光轴平行、无畸变）。
+
+    ``color_intrinsics`` 为 A4 自标定的彩色内参（fx/fy/cx/cy）；没有则按规格 FOV
+    与画面中心近似。
+    """
+    xn, yn = _color_ray(u, v, color_w, color_h, hfov_deg, vfov_deg,
+                        color_intrinsics)
+    return intr.cx + xn * intr.fx, intr.cy + yn * intr.fy
+
+
+def color_box_to_depth_box(box, color_w: int, color_h: int, intr: Intrinsics, *,
+                           hfov_deg: float = COLOR_HFOV_DEG,
+                           vfov_deg: float = COLOR_VFOV_DEG,
+                           color_intrinsics: dict | None = None) -> tuple[int, int, int, int]:
+    """彩色检测框 → 深度图上的框（供 sample_depth / measure_box 使用）。"""
+    x1, y1, x2, y2 = (float(v) for v in box)
+    u1, v1 = color_to_depth_point(x1, y1, color_w, color_h, intr,
+                                  hfov_deg=hfov_deg, vfov_deg=vfov_deg,
+                                  color_intrinsics=color_intrinsics)
+    u2, v2 = color_to_depth_point(x2, y2, color_w, color_h, intr,
+                                  hfov_deg=hfov_deg, vfov_deg=vfov_deg,
+                                  color_intrinsics=color_intrinsics)
+    u1, u2 = sorted((u1, u2))
+    v1, v2 = sorted((v1, v2))
+    return (max(0, int(round(u1))), max(0, int(round(v1))),
+            min(intr.width or color_w, int(round(u2))),
+            min(intr.height or color_h, int(round(v2))))
+
+
 # ---------------------------------------------------------------- 外参标定
 
 class Calib:
@@ -184,9 +244,10 @@ class Calib:
         t = cd - scale * (rot @ cc)
         calib = cls(np.vstack([np.hstack([scale * rot, t[:, None]]),
                                [0, 0, 0, 1]]), desk_height_cm)
-        err = np.linalg.norm(scale * (rot @ pc.T).T + t - pd, axis=1)
-        calib.residual_mm = {"mean": round(float(err.mean()), 2),
-                             "max": round(float(err.max()), 2), "n": len(pc)}
+        # pd/输出是 cm，规范里的残差门限是 mm，这里必须换算（否则 4cm 也能过 10mm 门限）
+        err_mm = np.linalg.norm(scale * (rot @ pc.T).T + t - pd, axis=1) * 10.0
+        calib.residual_mm = {"mean": round(float(err_mm.mean()), 2),
+                             "max": round(float(err_mm.max()), 2), "n": len(pc)}
         if calib.residual_mm["mean"] > 10 or calib.residual_mm["max"] > 15:
             raise ValueError(
                 f"标定残差超标：平均 {calib.residual_mm['mean']}mm、"
@@ -350,4 +411,6 @@ class DepthSource:
 
 
 __all__ = ["Intrinsics", "DepthFrame", "sample_depth", "camera_point",
+           "COLOR_HFOV_DEG", "COLOR_VFOV_DEG",
+           "color_to_depth_point", "color_box_to_depth_box",
            "Calib", "DepthSource", "OpenNIDepthSource"]

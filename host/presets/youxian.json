@@ -1,0 +1,47 @@
+{
+  "version": 2,
+  "name": "youxian",
+  "label": "悠闲",
+  "loop": false,
+  "steps": [
+    {
+      "x": 28.6,
+      "y": -10.1,
+      "z": 28.4,
+      "pitch": 0.0,
+      "move_ms": 1600,
+      "hold_ms": 100
+    },
+    {
+      "x": 27.5,
+      "y": 17.7,
+      "z": 26.7,
+      "pitch": 0.0,
+      "move_ms": 1600,
+      "hold_ms": 100
+    },
+    {
+      "x": 29.6,
+      "y": -11.7,
+      "z": 26.7,
+      "pitch": 0.0,
+      "move_ms": 1600,
+      "hold_ms": 100
+    },
+    {
+      "x": 28.9,
+      "y": -0.8,
+      "z": 26.6,
+      "pitch": 0.0,
+      "move_ms": 1600,
+      "hold_ms": 100
+    }
+  ],
+  "metadata": {
+    "description": "悠闲",
+    "enabled": true,
+    "allow_autonomous": true,
+    "restore_pose": false,
+    "restore_light": false
+  }
+}

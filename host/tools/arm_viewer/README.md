@@ -8,39 +8,26 @@
 
 ## 运行
 
-```bash
-# 进 host/ 目录，装可选依赖（CI 不装，只有用查看器时才需要）
-pip install fastapi uvicorn pyserial
+从项目根目录双击 `启动台灯.cmd`，选择 2 真机调试或 3 离线模拟。主面板点「3D 调试」，默认页面为 http://127.0.0.1:8080/viewer/ 。全功能模式也提供同一页面。
 
-# 连真机：只绑 127.0.0.1，自动打开浏览器（默认只读）
-python -m tools.arm_viewer --port COM10
-
-# 允许页面把粉色预览姿态真的下发给机械臂（显式开关，默认关闭）
-python -m tools.arm_viewer --port COM10 --allow-motion
-
-# 没接设备：用 2026-12-14 的实机回读值演示
-python -m tools.arm_viewer --no-serial
-
-# 不自动开浏览器 / 换端口
-python -m tools.arm_viewer --port COM10 --no-open --web-port 8766
-```
+三维页面跟随主面板启停，只使用主面板已有的主控连接。离线模拟支持预览和预设编辑，真机动作接口只在连接设备的模式下开放。
 
 ## 两个模型：拖一个，让另一个跟过去
 
-页面里有**两套连杆**：蓝色是串口实时回读的**实际姿态**（逐帧插值，运动是连续动画），
+页面里有**两套连杆**：蓝色是主控实时回读的**实际姿态**（逐帧插值，运动是连续动画），
 粉色是**目标姿态预览**（可拖拽）。拖粉色连杆末端的**黄色球**：
 
 - 默认沿「面向相机的平面」拖动；按住 `Shift` 只在桌面水平面拖动
 - 拖动时实时跑逆解、更新粉色连杆、回写左侧 `x/y/z`，越界会被夹到 `safety.pose_bounds`
-- 不可达时黄色球变红、显示 `OUT_OF_REACH` / 限位状态，「生成并下发」按钮禁用
+- 不可达时黄色球变红，点击「生成并下发」会在安全限位内计算可达替代位姿并显示结果
 - 拖空白处是旋转视角，滚轮缩放；「对齐到实际姿态」把粉色模型拉回蓝色当前位置
 
 拖好后点「生成并下发」：
 
-- `--allow-motion` 模式：`POST /api/move` 收**桌面系 D** 目标，服务端减 `h` 转 W 后下发
+- 真机模式：`POST /api/move` 收**桌面系 D** 目标，服务端减 `h` 转 W 后下发
   `pose x y z pitch`（**不写时长**，固件按 vmax/amax 自动规划梯形曲线，起停平滑），
   蓝色模型随 10Hz 回读动起来，`EVT arm.arrived` 显示实际到达值
-- 默认只读模式：只把命令打印在输出区，并提示需要 `--allow-motion`，**一个字节都不会写到串口**
+- 离线模拟只在输出区显示命令，不发送运动请求。
 
 `pitch` 仍用输入框给（固件 `pose` 只接受 −90~0°，请求值可能被退让，页面显示实际 pitch）。
 
@@ -51,7 +38,7 @@ python -m tools.arm_viewer --port COM10 --no-open --web-port 8766
 - 两套模型的末端都画了**灯罩**（台体，细端接腕轴、锥口朝出光口，占腕轴→出光口末段一半长度，约 8.9cm），随光轴 `a=肩+肘+腕` 实时俯仰
 - 拖「腕角」滑块 → 只改**粉色预览**的 wrist、灯罩跟着转；「下发腕俯仰」才动真机
 - 下发走 `POST /api/joint`：后端先 poll 当前四关节，**只替换 wrist**、其余三轴原样保留，
-  发一条 `joint B S E W`——避免把其它轴清零。同样受 `--allow-motion` 约束
+  发一条 `joint B S E W`——避免把其它轴清零。只在真机模式开放
 
 固件五路舵机：底座 6 / 肩 5 / 肘 4 / **腕俯仰 3** / 腕自转 2（1 号夹爪已拆）。
 "第 4 个关节 B/S/E/W 的 W" 和 "ID3" 是同一个腕俯仰轴，直接决定灯罩高低。
@@ -70,6 +57,25 @@ python -m tools.arm_viewer --port COM10 --no-open --web-port 8766
 关节硬限位固定取固件 `withinLimits`：base ±90 / shoulder 0–180 / elbow ±90 / wrist ±90。
 `/api/limits` 只读；`safety.pose_bounds` 配置只能比上表更紧（取交集），不能放宽。
 越界的 `pose` / `joint` 在**下发前**就被拒，串口一个字节不发。
+
+## 预设动作设置器（右侧面板）
+
+把一串落点（关键帧）做成可重复播放的预设动作，文件存在 `host/presets/<名称>.json`。
+
+1. 在左侧拖黄色球或改 `x/y/z/pitch` 调好一个落点 → 填「运动时长（200–5000ms）」和
+   「停留时间（0–10000ms）」→ 点「＋ 添加当前落点」；
+2. 列表里每个落点可以单独改：**点列表项**会把该落点回填到左侧坐标和时长，改完点
+   「更新选中落点」；只改时长就点「套用到选中」，`删` 删除该落点；
+3. 填好「名称 / 说明」和是否「循环」→「保存到预设库」写入 `host/presets/`，
+   下次启动在「预设库」下拉框里直接「载入」；
+4. 「导出 JSON」下载 `<名称>.json`；「导入 JSON 并加入」选一份导出文件，解析后
+   直接保存进预设库（文件里的 `name` 决定库里的名字）；
+5. 「▶ 真机播放」按列表顺序逐条下发 `pose x y z pitch move_ms`；仅在真机模式且主控在线时下发。
+   列表高亮当前落点，播放中可「■ 停止」（发固件 `stop` 立即停住）。
+
+播放实现：`PresetPlayer` 后台线程逐点调用 `bridge.move_to`（走桌面系坐标 → 固件 W 系换算
+与越界校验），每点按 `move_ms + hold_ms` 计时；固件回 `BUSY`（停留 0ms 时上一条还没走完）
+会自动重发而不是判失败。`move_ms` 非 0 时由固件按固定时长规划梯形加减速。
 
 ## 设计约束（改代码前必读）
 
@@ -91,20 +97,9 @@ FK 从肩关节起每一项都要叠 `L1=2.89`（漏了它，连杆末端会比�
 
 如果以后要彻底消除双实现，优先给固件加 `ik X Y Z P` 查询命令，让工具直接问固件，而不是再维护一份 Python 代码。
 
-### 2. 默认只读，运动必须显式开启
+### 2. 共用主控连接
 
-`bridge.poll()` 唯一的写操作是 `get\n`（见 `test_bridge_never_sends_motion`）。
-`EVT arm.arrived` 只被动接收。默认开着查看器不会让机械臂动。
-
-运动写入口有两个：`bridge.move_to()`（`pose`）和 `bridge.move_joint()`（单关节 `joint`），
-都只在 `--allow-motion` 下注册对应路由（`/api/move`、`/api/joint`）；`move_joint`
-会先 poll 当前姿态补齐另外三轴，避免单轴调试把别的关节清零。`/api/limits` 只读。
-
-两条运动路由都在下发前做越界检查（坐标边界在**桌面系**、关节角用固件硬限位），
-坐标再走 `lamp_host.world.to_firmware_z` 换算。不注册路由 = 页面上点按钮也没有通道；
-没有第三处能写串口。`test_move_route_absent_by_default`、
-`test_move_to_is_explicit_and_uses_desk_frame`、`test_move_joint_only_changes_wrist`
-把这几条约定锁住。
+真机使用 `SharedBridge`，通过 `DeviceLink` 获取状态及下发命令。调试、语音、手机展示共用动作锁。急停会中断正在播放的预设，断线后需要重新发起动作。离线模式的 `PreviewBridge` 只提供演示姿态，服务端不注册运动路由。
 
 ### 3. 坐标口径
 
@@ -122,14 +117,18 @@ FK 从肩关节起每一项都要叠 `L1=2.89`（漏了它，连杆末端会比�
 | 文件 | 作用 |
 |---|---|
 | `kinematics.py` | C++ 运动学的 Python 镜像：FK / IK / 俯仰退让 / 限位 |
-| `bridge.py` | 解析 `get` 回执与 `EVT arm.arrived`；无串口时给演示姿态；显式 `move_to` / `move_joint` 下发；固定安全限位常量 |
-| `server.py` | FastAPI + WebSocket，只绑 `127.0.0.1`；`/api/config`、`/api/limits`（只读）、可选 `/api/move` 与 `/api/joint` |
-| `static/index.html` | three.js 预览：可拖拽的目标模型 + 实时动画模型（含灯罩）、D/W 双坐标系、限位框只读展示、腕俯仰单轴调试 |
+| `bridge.py` | 解析 `get` 回执与 `EVT arm.arrived`；无串口时给演示姿态；显式 `move_to` / `move_joint` / `stop` 下发；固定安全限位常量 |
+| `presets.py` | 预设动作（落点序列）校验、`host/presets/*.json` 存取、`PresetPlayer` 真机逐点播放 |
+| `server.py` | FastAPI + WebSocket，只绑 `127.0.0.1`；`/api/config`、`/api/limits`（只读）、`/api/presets*`、可选 `/api/move` 与 `/api/joint` |
+| `static/index.html` | three.js 预览：可拖拽的目标模型 + 实时动画模型（含灯罩）、D/W 双坐标系、限位框只读展示、腕俯仰单轴调试、右侧预设动作设置器 |
 | `tests/test_arm_viewer.py` | 黄金用例 + 桥解析测试（在 `host/tests/` 下） |
 
 ## 依赖策略
 
-CI 的 `host` job **不安装** fastapi / uvicorn / three.js 运行时；这些是查看器的可选依赖，
-只有真正启动 `--port` 模式才需要。`server.py` 把 FastAPI 导入放在函数内，
-所以 CI 只跑单测时不会因为它缺依赖而红。three.js 走 CDN，断网时页面会提示，
-不影响仓库里的 Python 测试。
+FastAPI 和 WebSocket 依赖由 `host/requirements.txt` 统一管理。three.js 与 OrbitControls 随附在 `static/vendor/`，断网也可预览。
+
+## 落点聚光（ID2）
+
+右侧拖动「落点聚光」滑条会自动勾选。添加或更新落点时写入可选字段 `focus`，范围为 0–800 的整数。选中已有落点后可点「只更新聚光」，再保存到预设库。取消勾选后点「只更新聚光」会移除该字段。省略时保持原位置，0 是有效的目标值。
+
+3D 面板和主程序播放时，在四轴运动命令确认后向 ID2 下发相同的运动时长。结束时保持最后设置的位置。「恢复灯光」仅恢复亮度和色温。预设播放检查主控回执，不逐帧读取聚光位置。

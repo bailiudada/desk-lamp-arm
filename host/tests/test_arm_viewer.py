@@ -4,11 +4,20 @@
 这些测试必须红——这是防止"工具说可达、固件说不可达"的唯一办法。
 """
 import math
+import os
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
+from unittest.mock import patch, Mock
 
 from tools.arm_viewer.bridge import (
-    ArmBridge, DEFAULT_BOUNDS, FIRMWARE_JOINT_LIMITS, desk_height, limits_state,
+    PreviewBridge, SharedBridge, DEFAULT_BOUNDS, FIRMWARE_JOINT_LIMITS, desk_height, limits_state,
     parse_arrived, parse_get, pose_bounds, simulated_state,
+)
+from tools.arm_viewer.presets import (
+    PresetPlayer, list_presets, load_preset, preset_dir, save_preset, validate_preset,
 )
 from tools.arm_viewer.server import create_app
 from tools.arm_viewer.kinematics import (
@@ -82,6 +91,25 @@ class TestKinematicsGolden(unittest.TestCase):
         self.assertTrue(ok)
 
 
+def panel_stub(online=False):
+    panel = Mock()
+    panel.show.remote = None
+    panel.cache.snapshot.return_value = {"online": online}
+    panel.link._t.connected = online
+    panel.link.last_ok = True
+    panel.link.last_ack = "OK pose"
+    panel.link._cmd.return_value = []
+    return panel
+
+
+def connected_bridge():
+    from contextlib import nullcontext
+    bridge = SharedBridge(panel_stub(online=True))
+    # Here we test wire commands. The lock and emergency stop run in test_unified.
+    bridge.playback = nullcontext
+    return bridge
+
+
 class TestBridgeParsing(unittest.TestCase):
     SAMPLE = (
         "state=IDLE  pose=(15.0, 0.0, 3.0)cm  pitch=-49.0\n"
@@ -113,63 +141,34 @@ class TestBridgeParsing(unittest.TestCase):
         state = simulated_state()
         self.assertEqual("demo", state["source"])
         self.assertFalse(state["connected"])
-        bridge = ArmBridge(None)
+        bridge = PreviewBridge()
         got = bridge.poll()
         self.assertEqual("demo", got["source"])
         self.assertEqual(state["joints"], got["joints"])
-        bridge.close()
 
     def test_bridge_never_sends_motion(self):
-        # poll() 唯一的写操作必须是 get；这里用假串口对象锁住这条约定
-        class FakeSerial:
-            in_waiting = 0
-            def __init__(self): self.writes = []
-            def read(self, n): return b""
-            def write(self, data): self.writes.append(data)
-        b = ArmBridge(None)
-        b._serial = FakeSerial()
-        b.poll(wait_s=0.01)
-        self.assertEqual([b"get\n"], b._serial.writes)
+        b = connected_bridge()
+        b.link._cmd.return_value = self.SAMPLE.splitlines()
+        self.assertTrue(b.poll()["connected"])
+        b.link._cmd.assert_called_once_with("get")
 
     def test_move_to_is_explicit_and_uses_desk_frame(self):
-        """只有显式 move_to 才写 pose；z 用桌面系，内部换算成固件系。"""
-        class FakeSerial:
-            in_waiting = 0
-            def __init__(self): self.writes = []
-            def read(self, n): return b""
-            def write(self, data): self.writes.append(data)
-            def close(self): pass
-        b = ArmBridge(None)
-        b._serial = FakeSerial()
-        b.poll(wait_s=0.01)
+        b = connected_bridge()
         h = desk_height()
         out = b.move_to(18.0, 5.0, 16.0, -45.0, 1200)
         self.assertTrue(out["sent"])
-        self.assertEqual(f"pose 18.0 5.0 {16.0 - h:.1f} -45.0 1200\n",
-                         b._serial.writes[-1].decode())
-        self.assertEqual(2, len(b._serial.writes))     # get + 一次 pose，不多发
+        b.link._cmd.assert_called_once_with(f"pose 18.0 5.0 {16.0 - h:.1f} -45.0 1200", timeout=2.0)
         self.assertAlmostEqual(16.0 - h, out["w_pose"][2], delta=1e-6)
-        b.poll(wait_s=0.01)
-        self.assertEqual(b"get\n", b._serial.writes[-1])
-
-        # ms=0 不写 TIME_MS：固件按 vmax/amax 自动规划梯形曲线，起停平滑
-        out = b.move_to(18.0, 0.0, 16.0, -45.0, 0)
-        self.assertEqual(f"pose 18.0 0.0 {16.0 - h:.1f} -45.0\n",
-                         b._serial.writes[-1].decode())
+        b.move_to(18.0, 0.0, 16.0, -45.0, 0)
+        b.link._cmd.assert_called_with(f"pose 18.0 0.0 {16.0 - h:.1f} -45.0", timeout=2.0)
 
     def test_move_to_rejects_out_of_bounds(self):
-        class FakeSerial:
-            in_waiting = 0
-            def __init__(self): self.writes = []
-            def read(self, n): return b""
-            def write(self, data): self.writes.append(data)
-        b = ArmBridge(None)
-        b._serial = FakeSerial()
+        b = connected_bridge()
         for bad in ({"z": 99.0}, {"x": -50.0}, {"y": 80.0}, {"pitch": 45.0}):
             args = {"x": 15.0, "y": 0.0, "z": 15.0, "pitch": -30.0} | bad
             with self.assertRaises(ValueError):
                 b.move_to(args["x"], args["y"], args["z"], args["pitch"])
-        self.assertEqual([], b._serial.writes)
+        b.link._cmd.assert_not_called()
         self.assertIn("z", pose_bounds())
         self.assertEqual((10.0, 34.2), pose_bounds()["z"])
 
@@ -214,13 +213,8 @@ class TestFixedLimits(unittest.TestCase):
 
 class TestMoveJoint(unittest.TestCase):
     def _bridge_with_get(self):
-        class FakeSerial:
-            in_waiting = 0
-            def __init__(self): self.writes = []
-            def read(self, n): return b""
-            def write(self, data): self.writes.append(data)
-        b = ArmBridge(None)
-        b._serial = FakeSerial()
+        b = connected_bridge()
+        b.link.last_ack = "OK joint"
         # 让 poll 拿到一个已知姿态：其余三轴必须原样保留
         b.poll = lambda wait_s=0.35: {
             "joints": {"base": 12.0, "shoulder": 90.0, "elbow": -45.0, "wrist": -76.2},
@@ -231,28 +225,59 @@ class TestMoveJoint(unittest.TestCase):
     def test_move_joint_only_changes_wrist(self):
         b = self._bridge_with_get()
         out = b.move_joint("wrist", -60.0)
-        self.assertEqual("joint 12.0 90.0 -45.0 -60.0\n", b._serial.writes[-1].decode())
+        self.assertEqual("joint 12.0 90.0 -45.0 -60.0", b.link._cmd.call_args.args[0])
         self.assertEqual(-60.0, out["joints"]["wrist"])
         self.assertEqual(12.0, out["joints"]["base"])
+
+    def test_head_readback(self):
+        b = self._bridge_with_get()
+        b._query = lambda name: "  servo 2 :    4  (0.0 deg)" if name == "servo" else "  wrist       -85.3    -85.0     -0.3"
+        self.assertEqual(b.head_state(), {"focus": 4, "wrist": -85.0})
+
+    @patch("tools.arm_viewer.bridge.time.sleep")
+    def test_focus_absolute(self, sleep):
+        for target in (0, 317, 800):
+            b = self._bridge_with_get()
+            b.head_state = Mock(side_effect=[{"focus": 4}, {"focus": target}])
+            b._query = Mock()
+            self.assertEqual(b.set_focus(target)["actual"], target)
+            b._query.assert_called_once_with(f"servo 2 {target} {max(500, abs(target-4)*2)}")
+
+    def test_focus_limits(self):
+        b = self._bridge_with_get()
+        for target in (-1, 801, 1000, True, 1.5, "500", None):
+            with self.assertRaises(ValueError):
+                b.set_focus(target)
+        b.link._cmd.assert_not_called()
+
+    def test_joint_ack(self):
+        b = self._bridge_with_get()
+        for ack in ("ERR joint", "", "OK joint"):
+            b.link.last_ack = ack
+            if not ack:
+                with self.assertRaises(ConnectionError):
+                    b.move_joint("wrist", -40)
+                continue
+            self.assertEqual(b.move_joint("wrist", -40)["sent"], ack == "OK joint")
 
     def test_move_joint_rejects_bad_angle(self):
         b = self._bridge_with_get()
         with self.assertRaises(ValueError):
             b.move_joint("wrist", -120.0)
-        self.assertEqual([], b._serial.writes)
+        b.link._cmd.assert_not_called()
 
     def test_move_joint_respects_firmware_limit(self):
         b = self._bridge_with_get()
         with self.assertRaises(ValueError):
             b.move_joint("wrist", 91.0)
         b.move_joint("wrist", 40.0)
-        self.assertEqual("joint 12.0 90.0 -45.0 40.0\n", b._serial.writes[-1].decode())
+        self.assertEqual("joint 12.0 90.0 -45.0 40.0", b.link._cmd.call_args.args[0])
 
 
 class TestMotionOptIn(unittest.TestCase):
     def test_move_route_absent_by_default(self):
         try:
-            app = create_app(None, allow_motion=False)
+            app = create_app(panel_stub(), allow_motion=False)
         except ImportError:
             self.skipTest("未装 fastapi（CI 的 host job 不装查看器依赖）")
         paths = [getattr(r, "path", "") for r in app.routes]
@@ -263,19 +288,308 @@ class TestMotionOptIn(unittest.TestCase):
         self.assertEqual(["GET"], sorted(
             m for r in limits_routes for m in getattr(r, "methods", ())))
         self.assertNotIn("/api/move", paths)
+        self.assertNotIn("/api/focus", paths)
         self.assertNotIn("/api/joint", paths)        # 单关节下发需要运动开关
 
     def test_move_route_present_only_with_flag(self):
         try:
-            app = create_app(None, allow_motion=True)
+            app = create_app(panel_stub(), allow_motion=True)
         except ImportError:
             self.skipTest("未装 fastapi")
         paths = [getattr(r, "path", "") for r in app.routes]
         self.assertIn("/api/move", paths)
+        self.assertIn("/api/focus", paths)
         self.assertIn("/api/joint", paths)
         route = next(r for r in app.routes if getattr(r, "path", "") == "/api/move")
         # Request 若被当成查询参数，端点会直接 422（类型标注必须模块级可解析）
         self.assertEqual([], [p.name for p in route.dependant.query_params])
+
+
+# ---------------------------------------------------------------- 预设动作设置器
+def _sample_preset(name="demo", **over):
+    data = {
+        "name": name, "label": "演示动作", "loop": False,
+        "steps": [
+            {"x": 15.0, "y": 0.0, "z": 16.0, "pitch": -30.0, "move_ms": 400, "hold_ms": 0},
+            {"x": 18.0, "y": 4.0, "z": 17.0, "pitch": -35.0, "move_ms": 400, "hold_ms": 0},
+        ],
+    }
+    data.update(over)
+    return data
+
+
+class TestPresetStore(unittest.TestCase):
+    def test_validate_preset_normalizes_and_rejects_bad_input(self):
+        p = validate_preset(_sample_preset())
+        self.assertEqual(p["version"], 1)
+        self.assertEqual(len(p["steps"]), 2)
+        self.assertEqual(p["steps"][0]["move_ms"], 400)
+        with self.assertRaises(ValueError):
+            validate_preset(_sample_preset(name="bad name"))
+        with self.assertRaises(ValueError):
+            validate_preset(_sample_preset(name="../evil"))
+        with self.assertRaises(ValueError):
+            validate_preset({"name": "x", "steps": []})
+        with self.assertRaises(ValueError):
+            validate_preset({"name": "x", "steps": [
+                {"x": 99, "y": 0, "z": 16, "pitch": -30}]})
+        with self.assertRaises(ValueError):
+            validate_preset({"name": "x", "steps": [
+                {"x": 15, "y": 0, "z": 16, "pitch": -30, "move_ms": 50}]})
+        # 可达性校验：z=34 顶部 x=0 处逆解失败
+        with self.assertRaises(ValueError):
+            validate_preset({"name": "x", "steps": [
+                {"x": 0, "y": 0, "z": 34, "pitch": 0}]}, check_reach=True)
+
+    def test_project_preserves_other_fields(self):
+        data = _sample_preset()
+        data["steps"][0].update(x=99, z=40, focus=0, light={"brightness":60,"cct":30})
+        data["steps"][1].update(x=0, y=0, z=34, pitch=0)
+        saved = validate_preset(data, adjust=True, check_reach=True)
+        for i, step in enumerate(saved["steps"]):
+            self.assertTrue(inverse(WorldPose(step["x"],step["y"],round(step["z"]-12,1),step["pitch"])).ok)
+            for k in ("move_ms","hold_ms","focus","light"):
+                self.assertEqual(step.get(k), data["steps"][i].get(k))
+        self.assertEqual(data["steps"][0]["x"], 99)
+
+    def test_save_list_load_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"LAMP_PRESET_DIR": tmp}):
+                self.assertEqual(str(preset_dir()), tmp)
+                saved = save_preset(_sample_preset("wave"))
+                self.assertTrue((Path(tmp) / "wave.json").is_file())
+                listed = list_presets()
+                self.assertEqual([p["name"] for p in listed], ["wave"])
+                self.assertEqual(saved, load_preset("wave"))
+                # 同名覆盖
+                save_preset(_sample_preset("wave", label="新说明"))
+                self.assertEqual("新说明", load_preset("wave")["label"])
+                # 坏文件不影响其它预设
+                (Path(tmp) / "broken.json").write_text("{oops", encoding="utf-8")
+                self.assertEqual(["wave"], [p["name"] for p in list_presets()])
+                with self.assertRaises(ValueError):
+                    load_preset("../etc/passwd")
+
+
+class FakePresetBridge:
+    """记录 move_to 调用；可配置连接状态、BUSY 次数、stop 调用。"""
+
+    def __init__(self, connected=True, busy_times=0):
+        self.connected = connected
+        self.busy_times = int(busy_times)
+        self.calls = []
+        self.stop_calls = 0
+        self._lock = threading.Lock()
+
+    def move_to(self, x, y, z, pitch, ms):
+        with self._lock:
+            self.calls.append((x, y, z, pitch, ms))
+            busy = self.busy_times > 0
+            if busy:
+                self.busy_times -= 1
+        if busy:
+            return {"sent": True, "reply": ["pose BUSY ik=OK", "ERR pose"]}
+        return {"sent": True, "reply": ["pose OK ik=OK", "OK pose"]}
+
+    def stop(self):
+        self.stop_calls += 1
+        return {"sent": True, "reply": ["OK stop"]}
+
+
+def _wait_idle(player, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if not player.playing:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+class TestReconnect(unittest.TestCase):
+    def test_reconnect_only_reads(self):
+        bridge = connected_bridge()
+        bridge.on_disconnect = Mock()
+        bridge.link._cmd.return_value = TestBridgeParsing.SAMPLE.splitlines()
+        self.assertTrue(bridge.poll()["connected"])
+        bridge.link._t.connected = False
+        self.assertFalse(bridge.poll()["connected"])
+        bridge.on_disconnect.assert_called_once()
+        bridge.link._t.connected = True
+        self.assertTrue(bridge.poll()["connected"])
+        self.assertEqual([c.args[0] for c in bridge.link._cmd.call_args_list], ["get", "get"])
+
+    def test_silent_link(self):
+        bridge = connected_bridge()
+        bridge.on_disconnect = Mock()
+        self.assertFalse(bridge.poll()["connected"])
+        bridge.on_disconnect.assert_called_once()
+
+    def test_disconnect_interrupts_hold(self):
+        bridge = FakePresetBridge()
+        player = PresetPlayer(bridge)
+        player.play(_sample_preset())
+        for _ in range(50):
+            if bridge.calls:
+                break
+            time.sleep(0.005)
+        player.disconnected()
+        self.assertTrue(_wait_idle(player))
+        self.assertEqual(len(bridge.calls), 1)
+        self.assertEqual(player.state["state"], "error")
+
+
+class TestPresetFocus(unittest.TestCase):
+    def test_round_trip(self):
+        data = _sample_preset()
+        data["steps"][0]["focus"] = 0
+        with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"LAMP_PRESET_DIR": td}):
+            save_preset(data)
+            result = load_preset(data["name"])
+        self.assertEqual(result["steps"][0]["focus"], 0)
+        self.assertNotIn("focus", result["steps"][1])
+        for bad in (-1, 801, None, True, 1.5, "20"):
+            data["steps"][1]["focus"] = bad
+            with self.assertRaises(ValueError):
+                validate_preset(data)
+
+    def test_both_players(self):
+        from lamp_host.behavior import play
+        data = _sample_preset()
+        data["steps"][0]["focus"] = 0
+        data["steps"].append(dict(data["steps"][1], focus=800, move_ms=600))
+        b = FakePresetBridge()
+        b.preset_focus = Mock()
+        player = PresetPlayer(b)
+        player.play(data)
+        self.assertTrue(_wait_idle(player))
+        self.assertEqual(player.state["state"], "idle")
+        rt = Mock(selected_presets={"demo": data}, desk_h=desk_height(), pose_bounds={})
+        rt.link.pose.return_value = ["pose ACCEPTED"]
+        rt.link.preset_focus.return_value = []
+        rt.link.last_ok = True
+        rt._arm_bus_ready.return_value = (True, "")
+        with patch("lamp_host.behavior.library", return_value=rt.selected_presets):
+            self.assertTrue(play(rt, "demo")[0])
+        for device in (b, rt.link):
+            self.assertEqual([c.args for c in device.preset_focus.call_args_list], [(0, 400), (800, 600)])
+
+    def test_id2_wire_format(self):
+        from lamp_host.link.device_link import DeviceLink
+        b = connected_bridge()
+        b._query = Mock()
+        b.preset_focus(0, 400)
+        b._query.assert_called_once_with("servo 2 0 400")
+        link = Mock()
+        DeviceLink.preset_focus(link, 800, 600)
+        link._cmd.assert_called_once_with("servo 2 800 600")
+
+
+class TestPresetPlayer(unittest.TestCase):
+    def test_play_requires_connected_bridge(self):
+        player = PresetPlayer(FakePresetBridge(connected=False))
+        with self.assertRaises(ValueError):
+            player.play(_sample_preset())
+
+    def test_plays_steps_in_order_and_finishes_idle(self):
+        bridge = FakePresetBridge()
+        player = PresetPlayer(bridge)
+        preset = player.play(_sample_preset())
+        self.assertEqual(2, len(preset["steps"]))
+        self.assertTrue(_wait_idle(player))
+        self.assertEqual(
+            # 两个原始 pitch 均不可达，按固件退让策略保持 xyz。
+            [(15.0, 0.0, 16.0, -44.5, 400), (18.0, 4.0, 17.0, -37.9, 400)],
+            bridge.calls)
+        st = player.state
+        self.assertEqual(("idle", 2, ""), (st["state"], st["index"], st["error"]))
+
+    def test_busy_reply_is_retried_instead_of_failing(self):
+        bridge = FakePresetBridge(busy_times=1)
+        player = PresetPlayer(bridge)
+        player.play({"name": "one", "steps": [
+            {"x": 15, "y": 0, "z": 16, "pitch": -30, "move_ms": 200, "hold_ms": 0}]})
+        self.assertTrue(_wait_idle(player))
+        self.assertEqual(2, len(bridge.calls))
+        self.assertEqual("idle", player.state["state"])
+        self.assertEqual("", player.state["error"])
+
+    def test_stop_interrupts_loop_and_sends_stop(self):
+        bridge = FakePresetBridge()
+        player = PresetPlayer(bridge)
+        player.play({"name": "loop", "loop": True, "steps": [
+            {"x": 15, "y": 0, "z": 16, "pitch": -30, "move_ms": 500, "hold_ms": 500}]})
+        end = time.monotonic() + 2.0
+        while not bridge.calls and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertTrue(bridge.calls)
+        with self.assertRaises(ValueError):
+            player.play(_sample_preset())          # 播放中不允许重复开播
+        st = player.stop()
+        self.assertEqual(1, bridge.stop_calls)
+        self.assertEqual("idle", st["state"])
+        n = len(bridge.calls)
+        time.sleep(0.2)
+        self.assertEqual(n, len(bridge.calls))      # 停止后不再下发
+
+    def test_firmware_rejection_sets_error_state(self):
+        class RejectBridge(FakePresetBridge):
+            def move_to(self, *a, **kw):
+                return {"sent": True, "reply": ["pose OUT_OF_REACH ik=OUT_OF_REACH",
+                                                "ERR pose"]}
+        player = PresetPlayer(RejectBridge())
+        player.play({"name": "bad", "steps": [
+            {"x": 15, "y": 0, "z": 16, "pitch": -30, "move_ms": 200, "hold_ms": 0}]})
+        self.assertTrue(_wait_idle(player))
+        self.assertEqual("error", player.state["state"])
+        self.assertIn("固件拒绝", player.state["error"])
+
+
+class TestPresetRoutes(unittest.TestCase):
+    def _client(self, allow_motion):
+        try:
+            from fastapi.testclient import TestClient
+            app = create_app(panel_stub(), allow_motion=allow_motion)
+        except ImportError:
+            self.skipTest("未装 fastapi")
+        return TestClient(app)
+
+    def test_preset_crud_routes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {"LAMP_PRESET_DIR": tmp}):
+                with self._client(allow_motion=True) as c:
+                    r = c.post("/api/presets", json=_sample_preset("abc"))
+                    self.assertEqual(200, r.status_code)
+                    self.assertEqual("abc", r.json()["preset"]["name"])
+                    listed = c.get("/api/presets").json()["presets"]
+                    self.assertEqual(["abc"], [p["name"] for p in listed])
+                    bad = c.post("/api/presets", json=_sample_preset(name="bad name"))
+                    self.assertEqual(400, bad.status_code)
+                    self.assertIn("预设名称", bad.json()["error"])
+                    # 演示模式未连设备：能明确拒绝真机播放
+                    play = c.post("/api/presets/play", json=_sample_preset("abc"))
+                    self.assertEqual(400, play.status_code)
+                    self.assertIn("未连接", play.json()["error"])
+                    stop = c.post("/api/presets/stop")
+                    self.assertEqual(200, stop.status_code)
+
+    def test_play_routes_absent_without_allow_motion(self):
+        with self._client(allow_motion=False) as c:
+            paths = [getattr(r, "path", "") for r in c.app.routes]
+            self.assertIn("/api/presets", paths)
+            self.assertNotIn("/api/presets/play", paths)
+            self.assertNotIn("/api/presets/stop", paths)
+            self.assertEqual(200, c.get("/api/presets").status_code)
+            self.assertEqual(200, c.get("/api/presets/status").status_code)
+
+    def test_index_page_has_wired_preset_panel(self):
+        html = (Path(__file__).resolve().parents[1] / "tools" / "arm_viewer" /
+                "static" / "index.html").read_text(encoding="utf-8")
+        for needle in ("psAdd", "psUpdate", "psApplyTime", "psSave", "psExport",
+                       "psImportFile", "psPlay", "psStop", "psInit()",
+                       "function psRefreshLibrary", "async function psTick",
+                       "$('psAdd').onclick=psAdd"):
+            self.assertIn(needle, html)
+        self.assertIn("/api/presets/play", html)
 
 
 if __name__ == "__main__":

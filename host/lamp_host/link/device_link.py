@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import socket
-from threading import Lock
+import re
+from contextlib import contextmanager
+from threading import Lock, local
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Protocol
@@ -103,7 +105,7 @@ class SerialTransport:
             self._serial.write(payload)
         except Exception as exc:
             self._drop()
-            if not self._ensure():
+            if line.split()[0] in ("pose", "joint", "action", "home", "roll", "servo") or not self._ensure():
                 raise ConnectionError(f"串口发送失败：{self.port}") from exc
             try:
                 self._serial.write(payload)
@@ -143,44 +145,8 @@ class SerialTransport:
         self._drop()
 
 
-class TcpTransport:
-    """连 ESP32 的 8266 端口。构造即连接，失败直接抛——适合一次性脚本。"""
-
-    def __init__(self, host: str, port: int = 8266, connect_timeout: float = 3.0):
-        self.host, self.port = host, port
-        self._sock = socket.create_connection((host, port), timeout=connect_timeout)
-        self._sock.settimeout(0.05)
-        self._buf = bytearray()
-
-    def send_line(self, line: str) -> None:
-        self._sock.sendall((line + "\n").encode("utf-8"))
-
-    def read_line(self, timeout: float) -> str | None:
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            nl = self._buf.find(b"\n")
-            if nl >= 0:
-                raw = bytes(self._buf[:nl])
-                del self._buf[: nl + 1]
-                return raw.decode("utf-8", "replace").rstrip("\r")
-            try:
-                chunk = self._sock.recv(4096)
-                if not chunk:
-                    raise ConnectionError("peer closed")
-                self._buf.extend(chunk)
-            except socket.timeout:
-                continue
-        return None
-
-    def close(self) -> None:
-        try:
-            self._sock.close()
-        except OSError:
-            pass
-
-
 class ReconnectingTcpTransport:
-    """断线自愈的 TCP 传输。运行时用这个，一次性脚本用上面的 TcpTransport。
+    """断线自愈的 TCP 传输。
 
     三个必须做对的地方
     ------------------
@@ -202,6 +168,7 @@ class ReconnectingTcpTransport:
         self._step = 0
         self._next_try = 0.0
         self.ever_connected = False
+        self.connect_allowed = None
 
     # ---------------- 连接管理 ----------------
     @property
@@ -223,6 +190,9 @@ class ReconnectingTcpTransport:
             return True
         now = time.monotonic()
         if now < self._next_try:
+            return False
+        if self.connect_allowed and not self.connect_allowed():
+            self._next_try = now + 2
             return False
         try:
             sock = socket.create_connection((self.host, self.port),
@@ -250,7 +220,9 @@ class ReconnectingTcpTransport:
         try:
             self._sock.sendall((line + "\n").encode("utf-8"))
         except OSError:
-            self._drop()                     # 半开连接：重连后补发一次
+            self._drop()
+            if line.split()[0] in ("pose", "joint", "action", "home", "roll", "servo"):
+                raise ConnectionError("发送中断，未重复下发运动指令")
             if not self._ensure():
                 raise ConnectionError(f"发送失败且重连不成功：{line}")
             self._sock.sendall((line + "\n").encode("utf-8"))
@@ -345,15 +317,109 @@ class DeviceLink:
         self.cmd_timeout = float(cmd_timeout)
         self.desk_height_cm = float(desk_height_cm)
         self._subs: list[Callable[[Event], None]] = []
+        self._reply = local()  # 面板轮询和语音在不同线程，状态查询不能覆盖运动回执。
         self.last_ok = False
         self._reply_lock = Lock()
+        self._sequence_lock = Lock()
+        self.motion_epoch = 0
+        self._expected_breathe_abort = None
+
+    @contextmanager
+    def motion_sequence(self, epoch=None, *, timeout=8.0, active=None):
+        """串行执行动作组，等待期间不占用通信锁，急停可随时插入。"""
+        ticket = self.motion_epoch if epoch is None else epoch
+        if not self._sequence_lock.acquire(timeout=timeout):
+            raise TimeoutError("上一组动作仍在执行，本次请求已取消")
+        try:
+            self._reply.ticket = ticket
+            self._reply.active = active
+            yield
+        finally:
+            del self._reply.active
+            del self._reply.ticket
+            self._sequence_lock.release()
+
+    def _check_sequence(self):
+        active = getattr(self._reply, "active", None)
+        if active and not active():
+            raise RuntimeError("跟踪已取消")
+        if getattr(self._reply, "ticket", self.motion_epoch) != self.motion_epoch:
+            raise RuntimeError("急停、故障或其他手动操作已中断动作队列")
+
+    def _interrupt_breathe(self):
+        # 在同一动作队列内交接，不调用会取消当前队列的外部急停接口。
+        with self._reply_lock:
+            self._check_sequence()
+            self._expected_breathe_abort = self.motion_epoch
+            self._read_command_reply("stop", timeout=2.0)
+            self._check_sequence()
+            if not self.last_ok:
+                raise RuntimeError("主控未确认停止呼吸，已取消后续动作")
+
+    def wait_idle(self, timeout=8.0, *, interrupt_breathe=False):
+        if not interrupt_breathe or not hasattr(self._reply, "ticket"):
+            return self._wait_idle(timeout, False)
+        try:
+            return self._wait_idle(timeout, True)
+        finally:
+            self._expected_breathe_abort = None
+
+    def _wait_idle(self, timeout, interrupt_breathe):
+        """home/pose 看 arm，关键帧间的停留还要看动作库 busy。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self._check_sequence()
+            st = self.status()
+            self._check_sequence()
+            if not self.last_ok or st.arm not in ("MOVING", "IDLE") or not st.pose_known:
+                raise RuntimeError(self.last_error or "未确认主控状态或机械臂位姿，已停止后续动作")
+            if _kv(st.raw, "busy") not in ("yes", "no"):
+                raise RuntimeError("动作状态不完整，已停止后续动作")
+            if st.action == "breathe":
+                if not interrupt_breathe:
+                    raise RuntimeError("呼吸动作正在循环，请先停止")
+                self._interrupt_breathe()
+                interrupt_breathe = False
+                # 固件在下一轮 tick 才发出中止事件，必须重新确认空闲。
+                time.sleep(0.1)
+                continue
+            if st.arm == "IDLE" and not st.busy and not st.action:
+                return
+            time.sleep(0.1)
+        raise TimeoutError("等待机械臂空闲超时，已取消后续动作")
+
+    @property
+    def last_ok(self):
+        return getattr(self._reply, "ok", False)
+
+    @last_ok.setter
+    def last_ok(self, value):
+        self._reply.ok = value
+
+    @property
+    def last_ack(self):
+        return getattr(self._reply, "ack", "")
+
+    @property
+    def last_error(self):
+        return getattr(self._reply, "error", "")
 
     # ---------------- 内部 ----------------
-    def _cmd(self, line: str, quiet: float = 0.15, timeout: float | None = None) -> list[str]:
+    def _cmd(self, line: str, timeout: float | None = None) -> list[str]:
         with self._reply_lock:
-            return self._read_command_reply(line, quiet, timeout)
+            op = line.split()[0].lower()
+            if op in ("light","lightmode","servo"):
+                self._check_sequence()
+            if op == "stop":
+                self.motion_epoch += 1
+            elif op in ("home", "action", "pose", "joint", "joints", "roll", "sync", "mode"):
+                if hasattr(self._reply, "ticket"):
+                    self._check_sequence()
+                else:
+                    self.motion_epoch += 1
+            return self._read_command_reply(line, timeout)
 
-    def _read_command_reply(self, line: str, quiet: float, timeout: float | None) -> list[str]:
+    def _read_command_reply(self, line: str, timeout: float | None) -> list[str]:
         """发一条命令，收齐应答。
 
         固件 0.4.0 起每条命令末尾回一行哨兵：成功 `OK <cmd>`，失败 `ERR <cmd>`。
@@ -363,32 +429,55 @@ class DeviceLink:
         无哨兵时保留返回文本供诊断，命令状态保持失败。
         """
         self.last_ok = False
+        self._reply.error = ""
+        self._reply.ack = ""
         command = line.split(maxsplit=1)[0]
         self._t.send_line(line)
         lines: list[str] = []
         deadline = time.monotonic() + (self.cmd_timeout if timeout is None else timeout)
-        last = time.monotonic()
+        # 应答可能跨越多个 TCP 包；仅同名结束行可以确认命令。
         while time.monotonic() < deadline:
             got = self._t.read_line(0.05)
-            now = time.monotonic()
             if got is None:
                 # 传输层已掉线：别傻等到超时，直接以失败收尾，面板和语音很快能恢复响应。
                 if getattr(self._t, "connected", True) is False:
                     break
-                if lines and now - last >= quiet:
-                    break
+                if command != "stop" and hasattr(self._reply, "ticket"):
+                    self._check_sequence()
                 continue
-            last = now
             if got.startswith("EVT "):
                 parts = got.split()
-                self._emit(Event(parts[1] if len(parts) > 1 else "unknown", parts[2:]))
+                if (command in ("pose", "joint", "home") and len(parts) >= 4
+                        and parts[1] == "fault" and parts[2].isdigit()):
+                    self._reply.error = parts[3]
+                event = Event(parts[1] if len(parts) > 1 else "unknown", parts[2:])
+                # 当前 pose 被几何限位拒绝时，本次目标未生效；让播放层在同一队列内重新规划。
+                geometric = (command == "pose" and event.name == "fault"
+                             and len(event.args) == 2 and event.args[0].isdigit()
+                             and event.args[1] in ("OUT_OF_REACH", "LIMIT_VIOLATION", "TOO_CLOSE"))
+                self._emit(event, pose_rejected=geometric)
                 continue
             if got.startswith("OK ") or got.startswith("ERR "):
                 if got in (f"OK {command}", f"ERR {command}"):
-                    self.last_ok = got.startswith("OK ")
+                    self._reply.ack = got
+                    self.last_ok = got.startswith("OK ") and not self.last_error
+                    if not self.last_ok and not self.last_error:
+                        self._reply.error = got
                     return lines
                 continue
+            # 较老固件在 pose OUT_OF_REACH 后仍打印 OK pose。保留正文的错误。
+            parts = got.split()
+            if command == "action" and got.strip().startswith("err="):
+                self._reply.error = got.strip()[4:]
+            if (command in ("pose", "joint", "home") and len(parts) >= 2
+                    and parts[0] == command and parts[1] not in ("OK", "ACCEPTED")):
+                self._reply.error = parts[1]
             lines.append(got)
+        reason = "连接断开" if getattr(self._t, "connected", True) is False else "等待确认超时"
+        # 无序号协议不能把迟到的同名确认留给下一条命令。
+        if isinstance(self._t, (ReconnectingTcpTransport, SerialTransport)):
+            self._t.close()
+        self._reply.error = f"{command} {reason}" + (f" ({self.last_error})" if self.last_error else "")
         return lines
 
     def _check(self, axis: str, value: float) -> float:
@@ -397,7 +486,14 @@ class DeviceLink:
             raise ValueError(f"{axis}={value} 超出安全范围 {rng}")
         return value
 
-    def _emit(self, ev: Event) -> None:
+    def _emit(self, ev: Event, *, pose_rejected=False) -> None:
+        if ev.name == "fault" and not pose_rejected:
+            if (self._expected_breathe_abort == self.motion_epoch
+                    and ev.args == ["action", "breathe", "ABORTED"]):
+                self._expected_breathe_abort = None
+                ev = Event("arm.breathe_stopped", [])
+            else:
+                self.motion_epoch += 1
         for cb in self._subs:
             try:
                 cb(ev)
@@ -423,6 +519,19 @@ class DeviceLink:
               ms: int = 1500) -> list[str]:
         return self._cmd(f"joint {base:.1f} {shoulder:.1f} {elbow:.1f} {wrist:.1f} {ms}")
 
+    def read_focus(self) -> int:
+        lines = self._cmd("servo")
+        if self.last_ok:
+            for line in lines:
+                match = re.match(r"\s*servo\s+2\s*:\s*(\d+)\b", line)
+                if match and 0 <= int(match[1]) <= 1000:
+                    return int(match[1])
+        raise RuntimeError("未读到 ID2 聚光位置")
+
+    def preset_focus(self, target: int, move_ms: int) -> list[str]:
+        from .focus import focus_command
+        return self._cmd(focus_command(target, move_ms))
+
     def roll(self, deg: float, ms: int = 300) -> list[str]:
         return self._cmd(f"roll {deg:.1f} {ms}")
 
@@ -436,6 +545,8 @@ class DeviceLink:
         """读一次舵机位置；全部/任一 no-reply 说明舵机供电或总线有问题。"""
         try:
             lines = self._cmd("ver", timeout=2.0)
+            if not self.last_ok:
+                return False, self.last_error or "主控未确认舵机检查"
         except Exception as exc:
             return False, f"舵机总线读取失败：{exc}"
         missing = [ln.strip() for ln in lines if "no-reply" in ln]
@@ -466,7 +577,7 @@ class DeviceLink:
         return self._cmd(f"event {kind} {x:.1f} {y:.1f} {z:.1f}")
 
     def stop(self) -> list[str]:
-        return self._cmd("stop", quiet=0.08, timeout=2.0)
+        return self._cmd("stop", timeout=2.0)
 
     def sync(self) -> list[str]:
         return self._cmd("sync", timeout=8.0)

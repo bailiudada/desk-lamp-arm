@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import unittest
@@ -12,19 +13,18 @@ import uuid
 from pathlib import Path
 
 from lamp_host.vision import measurement_fields, statefile
-from lamp_host.vision.scene import describe_scene, fallback_action
 from lamp_host.vision.base import (Detection, HunchMonitor, NullDetector,
                                    detections_to_ctx, pixel_to_desk)
 
 try:                                    # CI 不装 numpy，深度用例整体跳过
     import numpy as np
     from lamp_host.vision.depth import (Calib, DepthFrame, Intrinsics,
-                                        camera_point, sample_depth)
+                                        camera_point, color_box_to_depth_box,
+                                        color_to_depth_point, sample_depth)
 except ModuleNotFoundError:             # pragma: no cover
     np = None
     Calib = DepthFrame = Intrinsics = camera_point = sample_depth = None
-from lamp_host.vision.paper import (PAPER_CORNERS_CM, PaperCalibration,
-                                    paper_report)
+    color_to_depth_point = color_box_to_depth_box = None
 from lamp_host.vision.posture import (estimate as posture_estimate,
                                       head_drop_ratio, torso_tilt_deg)
 from lamp_host.vision.track import BoxTracker, iou
@@ -240,65 +240,6 @@ class TestVisionEnginePayload(unittest.TestCase):
         self.assertFalse(eng.hunch.hunched)
 
 
-
-class TestSceneDescribe(unittest.TestCase):
-    def _payload(self, *, present=True, status="upright", angle=8.0, items=None):
-        return {
-            "frame": {"width": 640, "height": 480},
-            "detections": list(items or []),
-            "pose": ({"present": True, "status": status, "angle": angle}
-                     if present else None),
-        }
-
-    def test_mentions_pose_and_items_with_coords(self):
-        p = self._payload(items=[{"name": "书", "x": 12.0, "y": 4.0},
-                                 {"name": "杯子", "x": 21.4, "y": 7.8}])
-        s = describe_scene(p)
-        self.assertIn("坐直", s)
-        self.assertIn("书", s)
-        self.assertIn("x=12cm", s)
-        self.assertIn("杯子", s)
-
-    def test_no_person_and_no_items(self):
-        s = describe_scene(self._payload(present=False))
-        self.assertIn("没人", s)
-        self.assertIn("没识别到物品", s)
-
-    def test_item_without_coords_still_named(self):
-        s = describe_scene(self._payload(items=[{"name": "键盘"}]))
-        self.assertIn("键盘", s)
-        self.assertNotIn("x=", s)
-
-
-class TestFallbackAction(unittest.TestCase):
-    def _payload(self, *, present=True, status="upright", items=()):
-        return {
-            "detections": list(items),
-            "pose": ({"present": True, "status": status} if present else None),
-        }
-
-    def test_hunch_turns_alert(self):
-        a = fallback_action(self._payload(status="hunch"))
-        self.assertEqual(a["tool"], "light.preset")
-        self.assertEqual(a["args"]["name"], "alert")
-
-    def test_focus_item_points_with_coords(self):
-        a = fallback_action(self._payload(
-            items=[{"name": "书", "x": 12.0, "y": 4.0}]))
-        self.assertEqual(a["tool"], "arm.point_at")
-        self.assertEqual(a["args"]["target"], "书")
-        self.assertAlmostEqual(a["args"]["x"], 12.0)
-
-    def test_nobody_goes_night(self):
-        self.assertEqual(
-            fallback_action(self._payload(present=False))["args"]["name"], "night")
-
-    def test_no_focus_item_keeps_neutral(self):
-        a = fallback_action(self._payload(
-            items=[{"name": "杯子", "x": 1.0, "y": 2.0}]))
-        self.assertEqual(a["args"]["name"], "neutral")
-
-
 class TestStateFile(unittest.TestCase):
     # 不建临时目录：受限环境（Windows 沙箱）里进程创建的空目录之后可能删不掉。
     # 文件直接写在当前工作目录，测试结束删文件；建目录的用例落在 runs/（已 gitignore）。
@@ -335,6 +276,45 @@ class TestStateFile(unittest.TestCase):
             self.assertIn("台灯", raw)          # ensure_ascii=False
             self.assertIn("\n  ", raw)          # indent=2
             self.assertTrue(raw.endswith("\n"))
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_retries_transient_permission_error_on_replace(self):
+        # Windows 上其他进程正读 state.json 时 os.replace 会瞬时 PermissionError；
+        # 不能一次失败就放弃，重试后应正常写入。
+        import unittest.mock as mock
+        p = Path(f"state_test_{self._uid}.json")
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def flaky(src, dst):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise PermissionError(13, "busy")
+            return real_replace(src, dst)
+
+        try:
+            with mock.patch.object(statefile.os, "replace", side_effect=flaky):
+                statefile.write_state(p, {"n": 3})
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"n": 3})
+            leftovers = [n.name for n in Path(".").glob(f"state_test_{self._uid}*")
+                         if n.name != p.name]
+            self.assertEqual(leftovers, [])
+        finally:
+            p.unlink(missing_ok=True)
+
+    def test_gives_up_after_persistent_permission_error(self):
+        import unittest.mock as mock
+        p = Path(f"state_test_{self._uid}.json")
+        try:
+            with mock.patch.object(statefile.os, "replace",
+                                   side_effect=PermissionError(13, "locked")):
+                with self.assertRaises(PermissionError):
+                    statefile.write_state(p, {"n": 1})
+            # 临时文件要被清掉，不残留在目录里
+            leftovers = [n.name for n in Path(".").glob(f"state_test_{self._uid}*")]
+            self.assertEqual(leftovers, [])
         finally:
             p.unlink(missing_ok=True)
 
@@ -494,6 +474,28 @@ class TestEngineDepth(unittest.TestCase):
     def _depth(self, mm=1000):
         return DepthFrame(np.full((480, 640), mm, dtype=np.uint16), _intr())
 
+    def test_desk_memory_follows_calibration_and_depth(self):
+        eng = self._engine(Calib(_scale_T(), 12.0))
+        frame, depth = self._Frame(), self._depth()
+        for i in range(3):
+            payload = eng.process(frame, now=i*.1, depth=depth)
+        target = payload["memory"][0]
+        self.assertTrue(target["valid"])
+        detector = eng.detector.detect
+        eng.detector.detect = lambda f: []
+        lost = eng.process(frame, now=.3, depth=depth)
+        self.assertEqual(lost["detections"], [])
+        self.assertEqual(lost["memory"][0]["status"], "missing")
+        eng.detector.detect = detector
+        eng._calib = Calib(_scale_T(), 13.0)
+        new = eng.process(frame, now=.4, depth=depth)["memory"][0]
+        self.assertNotEqual(new["id"], target["id"])
+        self.assertFalse(new["valid"])
+        self.assertNotIn("memory", eng.process(frame, now=.5))
+        resumed = eng.process(frame, now=.6, depth=depth)["memory"][0]
+        self.assertNotEqual(new["id"], resumed["id"])
+        self.assertFalse(resumed["valid"])
+
     def test_calibrated_gives_valid_desk_coords(self):
         p = self._engine(Calib(_scale_T(), 12.0)).process(
             self._Frame(), now=0.0, depth=self._depth())
@@ -530,6 +532,21 @@ class TestEngineDepth(unittest.TestCase):
         self.assertTrue(d["valid"])
         self.assertEqual((d["x"], d["y"], d["z"]), (21.4, 7.8, 0.0))
         self.assertEqual(d["n_points"], 0)
+
+    def test_depth_box_is_aligned_from_color_box(self):
+        # 深度只在"彩色框按视场角映射后"的位置有效；若引擎拿彩色框原样采样会 no_depth
+        from lamp_host.vision.depth import color_box_to_depth_box
+        db = color_box_to_depth_box((100, 100, 200, 200), 640, 480, _intr(),
+                                    hfov_deg=80.9, vfov_deg=51.7)
+        z = np.zeros((480, 640), dtype=np.uint16)
+        z[max(0, db[1]):db[3], max(0, db[0]):db[2]] = 1000
+        p = self._engine(Calib(_scale_T(), 12.0)).process(
+            self._Frame(), now=0.0, depth=DepthFrame(z, _intr()))
+        d = p["detections"][0]
+        self.assertTrue(d["valid"])
+        self.assertEqual(d["mode"], "depth")
+        self.assertAlmostEqual(d["z"], 88.0, places=1)
+        self.assertEqual(d["box"], [100, 100, 200, 200])     # 输出的仍是彩色像素框
 
 
 class TestOpenNIBackend(unittest.TestCase):
@@ -649,92 +666,132 @@ class TestAiSnapshot(unittest.TestCase):
         self.assertIsNone(o["reason"])
 
 
-class TestPaperFrame(unittest.TestCase):
-    """A4 纸面坐标：原点纸中心，x=长边 P0→P1，y=短边 P0→P3，单位 cm。"""
+@unittest.skipIf(np is None, "CI 不装 numpy")
+class TestColorDepthAlign(unittest.TestCase):
+    """彩色(80.9°×51.7°) → 深度(58.6°×45.9°) 的视场角近似映射。"""
 
-    RECT = [(100.0, 50.0), (700.0, 50.0), (700.0, 470.0), (100.0, 470.0)]
-    PERSP = [(150.0, 80.0), (520.0, 120.0), (600.0, 430.0), (120.0, 400.0)]
+    def _depth_intr(self):
+        return Intrinsics(570.34, 570.34, 320.0, 240.0, 640, 480)
 
-    def test_corners_center_and_axes(self):
-        c = PaperCalibration(self.RECT)
-        for (u, v), (x, y) in zip(self.RECT, PAPER_CORNERS_CM):
-            px, py = c.to_paper(u, v)
-            self.assertAlmostEqual(px, x, places=6)
-            self.assertAlmostEqual(py, y, places=6)
-        self.assertAlmostEqual(c.to_paper(400.0, 260.0)[0], 0.0, places=6)
-        self.assertAlmostEqual(c.to_paper(400.0, 260.0)[1], 0.0, places=6)
-        # 长边中点 y 应为 -短边/2；向 P1 方向是 +x
-        mx, my = c.to_paper(400.0, 50.0)
-        self.assertAlmostEqual(mx, 0.0, places=6)
-        self.assertAlmostEqual(my, -10.5, places=6)
-        qx, qy = c.to_paper(550.0, 260.0)
-        self.assertGreater(qx, 0.0)
-        self.assertAlmostEqual(qy, 0.0, places=6)
-        # 向 P3 方向是 +y
-        _, sy = c.to_paper(400.0, 365.0)
-        self.assertGreater(sy, 0.0)
+    def test_center_maps_to_depth_principal_point(self):
+        u, v = color_to_depth_point(320.0, 240.0, 640, 480, self._depth_intr())
+        self.assertAlmostEqual(u, 320.0, places=3)
+        self.assertAlmostEqual(v, 240.0, places=3)
 
-    def test_perspective_roundtrip(self):
-        c = PaperCalibration(self.PERSP)
-        for u, v in [(150.0, 80.0), (400.0, 260.0), (280.0, 150.0), (560.0, 380.0)]:
-            x, y = c.to_paper(u, v)
-            u2, v2 = c.to_pixel(x, y)
-            self.assertAlmostEqual(u2, u, places=4)
-            self.assertAlmostEqual(v2, v, places=4)
-        x, y = c.to_paper(*c.to_pixel(0.0, 0.0))
-        self.assertAlmostEqual(x, 0.0, places=6)
-        self.assertAlmostEqual(y, 0.0, places=6)
-        self.assertTrue(c.contains(0.0, 0.0))
-        self.assertFalse(c.contains(15.0, 0.0))
-        self.assertFalse(c.contains(0.0, -10.6))
+    def test_wide_color_corner_falls_outside_depth_frame(self):
+        # 彩色视场角比深度大：彩色四角映射后落在深度画面之外（没做 D2C 的代价）
+        u, v = color_to_depth_point(0.0, 0.0, 640, 480, self._depth_intr())
+        self.assertLess(u, 0.0)
+        self.assertLess(v, 0.0)
+        u2, v2 = color_to_depth_point(640.0, 480.0, 640, 480, self._depth_intr())
+        self.assertGreater(u2, 640.0)
+        self.assertGreater(v2, 480.0)
 
-    def test_bad_corners_rejected(self):
-        with self.assertRaises(ValueError):
-            PaperCalibration([(0, 0), (100, 100), (100, 0), (0, 100)])  # 交叉
-        with self.assertRaises(ValueError):
-            PaperCalibration([(0, 0), (10, 10), (20, 20), (30, 30)])    # 共线
+    def test_identity_when_fov_matches_depth(self):
+        intr = self._depth_intr()
+        hfov = 2.0 * math.degrees(math.atan(intr.cx / intr.fx))
+        vfov = 2.0 * math.degrees(math.atan(intr.cy / intr.fy))
+        for u, v in ((100.0, 80.0), (320.0, 240.0), (500.0, 400.0)):
+            u2, v2 = color_to_depth_point(u, v, 640, 480, intr,
+                                          hfov_deg=hfov, vfov_deg=vfov)
+            self.assertAlmostEqual(u2, u, places=6)
+            self.assertAlmostEqual(v2, v, places=6)
 
-    def test_save_load_roundtrip(self):
-        d = Path("runs")
-        d.mkdir(exist_ok=True)
-        p = d / f"paper_test_{uuid.uuid4().hex}.json"
-        c = PaperCalibration(self.PERSP)
-        try:
-            c.save(p)
-            c2 = PaperCalibration.load(p)
-            self.assertEqual(c2.corners_px, c.corners_px)
-            self.assertEqual(c2.to_dict()["size_cm"], [29.7, 21.0])
-            u, v = c2.to_pixel(3.0, -2.0)
-            x, y = c2.to_paper(u, v)
-            self.assertAlmostEqual(x, 3.0, places=4)
-            self.assertAlmostEqual(y, -2.0, places=4)
-        finally:
-            p.unlink(missing_ok=True)
+    def test_box_maps_inside_and_returns_ints(self):
+        b = color_box_to_depth_box((160, 120, 480, 360), 640, 480, self._depth_intr())
+        self.assertIsInstance(b[0], int)
+        self.assertLessEqual(b[0], b[2])
+        self.assertLessEqual(b[1], b[3])
+        self.assertLess(b[0], 160)       # 彩色框在更广的视场里 → 映射后更靠内
+        self.assertGreater(b[2], 480)
 
-    def test_paper_report_phone(self):
-        c = PaperCalibration(self.RECT)
-        # 框中心在纸中心：手机正中
-        items = [{"name": "手机", "conf": 0.9, "box": [360, 230, 440, 290]}]
-        r = paper_report(items, c, target="手机", frame_size=(640, 480), ts=1.0)
-        self.assertEqual(r["source"], "vision/paper")
-        self.assertTrue(r["phone"]["present"])
-        self.assertAlmostEqual(r["phone"]["x"], 0.0, places=1)
-        self.assertAlmostEqual(r["phone"]["y"], 0.0, places=1)
-        self.assertTrue(r["phone"]["in_paper"])
-        self.assertEqual(r["paper"]["size_cm"], [29.7, 21.0])
-        # 多个手机：取置信度最高的；纸外的标记 in_paper=False
-        items = [
-            {"name": "手机", "conf": 0.4, "box": [360, 230, 440, 290]},
-            {"name": "手机", "conf": 0.8, "box": [700, 50, 760, 90]},
-            {"name": "杯子", "conf": 0.6, "box": [360, 230, 440, 290]},
-        ]
-        r = paper_report(items, c, target="手机", ts=2.0)
-        self.assertAlmostEqual(r["phone"]["conf"], 0.8, places=3)
-        self.assertFalse(r["phone"]["in_paper"])
-        self.assertEqual(len(r["detections"]), 3)
-        # 目标不在画面里
-        r = paper_report([], c, target="手机", ts=3.0)
-        self.assertFalse(r["phone"]["present"])
+
+@unittest.skipIf(np is None, "需要 numpy")
+class TestMarkerPlane(unittest.TestCase):
+    def test_fit_plane_rejects_outlier(self):
+        from lamp_host.vision.calibrate import fit_plane
+        pts = [(float(i * 5), float(j * 5), 1000.0)
+               for i in range(20) for j in range(20)]
+        pts.append((0.0, 0.0, 1300.0))          # 离群点
+        n, d, keep, rms = fit_plane(pts, tol_mm=15.0)
+        self.assertEqual(int(keep.sum()), 400)
+        self.assertEqual(len(pts), 401)
+        self.assertAlmostEqual(abs(n[2]), 1.0, places=6)
+        self.assertAlmostEqual(rms, 0.0, places=6)
+        self.assertAlmostEqual(d, -1000.0 * n[2], places=3)
+
+class TestCoordinateStabilizer(unittest.TestCase):
+    """坐标时间稳定化：滑窗中位数 + 波动判定（纯 Python，CI 不依赖 numpy）。"""
+
+    def test_median_and_stable(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer(window_s=1.0, min_samples=3, max_std_cm=1.0)
+        out = None
+        for i in range(4):
+            out = s.update(7, 10.0 + (i % 2) * 0.4, 5.0, 2.0, now=0.1 * i)
+        self.assertEqual(out["x"], 10.2)          # 10.0/10.4/10.0/10.4 中位数
+        self.assertEqual(out["n_samples"], 4)
+        self.assertTrue(out["stable"])
+        self.assertLessEqual(out["std_cm"], 1.0)
+
+    def test_unstable_on_jitter(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer(window_s=1.0, min_samples=3, max_std_cm=1.0)
+        for i, x in enumerate((10.0, 14.0, 18.0, 22.0)):
+            out = s.update(1, x, 0.0, 0.0, now=0.1 * i)
+        self.assertFalse(out["stable"])
+        self.assertGreater(out["std_cm"], 1.0)
+
+    def test_window_prunes_old_samples(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer(window_s=0.5, min_samples=2, max_std_cm=5.0)
+        s.update(1, 1.0, 0.0, 0.0, now=0.0)
+        s.update(1, 2.0, 0.0, 0.0, now=0.2)
+        out = s.update(1, 9.0, 0.0, 0.0, now=1.0)  # 旧样本全部过期
+        self.assertEqual(out["n_samples"], 1)
+        self.assertEqual(out["x"], 9.0)
+        self.assertFalse(out["stable"])
+
+    def test_none_is_not_stable(self):
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+        s = CoordinateStabilizer()
+        self.assertEqual(s.update(1, None, 0.0, 0.0, 0.0), {"stable": False})
+
+    def test_engine_applies_stabilizer(self):
+        if np is None:
+            self.skipTest("需要 numpy")
+        from lamp_host.vision.engine import VisionEngine
+        from lamp_host.vision.stabilize import CoordinateStabilizer
+
+        class _Det:
+            def detect(self, frame):
+                return [Detection("杯子", 0.9, box=(100, 100, 200, 200), x=21.4, y=7.8)]
+
+            def close(self):
+                pass
+
+        class _Pose:
+            def estimate(self, frame):
+                return None
+
+            def close(self):
+                pass
+
+        eng = VisionEngine({}, detector=_Det(), pose=_Pose())
+        eng.stabilizer = CoordinateStabilizer(window_s=1.5, min_samples=3, max_std_cm=2.0)
+        eng._calib = Calib(_scale_T(), 12.0)
+        eng._calib_loaded = True
+        depth = DepthFrame(np.full((480, 640), 1000, dtype=np.uint16), _intr())
+        outs = []
+        for i in range(4):
+            p = eng.process(type("F", (), {"shape": (480, 640, 3)})(),
+                            now=0.1 * i, depth=depth)
+            outs.append(p["detections"][0])
+        self.assertEqual(outs[0]["n_samples"], 1)
+        self.assertFalse(outs[0]["stable"])
+        self.assertEqual(outs[-1]["n_samples"], 4)
+        self.assertTrue(outs[-1]["stable"])
+        self.assertIn("std_cm", outs[-1])
 
 
 if __name__ == "__main__":

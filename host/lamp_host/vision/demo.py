@@ -12,9 +12,9 @@
 
 看完直接按 ``q`` / ``Esc``。窗口里：
 
-* 绿框 = 检测到的物品（带 id 和桌面坐标），红框 = 人；
-* 骨架按 COCO-17 画，只画置信度够的点；
-* 左上角显示前倾角、是否驼背、当前 FPS。
+* 绿框 = 检测到的物品（框上方是 id/名称/置信度，框下方是 (x, y, z) cm 坐标；无深度时显示原因）；
+* 红框 = 人；骨架按 COCO-17 画，只画置信度够的点；
+* 手机 ArUco 标定生成本轮外参，结合深度计算物品在灯座桌面系的位置。
 
 JSON 契约见 ``vision/engine.py`` 的模块文档；每一帧都打印会刷屏，默认 1 秒打一条。
 """
@@ -28,7 +28,7 @@ from pathlib import Path
 from ..config import settings
 from ..video.source import UvcSource
 from .engine import VisionEngine
-from .statefile import write_state
+from .statefile import write_bytes, write_state
 from .aiview import to_ai_snapshot
 
 # COCO-17 骨架连线（0 鼻, 1/2 眼, 3/4 耳, 5/6 肩, 7/8 肘, 9/10 腕,
@@ -41,8 +41,8 @@ SKELETON = [
 ]
 
 
-def draw(frame, payload: dict, fps: float) -> None:
-    """把检测框/骨架画到帧上（就地修改）。"""
+def draw(frame, payload: dict, fps: float, frame_label: str = "") -> None:
+    """把检测框/骨架画到帧上（就地修改），并标注各物品的桌面系坐标。"""
     import cv2
 
     for d in payload.get("detections") or []:
@@ -54,6 +54,20 @@ def draw(frame, payload: dict, fps: float) -> None:
         label = f'#{d.get("id", "?")} {d["name"]} {d["conf"]:.2f}'
         cv2.putText(frame, label, (x1, max(14, y1 - 6)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 200, 0), 1, cv2.LINE_AA)
+        x, y, z = d.get("x"), d.get("y"), d.get("z")
+        pos_color = (0, 220, 255)
+        if d.get("valid") and x is not None:
+            pos = f'({x:.1f}, {y:.1f}, {z:.1f})cm'
+            if "stable" in d:
+                if d.get("stable"):
+                    pos += f' [stable {d.get("n_samples", "?")}f]'
+                    pos_color = (0, 255, 0)
+                else:
+                    pos += f' [wait {d.get("n_samples", 0)}f]'
+        else:
+            pos = f'-- {d.get("reason") or "no_pos"}'
+        cv2.putText(frame, pos, (x1, min(frame.shape[0] - 4, y2 + 16)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, pos_color, 1, cv2.LINE_AA)
 
     pose = payload.get("pose")
     if pose:
@@ -84,6 +98,9 @@ def draw(frame, payload: dict, fps: float) -> None:
 
     cv2.putText(frame, f"{fps:4.1f} fps", (frame.shape[1] - 110, 24),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 1, cv2.LINE_AA)
+    if frame_label:
+        cv2.putText(frame, frame_label, (10, frame.shape[0] - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 220, 255), 1, cv2.LINE_AA)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -102,8 +119,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="每隔几秒打一条 JSON（0 = 不打）")
     ap.add_argument("--jsonl", default=None, help="把每帧 JSON 追加写到这个文件")
     ap.add_argument("--state", default=None,
-                    help="每秒整份覆盖写这个 JSON 文件（给其他进程轮询最新状态）")
-    ap.add_argument("--state-every", type=float, default=1.0,
+                    help="定期整份覆盖写这个 JSON 文件（给其他进程轮询最新状态）")
+    ap.add_argument("--ready-file", help="首次写出已标定的深度帧后通知启动器")
+    ap.add_argument("--state-every", type=float, default=0.15,
                     help="--state 的覆盖间隔（秒）")
     ap.add_argument("--ai-state", default=None,
                     help="给大模型看的最新场景快照（scene_v1）每 --ai-every 秒覆盖写")
@@ -113,12 +131,42 @@ def main(argv: list[str] | None = None) -> int:
                     help="--ai-state/--ai-jsonl 的写入间隔（秒，默认 2）")
     ap.add_argument("--overlay-url", default=None,
                     help="把结果推到面板，如 http://127.0.0.1:8080")
+    ap.add_argument("--video-out", default=None,
+                    help="把最新彩色帧写成 JPEG 文件（如 runs/frame.jpg），供面板 MJPEG 直播")
+    ap.add_argument("--video-fps", type=float, default=10.0,
+                    help="--video-out 的帧率上限（默认 10）")
+    ap.add_argument("--video-quality", type=int, default=75,
+                    help="--video-out 的 JPEG 质量（默认 75）")
     ap.add_argument("--duration", type=float, default=0.0, help="跑几秒后退出（0=一直跑）")
     ap.add_argument("--no-window", action="store_true", help="无头模式（服务器/CI）")
+    ap.add_argument("--depth", action="store_true", default=None,
+                    help="启用 OpenNI2 深度（默认跟随 settings vision.depth.enabled）")
+    ap.add_argument("--no-depth", action="store_true", help="禁用深度（即使 settings 开了）")
+    ap.add_argument("--dll-dir", default=None,
+                    help="OpenNI2.dll 所在目录（覆盖 settings vision.depth.openni2_dir）")
+    ap.add_argument("--calib", default=None,
+                    help="4×4 外参 T 文件（覆盖 settings vision.depth.calib）")
     a = ap.parse_args(argv)
 
     cfg = settings.load(a.cfg)
     v = dict(settings.get(cfg, "vision", {}) or {})
+    cb = dict(settings.get(cfg, "calibration", {}) or {})
+    off = cb.get("paper_offset_cm", [0.0, 0.0]) or [0.0, 0.0]
+    off_x, off_y = float(off[0]), float(off[1])
+    if abs(off_x) < 1e-9 and abs(off_y) < 1e-9:
+        frame_label = "paper frame (= desk frame, xy offset 0)"
+    else:
+        frame_label = f"lamp desk frame (paper offset x={off_x:g} y={off_y:g} cm)"
+    dcfg = dict(v.get("depth", {}) or {})
+    if a.dll_dir:
+        dcfg["openni2_dir"] = a.dll_dir
+    if a.calib:
+        dcfg["calib"] = a.calib
+    if a.depth:
+        dcfg["enabled"] = True
+    if a.no_depth:
+        dcfg["enabled"] = False
+    v["depth"] = dcfg
     if a.model:
         v["detector"] = a.model
     if a.pose_model:
@@ -139,6 +187,24 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     engine = VisionEngine({**cfg, "vision": v})
+
+    # 深度（OpenNI2，彩色走 UVC；未做 D2C，彩色框按 FOV 近似映射到深度像素）
+    depth_src = None
+    if bool(dcfg.get("enabled", False)):
+        from .depth import OpenNIDepthSource
+        try:
+            depth_src = OpenNIDepthSource(dll_dir=dcfg.get("openni2_dir"))
+            depth_src.open()
+            print("[vision] 深度 OpenNI2 已打开（未做 D2C，彩色→深度用 FOV 近似对齐）")
+        except Exception as exc:
+            print(f"[vision] 深度打开失败：{exc}；本次退回无深度近似坐标")
+            depth_src = None
+    if depth_src is None and a.ready_file:
+        src.close()
+        print("[vision] 本轮要求已标定深度，未能打开深度设备。")
+        return 2
+    if depth_src is None:
+        print("[vision] 未启用深度：坐标为 pixel_to_desk 近似（mode=approx，z=0）")
     out_path = Path(a.jsonl) if a.jsonl else None
     if out_path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,6 +213,10 @@ def main(argv: list[str] | None = None) -> int:
     if state_path:
         state_path.parent.mkdir(parents=True, exist_ok=True)
         print(f"[vision] 最新状态每 {a.state_every:g} 秒覆盖写到 {state_path}")
+    video_path = Path(a.video_out) if a.video_out else None
+    if video_path:
+        video_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"[vision] 实时画面每 {a.video_fps:g} fps 写到 {video_path}（供面板直播）")
     ai_state = Path(a.ai_state) if a.ai_state else None
     ai_log = Path(a.ai_jsonl) if a.ai_jsonl else None
     for _p in (ai_state, ai_log):
@@ -159,12 +229,17 @@ def main(argv: list[str] | None = None) -> int:
 
     print(f"[vision] 摄像头 {a.camera} 已打开 {first.image.shape[1]}x{first.image.shape[0]}，"
           f"模型 {v.get('detector', 'yolo11n.pt')} / {v.get('pose_model', 'yolo11n-pose.pt')}，"
-          f"Ctrl+C 或 q 退出")
+          f"坐标标注：{frame_label}，Ctrl+C 或 q 退出")
 
     start = time.monotonic()
     last_print = 0.0
     last_overlay = 0.0
+    last_video = 0.0
+    last_video_err = -1e9
+    video_interval = 1.0 / max(1.0, float(a.video_fps or 10.0))
     last_state = 0.0
+    last_state_err = -1e9
+    retry_depth_at = 0.0
     last_ai = 0.0
     fps = 0.0
     n = 0
@@ -177,10 +252,23 @@ def main(argv: list[str] | None = None) -> int:
                     break
                 fr = src.read(timeout=1.0)
                 if fr is None:
+                    empty = engine.process(None)
+                    if state_path:
+                        try:
+                            write_state(state_path, empty)
+                        except OSError:
+                            pass
                     time.sleep(0.01)
                     continue
 
-                payload = engine.process(fr.image)
+                df = None
+                if depth_src is not None and t0 >= retry_depth_at:
+                    try:
+                        _, df = depth_src.read()
+                    except Exception as exc:
+                        print(f"[vision] 读深度失败：{exc}，暂停照射并在 1 秒后重试")
+                        retry_depth_at = time.monotonic() + 1.0
+                payload = engine.process(fr.image, depth=df)
                 n += 1
                 dt = time.monotonic() - t0
                 fps = 0.9 * fps + 0.1 * (1.0 / dt) if n > 1 else 1.0 / max(dt, 1e-6)
@@ -191,9 +279,31 @@ def main(argv: list[str] | None = None) -> int:
                     last_state = time.monotonic()
                     try:
                         write_state(state_path, payload, indent=2)
-                    except OSError as exc:   # 被别的程序锁住时不要拖垮 demo
-                        print(f"[vision] 写 {state_path} 失败：{exc}，后续不再尝试")
-                        state_path = None
+                        if a.ready_file and df is not None and engine._calibration() is not None:
+                            # 启动器收到信号会移走临时标定文件，本进程固定使用本轮已加载的外参。
+                            engine.calib_file = ""
+                            Path(a.ready_file).touch()
+                            a.ready_file = None
+                    except OSError as exc:   # 被别的程序短暂占用/锁住：下个周期继续重试，别永久停写
+                        now = time.monotonic()
+                        if now - last_state_err >= 10.0:
+                            print(f"[vision] 写 {state_path} 失败：{exc}（稍后重试）")
+                            last_state_err = now
+                if video_path and time.monotonic() - last_video >= video_interval:
+                    last_video = time.monotonic()
+                    try:
+                        import cv2 as _cv2
+                        ok, buf = _cv2.imencode(
+                            ".jpg", fr.image,
+                            [int(_cv2.IMWRITE_JPEG_QUALITY),
+                             max(30, min(95, int(a.video_quality)))])
+                        if ok:
+                            write_bytes(video_path, buf.tobytes())
+                    except OSError as exc:
+                        now = time.monotonic()
+                        if now - last_video_err >= 10.0:
+                            print(f"[vision] 写 {video_path} 失败：{exc}（稍后重试）")
+                            last_video_err = now
                 if (ai_state or ai_log) and time.monotonic() - last_ai >= a.ai_every:
                     last_ai = time.monotonic()
                     snap = to_ai_snapshot(payload)
@@ -215,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
 
                 if not a.no_window:
                     import cv2
-                    draw(fr.image, payload, fps)
+                    draw(fr.image, payload, fps, frame_label)
                     cv2.imshow("S02 vision - q/ESC quit", fr.image)
                     key = cv2.waitKey(1) & 0xFF
                     if key in (ord("q"), 27):
@@ -224,6 +334,11 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         src.close()
+        if depth_src is not None:
+            try:
+                depth_src.close()
+            except Exception:
+                pass
         engine.close()
         if not a.no_window:
             try:

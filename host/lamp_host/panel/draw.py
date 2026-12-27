@@ -130,6 +130,10 @@ class OverlayRenderer:
         sy = (h / ref_h) if ref_h > 0 else 1.0
 
         if overlay:
+            origin = overlay.get("origin")
+            if origin:
+                self._draw_origin(sd, texts, origin, sx, sy, w, h,
+                                  float(overlay.get("age_s") or 0.0))
             self._draw_detections(sd, texts, overlay.get("detections") or [], sx, sy, w, h)
             self._draw_pose(shade, sd, texts, overlay.get("pose"), sx, sy, w, h)
         else:
@@ -230,6 +234,61 @@ class OverlayRenderer:
                              fill=(*color, 30), outline=(*color, 110), width=1)
         texts.append(((x0 + 11, 57), text, f, color, "lm"))
 
+    # ------------------------------------------------------------ 原点 / 坐标轴
+    def _draw_origin(self, sd: ImageDraw.ImageDraw, texts: list,
+                     origin: dict, sx: float, sy: float, w: int, h: int,
+                     age: float = 0.0) -> None:
+        """把桌面系原点 (0,0,0) 与 X/Y/Z 三轴投影画在画面上（半透明，不抢检测框）。"""
+        def pt(v):
+            try:
+                return (float(v[0]) * sx, float(v[1]) * sy)
+            except (TypeError, ValueError, IndexError):
+                return None
+
+        o = pt(origin.get("origin"))
+        axes = (("x", "X/+x 前", _RED), ("y", "Y/+y 左", _GREEN), ("z", "Z/+z 上", _CYAN))
+        if o is None:
+            return
+        ox, oy = o
+        # 原点附近画半透明圆，三轴用带箭头的线段
+        sd.ellipse((ox - 7, oy - 7, ox + 7, oy + 7), fill=(*_AMBER, 70),
+                   outline=(*_AMBER, 235), width=2)
+        sd.line((ox - 12, oy, ox + 12, oy), fill=(*_AMBER, 180), width=1)
+        sd.line((ox, oy - 12, ox, oy + 12), fill=(*_AMBER, 180), width=1)
+        for key, label, color in axes:
+            p = pt(origin.get(key))
+            if p is None:
+                continue
+            px, py = p
+            sd.line((ox, oy, px, py), fill=(*color, 235), width=3)
+            # 箭头尖：沿轴向的两个小翼
+            dx, dy = px - ox, py - oy
+            length = max(1e-3, (dx * dx + dy * dy) ** 0.5)
+            ux, uy = dx / length, dy / length
+            for wing in (1, -1):
+                wx = ux * 10 - wing * uy * 5
+                wy = uy * 10 + wing * ux * 5
+                sd.line((px, py, px - wx, py - wy), fill=(*color, 235), width=3)
+            lf = self.font(11, True)
+            tx, ty = px + ux * 8, py + uy * 8
+            tw, th = self._text_wh(sd, label, lf)
+            tx = max(4, min(w - tw - 6, tx - (tw if ux < 0 else 0)))
+            ty = max(40, min(h - 40, ty - th / 2))
+            sd.rounded_rectangle((tx - 3, ty - 1, tx + tw + 3, ty + th + 3), radius=4,
+                                 fill=(7, 12, 18, 190))
+            texts.append(((tx, ty), label, lf, color, "la"))
+
+        lf = self.font(11)
+        lbl = str(origin.get("label") or "原点")
+        tw, th = self._text_wh(sd, lbl, lf)
+        lx = max(4, min(w - tw - 12, ox - tw / 2))
+        ly = max(40, oy + 12)
+        if ly + th + 8 > h - 44:
+            ly = max(40, oy - th - 16)
+        sd.rounded_rectangle((lx - 4, ly - 2, lx + tw + 4, ly + th + 4), radius=5,
+                             fill=(7, 12, 18, 205), outline=(*_AMBER, 190), width=1)
+        texts.append(((lx, ly), lbl, lf, _AMBER, "la"))
+
     # ------------------------------------------------------------ 检测框
     def _draw_detections(self, sd: ImageDraw.ImageDraw, texts: list,
                          detections: list[dict], sx: float, sy: float,
@@ -257,7 +316,19 @@ class OverlayRenderer:
             name = self._fit(det.get("name", "?"), 18)
             conf = float(det.get("conf", 0.0))
             line1 = f"{name}  {conf * 100:.0f}%"
-            line2 = "x=%.1f y=%.1f cm" % (float(det.get("x", 0)), float(det.get("y", 0)))
+            valid = det.get("valid")
+            x, y, z = det.get("x"), det.get("y"), det.get("z")
+            if valid is False or x is None or y is None:
+                line2 = "无有效坐标 · " + str(det.get("reason") or "no_depth")
+            else:
+                try:
+                    line2 = "坐标 (%.1f, %.1f, %.1f) cm" % (float(x), float(y), float(z))
+                except (TypeError, ValueError):
+                    line2 = "无有效坐标"
+                if det.get("stable") is True:
+                    line2 += " · 稳定"
+                elif det.get("stable") is False:
+                    line2 += " · 采样中"
             tw1, th1 = self._text_wh(sd, line1, f_name)
             tw2, th2 = self._text_wh(sd, line2, f_meta)
             bw = max(tw1, tw2) + 14

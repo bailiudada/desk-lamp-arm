@@ -41,7 +41,6 @@ import time
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -53,25 +52,13 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .draw import OverlayRenderer
+from ..aim import plan_pose
+from ..brain.brain import ACTION_LIST, ARM_ACTIONS, brain_status
+from ..link.device_link import DeviceLink
+from ..world import desk_height_cm
 from .hub import PANEL_VERSION, PanelHub
 from .state import StatusCache
-from .video import FrameEncoder
-
-# 与固件 ActionLibrary.cpp / host runtime._apply_preset 保持同一张表
-ACTION_LIST = [
-    {"name": "home", "label": "回零点", "group": "姿态"},
-    {"name": "nod", "label": "点头", "group": "互动"},
-    {"name": "shake", "label": "摇头", "group": "互动"},
-    {"name": "look_l", "label": "向左看", "group": "互动"},
-    {"name": "look_r", "label": "向右看", "group": "互动"},
-    {"name": "look_c", "label": "回正前方", "group": "互动"},
-    {"name": "greet", "label": "打招呼", "group": "互动"},
-    {"name": "alert", "label": "驼背提醒", "group": "场景"},
-    {"name": "sigh", "label": "低头叹气", "group": "场景"},
-    {"name": "sleep", "label": "收臂休眠", "group": "场景"},
-    {"name": "breathe", "label": "呼吸待机", "group": "场景"},
-    {"name": "near", "label": "照桌面", "group": "场景"},
-]
+from .video import FrameEncoder, VisionStateOverlay
 
 PRESET_LIST = [
     {"name": "night", "label": "夜灯", "brightness": 15, "cct": 20},
@@ -96,7 +83,6 @@ COMMAND_WHITELIST = {
     "mode", "stop", "sync", "home", "get", "diag", "event", "cfg",
 }
 
-_ACTION_NAMES = {a["name"] for a in ACTION_LIST}
 _MODE_NAMES = {m["name"] for m in MODES}
 _LINE_RE = re.compile(r"^[^\r\n]{1,200}$")
 
@@ -134,6 +120,10 @@ class JointIn(BaseModel):
 class RollIn(BaseModel):
     deg: float = Field(ge=-90, le=90)
     ms: int = Field(default=300, ge=50, le=5000)
+
+
+class SwitchIn(BaseModel):
+    enabled: bool = Field(strict=True)
 
 
 class NameIn(BaseModel):
@@ -218,18 +208,53 @@ class PanelRuntime:
             jpeg_quality=int(pc.get("jpeg_quality", 70)),
             show_hud=bool(pc.get("hud", True)),
         )
+        # 面板视频/叠加的视觉来源：视觉进程直接写文件（runs/state.json + runs/frame.jpg），
+        # hub 的 /api/overlay 仍兼容（演示脚本或旧流程），没有 POST 时用 state 文件兜底。
+        vision_state = getattr(rt, "vision_state", None)
+        origin_path = None
+        try:
+            host_dir = getattr(rt, "host_dir", None)
+            if host_dir is None:
+                cfg_path = self.cfg.get("_path") or "config/settings.yaml"
+                host_dir = Path(cfg_path).resolve().parent.parent
+            origin_path = Path(host_dir) / "calib" / "latest_T.json"
+        except Exception:
+            origin_path = None
+        self.vision_overlay = (VisionStateOverlay(vision_state, max_age=3.5,
+                                                   origin_path=origin_path)
+                               if vision_state else None)
         self.encoder = FrameEncoder(
             getattr(rt, "video", None), self.hub, self.cache, self.renderer,
             fps=float(pc.get("fps", 10)), max_width=int(pc.get("max_width", 960)),
             jpeg_quality=int(pc.get("jpeg_quality", 70)), rt=rt,
+            overlay_source=self.vision_overlay,
         )
 
+        from .show import ShowService
+        self.show = ShowService(self)
         self.app = self._build_app()
+        self.show.mount(self.app)
+        from tools.arm_viewer.server import create_app as create_viewer
+        viewer = create_viewer(self, allow_motion=isinstance(self.link, DeviceLink))
+        self.viewer_player = viewer.state.preset_player
+        self.app.mount("/viewer", viewer)
         self.app.state.panel = self
         self.url = ""
 
     # ------------------------------------------------------------ 生命周期
     def start(self) -> None:
+        directory = self.panel_cfg.get("log_dir")
+        if directory:
+            root = Path(getattr(self.rt, "host_dir", None) or Path(__file__).resolve().parents[2])
+            self.hub.start_log(root / directory)
+            if self.hub.archive:
+                print(f"[panel] 自动保存日志到 {self.hub.archive.path}", flush=True)
+        voice = getattr(self.rt, "voice", None)
+        if voice is not None:
+            self.hub.log("VOICE", f"麦克风 {getattr(voice, 'microphone', None) or '系统默认'}")
+            voice.on_error = lambda msg: self.hub.log("VOICE", msg, level="error")
+        elif getattr(self.rt, "voice_start_error", ""):
+            self.hub.log("VOICE", self.rt.voice_start_error, level="error")
         self.cache.start()
         self.encoder.start()
 
@@ -238,6 +263,9 @@ class PanelRuntime:
             self._server.should_exit = True
         if self._thread is not None:
             self._thread.join(timeout=3.0)
+        self.show.stop()
+        if self.viewer_player.playing:
+            self.viewer_player.stop()
         self.encoder.stop()
         self.cache.stop()
         if self.link is not None and hasattr(self.link, "unsubscribe"):
@@ -250,6 +278,8 @@ class PanelRuntime:
                 self.rt.unsubscribe_turn(self._on_turn)
             except Exception:
                 pass
+
+        self.hub.stop_log()
 
     # ------------------------------------------------------------ 状态汇总
     def state(self, compact: bool = False) -> dict:
@@ -264,18 +294,25 @@ class PanelRuntime:
             if isinstance(status, dict):
                 snap = {**snap, "status": dict(status)}
         world = _safe_world(self.rt)
+        archive = self.hub.archive
         return {
             "ok": True,
             "ts": round(time.time(), 3),
             "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "panel": {**self.hub.stats(), "host": self.host, "port": self.port},
+            "panel": {**self.hub.stats(), "host": self.host, "port": self.port,
+                      "log_file": archive.path.name if archive else "",
+                      "log_error": archive.error if archive else self.hub.log_error},
             "device": snap,
             "world": world,
+            "tracking": self.rt.tracking.snapshot() if hasattr(self.rt, "tracking") else {"active": False},
             "world_line": self._world_line(),
             "brain": self._brain_state(),
             "voice": self._voice_state(),
+            "perception": getattr(getattr(self.rt,"senses",None),"state",{}),
+            "reminder_paused": time.time()<getattr(getattr(self.rt,"senses",None),"paused_until",0),
+            "reminders": getattr(getattr(self.rt,"senses",None),"enabled",False),
             "video": self.encoder.meta(),
-            "overlay": self.hub.overlay_summary(),
+            "overlay": self._overlay_summary(),
             "camera": self._camera_state(),
             "actions": ACTION_LIST,
             "presets": PRESET_LIST,
@@ -291,14 +328,30 @@ class PanelRuntime:
             return ""
 
     def _brain_state(self) -> dict:
-        brain = getattr(self.rt, "brain", None)
-        primary = getattr(brain, "primary", None)
-        mode = "cloud" if primary is not None else "local"
+        return brain_status(getattr(self.rt, "brain", None))
+
+    def _overlay_summary(self) -> dict:
+        """叠加层摘要：优先 hub（POST /api/overlay），否则读视觉进程的 state 文件。"""
+        summary = self.hub.overlay_summary()
+        if self.vision_overlay is None:
+            return summary
+        if summary.get("detections") and not summary.get("stale"):
+            return summary
+        data = self.vision_overlay.get()
+        if data is None:
+            return summary
+        dets = list(data.get("detections") or [])
+        pose = data.get("pose") or {}
         return {
-            "mode": mode,
-            "model": getattr(primary, "model", "") if primary is not None else "StubBrain",
-            "degraded": bool(getattr(brain, "degraded", False)),
-            "last_error": str(getattr(brain, "last_error", "") or "")[:400],
+            "detections": dets,
+            "count": len(dets),
+            "pose": bool(pose),
+            "angle": pose.get("angle") if pose else None,
+            "age_s": data.get("age_s"),
+            "stale": False,
+            "seq": summary.get("seq", 0),
+            "source": data.get("source", "vision"),
+            "origin": data.get("origin"),
         }
 
     def _voice_state(self) -> dict:
@@ -307,6 +360,7 @@ class PanelRuntime:
         return {
             "enabled": voice is not None,
             "running": bool(thread and thread.is_alive()),
+            "mode": "always" if thread and thread.is_alive() else "push",
             "phase": str(getattr(voice, "phase", "") or ""),
             "last_text": str(getattr(voice, "last_text", "") or ""),
             "last_reply": str(getattr(voice, "last_reply", "") or ""),
@@ -319,11 +373,12 @@ class PanelRuntime:
     def _camera_state(self) -> dict:
         cam = self.cfg.get("camera") or {}
         video = getattr(self.rt, "video", None)
+        src_mode = str(cam.get("source") or "").lower()
         return {
             "url": _mask_url(getattr(video, "meta", {}).get("url", "")
                              if video is not None else cam.get("stream_vision", "")),
-            "transport": cam.get("transport", "tcp"),
-            "configured": bool(cam.get("stream_vision")),
+            "transport": cam.get("transport", "tcp") if src_mode == "rtsp" else "vision_file",
+            "configured": bool(src_mode != "rtsp" or cam.get("stream_vision")),
         }
 
     # ------------------------------------------------------------ 动作落地
@@ -354,6 +409,18 @@ class PanelRuntime:
                          data={"lines": rows[-10:]})
         return {"ok": ok, "lines": rows, "label": label}
 
+    def _queued_motion(self, label, fn, *args):
+        link = self._require_link()
+        if not isinstance(link, DeviceLink):
+            return self._call(label, fn, *args)
+        try:
+            with link.motion_sequence():
+                link.wait_idle(interrupt_breathe=True)
+                return self._call(label, fn, *args)
+        except (RuntimeError, TimeoutError) as exc:
+            self.hub.log("CMD", f"{label} 未执行：{exc}", level="warn")
+            raise HTTPException(409, str(exc)) from exc
+
     def do_command(self, line: str) -> dict:
         line = (line or "").strip()
         if not _LINE_RE.match(line):
@@ -363,6 +430,8 @@ class PanelRuntime:
             raise HTTPException(
                 400, f"不允许的命令 {op!r}；可用：{', '.join(sorted(COMMAND_WHITELIST))}")
         self._require_link()
+        if op == "stop" and hasattr(self.rt, "tracking"):
+            self.rt.tracking.stop()
         self.hub.log("CMD", f"→ {line}", level="info")
         link = self.link
         try:
@@ -385,7 +454,7 @@ class PanelRuntime:
         if not isinstance(turn, dict):
             return
         via = str(turn.get("source") or "panel")
-        source = "VOICE" if via == "voice" else "PANEL"
+        source = {"voice":"VOICE","reminder":"提醒"}.get(via,"PANEL")
         text = str(turn.get("text") or "")
         self.hub.publish("chat", "info", source, f"你说：{text}",
                          data={"via": via, "ts": turn.get("ts")})
@@ -422,7 +491,10 @@ class PanelRuntime:
 
         if not self._turn_subscribed:
             self.hub.log("PANEL", f"你说：{text}", kind="chat")
+        ticket = getattr(self.link, "motion_epoch", None)
         with self._chat_lock:
+            if ticket != getattr(self.link, "motion_epoch", None):
+                raise HTTPException(409, "设备状态已变化，已取消排队中的请求")
             # t0 要在拿到锁之后取：前一轮对话可能刚刚执行完工具，
             # 如果把它的 action 算进本轮，聊天里的工具标签就会张冠李戴。
             t0 = time.monotonic()
@@ -511,15 +583,22 @@ class PanelRuntime:
                 if origin and not self._host_ok(urlsplit(origin).netloc):
                     return PlainTextResponse("请求来源不正确", status_code=403)
             path = request.url.path
-            public = path in ("/", "/favicon.ico") or path.startswith("/static/")
+            if path.startswith("/viewer/") and request.client.host not in ("127.0.0.1","::1","testclient"):
+                return PlainTextResponse("3D 调试仅限本机", status_code=403)
+            public = (path in ("/", "/favicon.ico", "/show", "/viewer/") or
+                      path.startswith(("/static/", "/viewer/vendor/")))
             if not public:
                 token = request.headers.get("x-panel-token") or request.query_params.get("token", "")
                 if not self._authorized(token):
                     return PlainTextResponse("面板令牌无效", status_code=403)
+            scripts = "script-src 'self'"
+            if path == "/viewer/":
+                request.state.nonce = secrets.token_urlsafe(24)
+                scripts += f" 'nonce-{request.state.nonce}'"
             resp = await call_next(request)
             resp.headers["Content-Security-Policy"] = (
                 "default-src 'self'; img-src 'self' data: blob:; "
-                "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                f"style-src 'self' 'unsafe-inline'; {scripts}; "
                 "connect-src 'self'; frame-ancestors 'none'; form-action 'none'")
             resp.headers["X-Content-Type-Options"] = "nosniff"
             return resp
@@ -529,6 +608,8 @@ class PanelRuntime:
         def index() -> HTMLResponse:
             html = (static_dir / "index.html").read_text(encoding="utf-8")
             html = html.replace("__PANEL_TOKEN__", self.token)
+            if self.panel_cfg.get("unified"):
+                html = html.replace('id="quit-all" hidden', 'id="quit-all"')
             return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
         @app.get("/favicon.ico")
@@ -582,10 +663,17 @@ class PanelRuntime:
         # ---------------- 位姿 / 关节 ----------------
         @app.post("/api/pose")
         async def pose(body: PoseIn) -> dict:
-            return await run_in_threadpool(
-                self._call, "位姿 (%.1f, %.1f, %.1f) pitch=%.0f"
-                % (body.x, body.y, body.z, body.pitch),
-                self._require_link().pose, body.x, body.y, body.z, body.pitch, body.ms)
+            requested = (body.x, body.y, body.z, body.pitch)
+            bounds = (self.cfg.get("safety") or {}).get("pose_bounds") or {}
+            try:
+                aim = await run_in_threadpool(plan_pose, *requested, bounds=bounds,
+                                              height=desk_height_cm(self.cfg), illuminate=False)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            result = await run_in_threadpool(
+                self._queued_motion, ("已调整为可达位姿" if requested != aim.pose else "位姿") + " (%.1f, %.1f, %.1f) pitch=%.0f"
+                % aim.pose, self._require_link().pose, *aim.pose, body.ms)
+            return {**result, "adjusted": requested != aim.pose, "pose": aim.pose}
 
         @app.post("/api/joint")
         async def joint(body: JointIn) -> dict:
@@ -604,10 +692,10 @@ class PanelRuntime:
         # ---------------- 动作 / 模式 ----------------
         @app.post("/api/action")
         async def action(body: NameIn) -> dict:
-            if body.name not in _ACTION_NAMES:
+            if body.name not in ARM_ACTIONS:
                 raise HTTPException(400, f"未知动作 {body.name!r}")
             return await run_in_threadpool(
-                self._call, f"动作 {body.name}",
+                self._queued_motion, f"动作 {body.name}",
                 self._require_link().action, body.name)
 
         @app.post("/api/mode")
@@ -627,7 +715,7 @@ class PanelRuntime:
                 link.mode("idle")
                 return link._cmd("home 1500")
 
-            return await run_in_threadpool(self._call, "回零", _home)
+            return await run_in_threadpool(self._queued_motion, "回零", _home)
 
         @app.post("/api/sync")
         async def sync() -> dict:
@@ -635,8 +723,15 @@ class PanelRuntime:
                 self._call, "回读舵机 sync",
                 self._require_link().sync)
 
+        @app.post("/api/tracking/stop")
+        async def stop_tracking() -> dict:
+            self.rt.tracking.stop()
+            return {"ok": True}
+
         @app.post("/api/stop")
         async def stop() -> dict:
+            if hasattr(self.rt, "tracking"):
+                self.rt.tracking.stop()
             return await run_in_threadpool(
                 self._call, "急停 stop",
                 self._require_link().stop)
@@ -652,6 +747,52 @@ class PanelRuntime:
         @app.get("/api/overlay")
         def overlay_state() -> dict:
             return {"overlay": self.hub.overlay_summary()}
+
+        # ---------------- 语音（按需录音：面板点一下录一句） ----------------
+        @app.post("/api/voice/continuous")
+        async def continuous(body: SwitchIn):
+            return await run_in_threadpool(self.rt.set_continuous,body.enabled)
+
+        @app.post("/api/reminders")
+        async def reminders(body: SwitchIn):
+            self.rt.senses.enabled = body.enabled
+            self.rt.senses.paused_until = 0
+            return {"ok":True}
+
+        @app.post("/api/calibrate-posture")
+        async def calibrate():
+            self.rt.senses.calibrate()
+            return {"ok":True}
+
+        @app.get("/api/decision")
+        def decision():
+            return getattr(self.rt.brain,"trace",{})
+
+        @app.get("/api/custom-actions")
+        def custom_actions():
+            from ..brain.agent import library
+            return {k:p["label"] for k,p in library().items()}
+
+        @app.post("/api/custom-actions")
+        async def custom_action(body: NameIn):
+            from ..behavior import run_preset
+            self._require_link()
+            return await run_in_threadpool(run_preset,self.rt,body.name)
+
+        @app.post("/api/voice/listen")
+        async def voice_listen() -> dict:
+            fn = getattr(self.rt, "listen_once", None)
+            if not callable(fn):
+                raise HTTPException(400, "当前运行时没有按需录音能力")
+            res = await run_in_threadpool(fn)
+            return res if isinstance(res, dict) else {"ok": True}
+
+        @app.post("/api/voice/cancel")
+        async def voice_cancel() -> dict:
+            fn = getattr(self.rt, "cancel_listen", None)
+            if callable(fn):
+                await run_in_threadpool(fn)
+            return {"ok": True}
 
         # ---------------- 大脑 ----------------
         @app.post("/api/brain/reset")
@@ -811,4 +952,6 @@ def start_panel(rt, cfg: dict | None = None) -> PanelRuntime:
     print(f"[panel] 调试面板已启动：{panel.url}")
     print(f"[panel] 绑定 {panel.host}:{panel.port} · 画面 {panel.encoder.fps:g} fps · "
           f"socket 共享 rt.video（不另开 RTSP）")
+    if panel.panel_cfg.get("unified") and panel.link is not None:
+        panel.show.auto_start()
     return panel

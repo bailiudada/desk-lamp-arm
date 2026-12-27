@@ -82,7 +82,16 @@ a { color: var(--accent); text-decoration: none; }
 .badge.err { color: #ffc4c4; border-color: rgba(255, 107, 107, .35); background: rgba(255, 107, 107, .08); }
 .badge.err .dot { background: var(--err); box-shadow: 0 0 8px var(--err); }
 .badge.err .dot { animation: pulse 1.6s infinite; }
-.top-actions { display: flex; align-items: center; gap: 10px; }
+.top-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.top-actions a { color: var(--accent); text-decoration: none; white-space: nowrap; }
+.top-actions a:hover { text-decoration: underline; }
+#quit-all { white-space: nowrap; color: #ffa49e; }
+#quit-all[hidden] { display: none; }
+@media (max-width: 1180px) {
+  .topbar { flex: 0 0 auto; flex-wrap: wrap; gap: 10px; padding-block: 10px; }
+  .badges { order: 3; flex-basis: 100%; }
+  .top-actions { margin-left: auto; }
+}
 .clock { font: 12px var(--mono); color: var(--muted); min-width: 74px; text-align: right; }
 
 /* ---------------- 布局 ---------------- */
@@ -303,3 +312,13 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(2px); }
   .chat-hint { display: none; }
   .log-toolbar { grid-template-columns: 1fr 1fr; }
 }
+
+/* 按需录音按钮：录音中变红闪烁，提示正在采集 */
+#btn-mic.recording { background:#b91c1c; color:#fff; border-color:#ef4444; animation: mic-pulse 1s ease-in-out infinite; }
+@keyframes mic-pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(239,68,68,.55); } 50% { box-shadow: 0 0 0 6px rgba(239,68,68,0); } }
+
+#always[aria-pressed="true"] {background:#803124;border-color:#ff957e;color:#fff}
+#senses {font-size:13px;margin:8px 0 12px;font-variant-numeric:tabular-nums}
+#custom-actions {font-size:12px;overflow-wrap:anywhere}
+#decision {font-size:12px;line-height:1.55}
+@media(max-width:720px){.chatbar{flex-wrap:wrap;height:auto;flex-basis:auto}.chatbar input{flex-basis:55%}.chatbar button{padding:7px 10px}}

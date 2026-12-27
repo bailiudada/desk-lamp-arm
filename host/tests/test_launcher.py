@@ -2,9 +2,35 @@
 from __future__ import annotations
 
 import unittest
+import json
+import tempfile
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 from lamp_host import launcher
-from lamp_host.launcher import Device, build_runtime_cmd, build_viewer_cmd, build_vision_cmd, build_voice_cmd, classify_reply
+from lamp_host.launcher import Device, build_runtime_cmd, build_vision_cmd, classify_reply
+
+
+class TestProfiles(unittest.TestCase):
+    def test_hotspot_overrides_host_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder) / "settings.yaml"
+            hotspot = Path(folder) / "settings.hotspot.yaml"
+            base.write_text("device: {host: local, port: 8266}\nvoice: {mic: 4}\n", encoding="utf8")
+            hotspot.write_text("device: {host: demo}\n", encoding="utf8")
+            with patch.dict("os.environ", {"LAMP_CFG": str(hotspot)}):
+                cfg = launcher.settings.load()
+                self.assertEqual(cfg["device"], {"host": "demo", "port": 8266})
+                self.assertEqual(cfg["voice"], {"mic": 4})
+                self.assertEqual(cfg["_path"], str(hotspot))
+                self.assertEqual(launcher.settings.load(base)["device"]["host"], "local")
+
+    def test_independent_config_does_not_inherit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "isolated.yaml"
+            path.write_text("panel: {port: 18180}", encoding="utf8")
+            cfg = launcher.settings.load(path)
+            self.assertEqual(set(cfg), {"panel", "_path"})
 
 
 class TestClassifyReply(unittest.TestCase):
@@ -22,6 +48,14 @@ class TestClassifyReply(unittest.TestCase):
 
 
 class TestCommandBuilders(unittest.TestCase):
+    def test_one_launcher(self):
+        parser = launcher.build_parser()
+        for mode in ("menu", "full", "debug", "simulate", "check"):
+            self.assertEqual(parser.parse_args([mode]).mode, mode)
+        self.assertNotIn("旧版", launcher.MENU)
+        self.assertNotIn("voice", parser.format_usage())
+        self.assertNotIn("viewer", parser.format_usage())
+
     def test_runtime_wifi_uses_reconnecting_tcp_flag(self):
         cmd = build_runtime_cmd("py", device=Device("wifi", "192.168.1.23:8266"))
         self.assertEqual(cmd[:4], ["py", "-X", "utf8", "-m"])
@@ -41,32 +75,132 @@ class TestCommandBuilders(unittest.TestCase):
         self.assertIn("--offline", cmd)
         self.assertNotIn("--serial", cmd)
 
-    def test_voice_serial_passes_arm_port(self):
-        cmd = build_voice_cmd("py", device=Device("serial", "COM10"), count=5, enable_motion=True)
-        self.assertEqual(cmd[cmd.index("--arm-port") + 1], "COM10")
-        self.assertEqual(cmd[cmd.index("--count") + 1], "5")
-        self.assertIn("--enable-motion", cmd)
-
-    def test_voice_wifi_leaves_arm_port_to_settings(self):
-        cmd = build_voice_cmd("py", device=Device("wifi", "192.168.1.23:8266"))
-        self.assertNotIn("--arm-port", cmd)
-        self.assertNotIn("--wifi", cmd)
-
-    def test_voice_say_single_turn(self):
-        cmd = build_voice_cmd("py", device=Device("serial", "COM10"), offline=True, say="把灯开到百分之三十")
-        self.assertEqual(cmd[cmd.index("--say") + 1], "把灯开到百分之三十")
-        self.assertNotIn("--count", cmd)
-        self.assertIn("--offline", cmd)
 
     def test_vision_command_writes_state_headless(self):
         cmd = build_vision_cmd("py", camera="astra", state="runs/state.json")
         self.assertIn("--no-window", cmd)
         self.assertEqual(cmd[cmd.index("--state") + 1], "runs/state.json")
 
-    def test_viewer_command_serial_only(self):
-        cmd = build_viewer_cmd("py", port="COM10", allow_motion=True)
-        self.assertEqual(cmd[cmd.index("--port") + 1], "COM10")
-        self.assertIn("--allow-motion", cmd)
+
+class TestFreshStartup(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.latest = Path(folder.name) / "latest_T.json"
+        self.latest.write_text("old")
+        self.cfg = {"_path": "config/settings.hotspot.yaml",
+                    "vision": {"depth": {"calib": str(self.latest)}}}
+        self.sessions = []
+        self.processes = []
+        self.peak = 8
+        self.cancel = False
+        self.fail_depth = False
+        for name, value in [
+            ("settings.load", Mock(return_value=self.cfg)),
+            ("_port_open", Mock(return_value=False)),
+            ("_wait_port", Mock(return_value=True)),
+            ("subprocess.call", self.calibrate),
+            ("subprocess.Popen", self.spawn),
+            ("time.sleep", Mock(side_effect=KeyboardInterrupt)),
+        ]:
+            p = patch("lamp_host.launcher." + name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def calibrate(self, cmd, cwd, env):
+        self.assertIn("--auto-continue", cmd)
+        self.assertIn("tools.calib_marker", cmd)
+        self.assertEqual(cmd[cmd.index("--marker-id")+1], "0")
+        self.assertEqual(cmd[cmd.index("--marker-cm")+1], "5.2")
+        self.assertEqual(cmd[cmd.index("--phone-height-cm")+1], "0.8")
+        output = Path(cmd[cmd.index("--out") + 1])
+        self.assertFalse(output.exists())
+        self.sessions.append(output)
+        if not self.cancel:
+            output.write_text(json.dumps({
+                "T": [[.1,0,0,0],[0,.1,0,0],[0,0,.1,0],[0,0,0,1]],
+                "residual_mm": {"mean": 5, "max": self.peak},
+            }))
+        return 0
+
+    def spawn(self, cmd, cwd, env):
+        proc = Mock()
+        proc.poll.return_value = None
+        if launcher.VISION_MODULE in cmd:
+            self.assertIn("--depth", cmd)
+            self.assertEqual(Path(cmd[cmd.index("--calib") + 1]), self.sessions[-1])
+            if self.fail_depth:
+                proc.poll.return_value = 2
+            else:
+                Path(cmd[cmd.index("--ready-file") + 1]).touch()
+        else:
+            self.assertIn(launcher.RUNTIME_MODULE, cmd)
+            self.assertIn("--real-brain", cmd)
+            self.assertNotIn("--no-voice", cmd)
+            self.assertNotEqual(self.latest.read_text(), "old")
+        self.processes.append(cmd[4])
+        return proc
+
+    def test_fresh_every_time(self):
+        for _ in range(2):
+            self.assertEqual(launcher.run_full(wifi=True, no_browser=True), 0)
+        self.assertNotEqual(*self.sessions)
+        self.assertEqual(self.processes, [launcher.VISION_MODULE, launcher.RUNTIME_MODULE] * 2)
+
+    def test_cancel_does_not_reuse(self):
+        self.cancel = True
+        with self.assertRaises(launcher.LaunchError):
+            launcher.run_full(wifi=True, no_browser=True)
+        self.assertFalse(self.processes)
+        self.assertEqual(self.latest.read_text(), "old")
+
+    def test_phone_marker_auto_continue(self):
+        import cv2
+        import numpy as np
+        from types import SimpleNamespace
+        from tools import calib_marker
+        from lamp_host.vision.depth import Intrinsics
+        marker = launcher.HOST_DIR / "tools" / "calib_marker_4x4_50_id0.png"
+        frame = cv2.imdecode(np.fromfile(marker, dtype=np.uint8), cv2.IMREAD_COLOR)
+        detector = cv2.aruco.ArucoDetector(cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50))
+        corners, mid = calib_marker._detect_marker(cv2, cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), detector, 0)
+        self.assertEqual(mid, 0)
+        f = float(np.linalg.norm(corners[1] - corners[0])) * 1000 / 52
+        intr = dict(fx=f, fy=f, cx=540, cy=960)
+        self.latest.write_text(json.dumps({"color_intrinsics": intr, "T": "stale"}))
+        depth = SimpleNamespace(intr=Intrinsics(550,550,320,240),
+                                depth_mm=np.full((480,640),1008,dtype=np.uint16))
+        output = self.latest.with_name("new.json")
+        args = ["calib_marker", "--marker-cm", "5.2", "--auto-continue", "--out", str(output)]
+        with (patch("sys.argv", args), patch("lamp_host.video.source.UvcSource") as camera,
+              patch("lamp_host.vision.depth.OpenNIDepthSource") as sensor,
+              patch.object(cv2, "imshow") as show, patch.object(cv2, "waitKey", side_effect=[32]),
+              patch.object(cv2, "getWindowProperty", return_value=1),
+              patch.object(cv2, "destroyAllWindows"), patch.object(calib_marker, "_write_png")):
+            camera.return_value.read.return_value = SimpleNamespace(image=frame)
+            sensor.return_value.read.return_value = (None, depth)
+            self.assertEqual(calib_marker.main(), 0)
+            show.assert_called_once()
+            camera.return_value.close.assert_called_once()
+            sensor.return_value.close.assert_called_once()
+        result = json.loads(output.read_text(encoding="utf8"))
+        self.assertEqual(result["color_intrinsics"], intr)
+        self.assertEqual(result["marker"]["id"], 0)
+        self.assertEqual(len(result["T"]), 4)
+
+    def test_invalid_fit(self):
+        self.peak = 16
+        with self.assertRaises(launcher.LaunchError):
+            launcher.run_full(wifi=True, no_browser=True)
+        self.assertFalse(self.processes)
+        self.assertEqual(self.latest.read_text(), "old")
+
+    def test_depth_failure(self):
+        self.fail_depth = True
+        with self.assertRaises(launcher.LaunchError):
+            launcher.run_full(wifi=True, no_browser=True)
+        self.assertEqual(self.processes, [launcher.VISION_MODULE])
+        self.assertEqual(self.latest.read_text(), "old")
 
 
 if __name__ == "__main__":

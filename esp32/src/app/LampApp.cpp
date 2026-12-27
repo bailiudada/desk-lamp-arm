@@ -130,10 +130,7 @@ void LampApp::update(uint32_t now) {
 
     light_.update(now);
 
-    // 只有待机且手臂不动时才呼吸，否则跟着动作一起亮暗会显得像接触不良
-    const bool idle_now = rules_.mode() == Mode::Idle && !arm_.busy() && !actions_.busy();
-    light_.setBreathing(idle_now);
-
+    // 手臂空闲时保持当前光照，呼吸灯只由显式 lightmode breath 指令开启。
     actions_.update(now);
 
     reportActionTransition();

@@ -35,6 +35,7 @@
     failCount: 0,
     activeTab: 'control',
     streamAt: 0,
+    listening: false,
   };
 
   // ------------------------------------------------------------ 基础
@@ -101,8 +102,22 @@
 
   // ------------------------------------------------------------ 状态渲染
   function applyState(s) {
+    const archive=s?.panel;
+    $('log-archive').textContent=archive?.log_error?'自动保存失败，请检查日志目录':
+      archive?.log_file?'自动保存中 · '+archive.log_file:'未开启自动保存';
     if (!s) return;
     app.state = s;
+    const active = !!s.voice?.running;
+    $('always').textContent = active ? '● 持续聆听中 · 关闭' : '开启持续聆听';
+    $('always').classList.toggle('on',active);
+    $('always').setAttribute('aria-pressed',String(active));
+    $('always').disabled = !s.voice?.enabled || app.listening;
+    if(!app.listening) $('btn-mic').disabled = active || !s.voice?.enabled;
+    const h = s.perception || {};
+    $('reminders').textContent=s.reminder_paused?'恢复主动提醒':s.reminders?'关闭主动提醒':'开启主动提醒';
+    $('senses').textContent=[({present:'检测到人',absent:'未检测到人',unknown:'视觉未接入'}[h.presence]||'等待视觉')
+      +(h.calibrating?' · 坐姿标定中':h.calibrated?.length?' · 已标定':' · 默认基准'),
+      ...Object.values(h.behaviors||{}).map(v=>v.label+'   '+(v.active==null?'无法判断':v.active?v.seconds+' / '+v.threshold+' 秒':'未触发'))].join('\n');
     app.failCount = 0;
     renderBadges(s);
     renderReadouts(s);
@@ -113,6 +128,14 @@
   }
 
   function renderBadges(s) {
+    const follow = s.tracking || {};
+    $('tracking-box').hidden = !follow.active;
+    if (follow.active) {
+      const focus = follow.auto_focus ? '自动聚光 ' + (follow.focus ?? '待确认') : '手动聚光';
+      const [dx,dy] = follow.offset_cm || [0,0];
+      const shift = dx||dy ? '偏移 '+(dx<0?'后':'前')+Math.abs(dx)+' / '+(dy<0?'右':'左')+Math.abs(dy)+' cm' : '';
+      $('tracking-status').textContent = [follow.name, follow.state, focus,shift].filter(Boolean).join(' · ');
+    }
     const d = s.device || {};
     const v = s.video || {};
     const b = s.brain || {};
@@ -126,14 +149,24 @@
       v.online ? `画面 ${v.width || '?'}×${v.height || '?'}` : '摄像头离线');
     if (b.mode === 'cloud') {
       setBadge('badge-brain', b.degraded ? 'warn' : 'ok',
-        b.degraded ? '云端降级' : `云端 ${b.model || ''}`.trim());
+        b.degraded ? '云端异常' : `云端 ${b.model || ''}`.trim());
     } else {
-      setBadge('badge-brain', 'warn', '本地规则');
+      setBadge('badge-brain', 'warn', '手动调试');
     }
-    if (!voice.enabled) setBadge('badge-voice', '', '语音关闭');
+    if (app.listening) {
+      const btn = $('btn-mic');
+      const label = { connecting: '正在连接…', listening: '请说话 · 自动提交', thinking: '正在处理…', speaking: '正在播报…' }[voice.phase];
+      if (label) {
+        btn.disabled = ['thinking', 'speaking'].includes(voice.phase);
+        btn.classList.toggle('recording', voice.phase === 'listening');
+        btn.textContent = btn.disabled ? label : label + '（点此取消）';
+        setBadge('badge-voice', 'warn', label);
+      }
+    } else if (!voice.enabled) setBadge('badge-voice', '', '语音关闭');
+    else if (voice.phase === 'listening') setBadge('badge-voice', 'warn', '录音中…');
     else if (voice.running) setBadge('badge-voice', voice.phase === 'speaking' ? 'warn' : 'ok',
       voicePhase || '语音就绪');
-    else setBadge('badge-voice', 'warn', '语音未启动');
+    else setBadge('badge-voice', 'ok', voice.mode === 'push' ? '语音就绪（点按钮录音）' : (voicePhase || '语音就绪'));
     if (!app.wsOk) setBadge('badge-ws', 'warn', '轮询模式');
   }
 
@@ -298,12 +331,22 @@
       ['最近事件', w.last_event],
     ]) + `<pre class="raw" style="margin-top:8px">${esc(s.world_line || '—')}</pre>`;
 
-    const objects = (w.objects && w.objects.length) ? w.objects : (ov.detections || []);
+    const objects = w.objects || [];
+    const labels = {new: '待确认', stable: '稳定', moving: '移动中',
+      missing: '暂时丢失', occluded: '可能遮挡', depth_lost: '深度缺失'};
     $('st-objects').innerHTML = objects.length
-      ? `<table class="mini"><thead><tr><th>物品</th><th>X</th><th>Y</th><th>Z</th><th>conf</th></tr></thead><tbody>` +
-        objects.slice(0, 12).map((o) => `<tr><td>${esc(o.name || '?')}</td><td>${num(o.x)}</td><td>${num(o.y)}</td><td>${num(o.z)}</td><td>${num(o.conf, 2)}</td></tr>`).join('') +
-        '</tbody></table>'
-      : '<div class="hint">当前没有目标。S02 接入后这里显示桌面物体；没有模型时为空是正常的。</div>';
+      ? `<div style="overflow:auto"><table class="mini"><thead><tr><th>物品 / ID</th><th>XYZ (cm)</th><th>状态</th><th>最后可见</th></tr></thead><tbody>` +
+        objects.map(o => {
+          const id = String(o.id || '').split('-').pop();
+          const pos = o.x == null ? '—' : [o.x, o.y, o.z].map(v => num(v)).join(', ');
+          const age = o.age_s == null ? '—' : num(o.age_s) + ' s';
+          const state = labels[o.status] || (o.approx ? '未标定' : '实时');
+          const cached = o.valid && ['missing', 'occluded', 'depth_lost'].includes(o.status);
+          const detail = cached ? ' · 记忆 ' + num(o.coord_age_s) + ' s' : '';
+          return `<tr><td title="${esc(o.id || '')}">${esc(o.name)} #${esc(id)}</td><td>${esc(pos)}</td>` +
+            `<td class="${o.status === 'stable' ? 'ok-text' : 'warn-text'}">${esc(state + detail)}</td><td>${age}</td></tr>`;
+        }).join('') + '</tbody></table></div>'
+      : '<div class="hint">暂无桌面物品。短暂丢失时保留可信坐标，过期后自动移除。</div>';
 
     $('st-vision').innerHTML = kvRows([
       ['目标数', ov.count],
@@ -314,15 +357,20 @@
       ['来源', ov.source || '—'],
     ]);
     $('st-overlay').innerHTML = (ov.detections && ov.detections.length)
-      ? `<table class="mini"><thead><tr><th>物品</th><th>框</th><th>坐标</th><th>conf</th></tr></thead><tbody>` +
-        ov.detections.slice(0, 12).map((o) => `<tr><td>${esc(o.name)}</td><td>${esc((o.box || []).join(','))}</td><td>${num(o.x)}, ${num(o.y)}</td><td>${num(o.conf, 2)}</td></tr>`).join('') +
+      ? `<table class="mini"><thead><tr><th>物品</th><th>桌面坐标 (x, y, z) cm</th><th>状态</th><th>conf</th></tr></thead><tbody>` +
+        ov.detections.slice(0, 12).map((o) => {
+          const noPos = o.valid === false || o.x == null;
+          const pos = noPos ? (o.reason || 'no_depth') : `${num(o.x)}, ${num(o.y)}, ${num(o.z)}`;
+          const state = noPos ? '无坐标' : (o.stable === true ? '稳定' : (o.stable === false ? '采样中' : '有效'));
+          return `<tr><td>${esc(o.name)}</td><td>${esc(pos)}</td><td>${esc(state)}</td><td>${num(o.conf, 2)}</td></tr>`;
+        }).join('') +
         '</tbody></table>'
-      : '<div class="hint">等待 S02 或演示脚本 POST /api/overlay；画面上的框和骨架就是这份数据。</div>';
+      : '<div class="hint">当前没有目标；视觉进程每帧把检测结果写入 runs/state.json，画面叠加会显示物品坐标与桌面原点。</div>';
 
     $('st-brain').innerHTML = kvRows([
-      ['模式', b.mode === 'cloud' ? '云端' : '本地规则（StubBrain）'],
+      ['模式', b.mode === 'cloud' ? '云端' : '手动调试'],
       ['模型', b.model || '—'],
-      ['已降级', b.degraded ? '是' : '否', b.degraded ? 'warn-text' : ''],
+      ['云端异常', b.degraded ? '是' : '否', b.degraded ? 'warn-text' : ''],
       ['最近错误', b.last_error || '无', b.last_error ? 'err-text' : ''],
       ['语音', voice.enabled ? (voice.running ? (voice.phase || '运行中') : '已配置未运行') : '未配置'],
       ['语音最近听到', voice.last_text || '—'],
@@ -338,7 +386,7 @@
       ['源帧率', `${num(v.source_fps, 1)} fps`],
       ['帧字节', v.bytes ? `${Math.round(v.bytes / 1024)} KB` : '—'],
       ['帧年龄', v.age_s != null ? `${num(v.age_s, 2)} s` : '—'],
-      ['RTSP', v.url || '—'],
+      ['视频源', v.url || '—'],
     ]);
 
     $('st-system').innerHTML = kvRows([
@@ -357,12 +405,19 @@
   function renderChatStatus(s) {
     const b = s.brain || {};
     const el = $('chat-status');
+    const manual = b.mode === 'manual';
+    $('btn-brain-reset').disabled = manual;
+    $('chat-input').disabled = manual;
+    if (manual) {
+      $('btn-send').disabled = true;
+      $('chat-input').placeholder = '手动调试中，请使用控制按钮';
+    }
     if (b.degraded) {
-      el.innerHTML = `<span class="warn-text">云端不可用，已降级到本地规则。</span> ${esc(b.last_error || '')}`;
-    } else if (b.mode === 'local') {
-      el.textContent = '当前用本地规则（没有 API key 或 --real-brain 未开）：能认「亮一点 / 暗一点 / 暖 / 冷 / 点头 / 摇头」。';
+      el.innerHTML = `<span class="warn-text">云端请求失败，本轮未执行。</span> ${esc(b.last_error || '')}`;
+    } else if (b.mode === 'manual') {
+      el.textContent = '手动调试中，请使用控制按钮。选择「全部启动」后可用语音和文字指令。';
     } else {
-      el.textContent = `云端大脑：${b.model || 'qwen-plus'}。失败会自动降级，不会卡住面板。`;
+      el.textContent = `云端大脑：${b.model || 'qwen-plus'}。仅执行通过校验的结构化指令。`;
     }
   }
 
@@ -416,7 +471,8 @@
       const r = await api('/api/pose', { method: 'POST', body: p, timeout: 8000 });
       if (r.ok) {
         app.poseDirty = false;
-        toast(`${label}已下发 (${num(p.x)}, ${num(p.y)}, ${num(p.z)})`, 'ok');
+        const [x, y, z, pitch] = r.pose || [p.x, p.y, p.z, p.pitch];
+        toast(`${label}${r.adjusted ? '已调整为可达位置' : '已下发'} (${num(x)}, ${num(y)}, ${num(z)}) · ${num(pitch)}°`, 'ok');
       } else {
         toast('设备拒绝位姿，检查限位 / 逆解可达性（看日志）', 'warn');
       }
@@ -532,10 +588,42 @@
         text: `${a.ok ? '✓' : '✗'} ${a.name}`, cls: a.ok ? 'ok' : 'err',
       }));
       if (data.elapsed_ms != null) tags.push({ text: `${Math.round(data.elapsed_ms)} ms` });
-      if (data.degraded) tags.push({ text: '云端降级', cls: 'warn' });
+      if (data.degraded) tags.push({ text: '云端异常', cls: 'warn' });
       appendBubble('assistant', t.slice(3), tags);
     }
   }
+  // ------------------------------------------------------------ 语音（按需录音）
+  async function toggleMic() {
+    const btn = $('btn-mic');
+    if (app.listening) {
+      try { await api('/api/voice/cancel', { method: 'POST', body: {}, timeout: 4000 }); }
+      catch (_) { /* 取消失败也会在录音超时后自然结束 */ }
+      toast('已取消录音', 'info', 1600);
+      return;
+    }
+    if (app.chatBusy) { toast('上一句还在处理，请稍等', 'warn', 1800); return; }
+    app.listening = true;
+    btn.textContent = '正在连接…（点此取消）';
+    setBadge('badge-voice', 'warn', '正在连接…');
+    toast('等按钮变红再说话，说完自动提交，无需再点', 'info', 3000);
+    try {
+      const r = await api('/api/voice/listen', { method: 'POST', body: {}, timeout: 75000 });
+      if (r && r.ok && r.error) toast('播报失败：' + r.error, 'warn', 6000);
+      else if (r && r.ok) toast(`听到：${r.text || ''}`, 'ok', 2600);
+      else if (r && r.cancelled) toast('已取消录音', 'info', 1600);
+      else toast((r && r.error) || '没听清，请再试一次', 'warn', 4000);
+      // 识别与回复由 runtime 的 turn 事件推进对话气泡/日志（来源标为「语音」），这里不重复渲染
+    } catch (e) {
+      toast(e.message || '语音请求失败', 'err', 4000);
+    } finally {
+      app.listening = false;
+      btn.disabled = false;
+      btn.classList.remove('recording');
+      btn.textContent = '点一下说话';
+      refreshState();
+    }
+  }
+
   async function sendChat() {
     const input = $('chat-input');
     const text = input.value.trim();
@@ -547,7 +635,7 @@
     app.lastUser = { text, at: Date.now() };
     setTyping(true);
     try {
-      const r = await api('/api/chat', { method: 'POST', body: { text }, timeout: 35000 });
+      const r = await api('/api/chat', { method: 'POST', body: { text }, timeout: 75000 });
       setTyping(false);
       const reply = r.reply || '（没有收到回复，请再试一次）';
       let bubble = null;
@@ -565,7 +653,7 @@
       if (bubble && r.brain && r.brain.degraded) {
         const meta = document.createElement('span');
         meta.className = 'tag warn';
-        meta.textContent = '云端降级';
+        meta.textContent = '云端异常';
         bubble.querySelector('.meta').appendChild(meta);
       }
     } catch (e) {
@@ -803,6 +891,17 @@
     });
 
     // 动作 / 模式
+    $('btn-sajiao').addEventListener('click', async () => {
+      const b = $('btn-sajiao');
+      b.disabled = true;
+      b.textContent = '撒娇中…';
+      try {
+        const r = await api('/api/custom-actions', { method: 'POST', body: { name: 'builtin.sajiao' }, timeout: 75000 });
+        const ok = r.ok;
+        toast(r.detail || '未收到动作结果', ok ? 'ok' : 'warn');
+      } catch (e) { toast(e.message, 'err'); }
+      finally { b.disabled = false; b.textContent = '撒娇'; }
+    });
     $$('[data-action]').forEach((b) => b.addEventListener('click', () => {
       postSimple('/api/action', { name: b.dataset.action }, `动作 ${b.textContent} 已下发`, b);
     }));
@@ -811,6 +910,8 @@
     }));
 
     // 急停 / 回零 / 同步
+    $('btn-unfollow').addEventListener('click', () =>
+      postSimple('/api/tracking/stop', {}, '已停止跟踪', $('btn-unfollow')));
     $('btn-stop').addEventListener('click', async () => {
       const btn = $('btn-stop');
       btn.disabled = true;
@@ -851,6 +952,40 @@
 
     // 对话
     $('btn-send').addEventListener('click', sendChat);
+    async function switchMode(path, enabled) {
+      try {
+        const r=await api(path,{method:'POST',body:{enabled}});
+        if(!r.ok) toast(r.error||'切换失败','warn');
+        refreshState();
+      } catch(e){toast(e.message,'err');}
+    }
+    $('always').onclick=()=>{
+      const on=!app.state?.voice?.running;
+      if(!on || confirm('持续聆听会将麦克风音频发送至云端识别，并可能触发机械臂动作。现在开启？'))
+        switchMode('/api/voice/continuous',on);
+    };
+    $('reminders').onclick=()=>switchMode('/api/reminders',Boolean(app.state?.reminder_paused || !app.state?.reminders));
+    $('posture').onclick=()=>switchMode('/api/calibrate-posture',true);
+    $('inspect').onclick=async()=>{try{$('decision').textContent=JSON.stringify(await api('/api/decision'),null,2);}catch(e){toast(e.message,'err');}};
+    async function reloadActions(){
+      try{
+        const data=await api('/api/custom-actions'), box=$('custom-actions');
+        box.replaceChildren();
+        for(const [name,label] of Object.entries(data)){
+          const b=document.createElement('button'); b.textContent=label;
+          b.onclick=async()=>{b.disabled=true;try{
+            const r=await api('/api/custom-actions',{method:'POST',body:{name},timeout:60000});
+            toast(r.detail,r.ok?'ok':'warn');
+          }catch(e){toast(e.message,'err');}finally{b.disabled=false;}};
+          box.appendChild(b);
+        }
+        if(!box.children.length) box.textContent='暂无非循环预设';
+      }catch(e){toast(e.message,'err');}
+    }
+    $('reload-actions').onclick=reloadActions;
+    reloadActions();
+    setInterval(()=>{if(!document.hidden && !$('custom-actions').querySelector('button:disabled')) reloadActions();},15000);
+    $('btn-mic').addEventListener('click', toggleMic);
     $('chat-input').addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); sendChat(); }
     });
@@ -901,6 +1036,18 @@
     });
     $('btn-log-export').addEventListener('click', exportLogs);
 
+    $('quit-all').onclick=async()=>{
+      if(!confirm('停止机械臂并退出本次启动的全部服务？'))return;
+      $('quit-all').disabled=true;
+      try{
+        await api('/api/show',{method:'POST',body:{quit:true}});
+        const notice=document.createElement('dialog');
+        notice.textContent='正在关闭全部服务，可以关闭此页面。';
+        notice.style.padding='2rem';
+        document.body.append(notice);
+        notice.showModal();
+      }catch(e){$('quit-all').disabled=false;alert(e.message);}
+    };
     // 帮助
     $('btn-help').addEventListener('click', () => $('help').showModal());
     $('help-close').addEventListener('click', () => $('help').close());

@@ -40,7 +40,139 @@ class FakeTransport:
         pass
 
 
+class TestMotionSequence(unittest.TestCase):
+    def setUp(self):
+        from lamp_host.runtime import Runtime
+        self.rt = Runtime({}, with_panel=False, connect_device=False)
+        self.transport = FakeTransport({
+            "ver": ["LampArm", "OK ver"],
+            "mode idle": ["OK mode"],
+            "home 1500": ["home ACCEPTED", "OK home"],
+            "action shake": ["action shake started", "OK action"],
+            "action nod": ["action nod started", "OK action"],
+            "stop": ["stop OK", "OK stop"],
+        })
+        self.link = self.rt.link = DeviceLink(self.transport, cmd_timeout=0.1)
+        self.idle = STATUS_REPLY + ["OK status"]
+        self.transport.script["status"] = self.idle
+
+    def run_steps(self, *actions, epoch=None):
+        from lamp_host.brain.brain import Plan, ToolCall
+        plan = Plan([ToolCall("arm.home") if name == "home"
+                     else ToolCall("arm.action", {"name": name}) for name in actions])
+        self.rt.execute(plan, epoch=epoch)
+        return plan._records
+
+    def test_home_then_playful_waits_for_motion_and_holding(self):
+        moving = [line.replace("arm=IDLE", "arm=MOVING") for line in self.idle]
+        holding = [line.replace("action=-", "action=shake").replace("busy=no", "busy=yes")
+                   for line in self.idle]
+        replies = iter([self.idle, moving, self.idle, holding, self.idle, self.idle])
+        send = self.transport.send_line
+
+        def scripted(line):
+            if line == "status":
+                self.transport.script[line] = next(replies)
+            send(line)
+
+        self.transport.send_line = scripted
+        records = self.run_steps("home", "shake", "nod")
+        self.assertTrue(all(r.ok for r in records), records)
+        self.assertEqual(self.transport.sent, [
+            "status", "ver", "mode idle", "home 1500", "status", "status",
+            "ver", "action shake", "status", "status", "ver", "action nod", "status"])
+
+    def _breathing(self, after_stop):
+        self.transport.script["status"] = [
+            line.replace("arm=IDLE", "arm=MOVING").replace("action=-", "action=breathe")
+                .replace("busy=no", "busy=yes") for line in self.idle]
+        send = self.transport.send_line
+        def scripted(line):
+            send(line)
+            if line == "stop":
+                self.transport.script["status"] = after_stop
+            elif line == "status" and "stop" in self.transport.sent:
+                self.transport.script["status"] = self.idle
+        self.transport.send_line = scripted
+
+    def test_takeover_delayed_abort_and_preset(self):
+        from unittest.mock import patch
+        from lamp_host.behavior import run_preset
+        self._breathing(["EVT fault action breathe ABORTED", *self.idle])
+        # 预设是桌面坐标，经过最近合法俯仰调整后由链路换算为固件坐标。
+        self.link.desk_height_cm = self.rt.desk_h
+        pose = "pose 15.0 0.0 4.0 -44.5 400"
+        self.transport.script[pose] = ["OK pose"]
+        data = {"custom.test": {"steps": [dict(x=15, y=0, z=16, pitch=-30, move_ms=400, hold_ms=0)]}}
+        with patch("lamp_host.behavior.library", return_value=data):
+            result = run_preset(self.rt, "custom.test")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(self.transport.sent[:3], ["status", "stop", "status"])
+        self.assertIn(pose, self.transport.sent)
+        self.assertEqual(self.transport.sent.count("stop"), 1)
+
+    def test_no_takeover_without_request(self):
+        self._breathing(self.idle)
+        with self.link.motion_sequence(), self.assertRaises(RuntimeError):
+            self.link.wait_idle()
+        self.assertNotIn("stop", self.transport.sent)
+
+    def test_takeover_requires_ack_and_idle(self):
+        for stop, status in [(["ERR stop"], self.idle),
+                             (["OK stop"], ["EVT fault action nod ABORTED", *self.idle]),
+                             (["OK stop"], ["ERR status"])]:
+            with self.subTest(stop=stop, status=status):
+                self.setUp()
+                self._breathing(status)
+                self.transport.script["stop"] = stop
+                self.run_steps("shake", "nod")
+                self.assertNotIn("action shake", self.transport.sent)
+
+    def test_external_stop_during_takeover(self):
+        from unittest.mock import patch
+        self._breathing(self.idle)
+        with patch("lamp_host.link.device_link.time.sleep", side_effect=lambda _: self.link.stop()):
+            self.run_steps("shake", "nod")
+        self.assertEqual(self.transport.sent, ["status", "stop", "stop"])
+
+    def test_failure_aborts_remaining_steps(self):
+        self.transport.script["action shake"] = ["action shake FAILED", "  err=BUSY", "ERR action"]
+        records = self.run_steps("shake", "nod")
+        self.assertIn("BUSY", records[-1].detail)
+        self.assertNotIn("完成", records[-1].detail)
+        self.assertNotIn("action nod", self.transport.sent)
+
+    def test_stop_invalidates_queued_work_but_allows_new_commands(self):
+        ticket = self.link.motion_epoch
+        self.link.stop()
+        self.run_steps("home", "shake", "nod", epoch=ticket)
+        self.assertEqual(self.transport.sent, ["stop"])
+        self.run_steps("home")
+        self.assertEqual(self.transport.sent[-1], "home 1500")
+
+    def test_timeout_and_fault_do_not_continue(self):
+        with self.assertRaises(TimeoutError):
+            self.link.wait_idle(timeout=0)
+        self.transport.script["action shake"] = ["EVT fault action shake ABORTED", "OK action"]
+        records = self.run_steps("shake", "nod")
+        self.assertIn("中断", records[-1].detail)
+        self.assertNotIn("action nod", self.transport.sent)
+
+
 class TestSentinels(unittest.TestCase):
+    def test_motion_fault_overrides_legacy_success_sentinel(self):
+        for body in (["EVT fault 4 OUT_OF_REACH"], ["pose OUT_OF_REACH  ik=OUT_OF_REACH"],
+                     ["pose BUSY  ik=OK"], ["pose LIMIT_VIOLATION  ik=WRIST_LIMIT"]):
+            link = DeviceLink(FakeTransport(default=body + ["OK pose"]))
+            link.pose(2, 37, 10, -40)
+            self.assertFalse(link.last_ok)
+            self.assertTrue(link.last_error)
+
+    def test_joint_ack_does_not_depend_on_previous_ik(self):
+        link = DeviceLink(FakeTransport(default=["joint ACCEPTED  ik=OUT_OF_REACH", "OK joint"]))
+        link.joint(0, 75, -35, 0)
+        self.assertTrue(link.last_ok)
+
     def test_ok_sentinel_returns_immediately(self):
         t = FakeTransport({"light 60 40": ["OK light"]})
         link = DeviceLink(t)

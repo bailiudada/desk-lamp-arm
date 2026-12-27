@@ -13,6 +13,14 @@ world:
   # 改了它，所有 z 一起平移，不需要动 safety.pose_bounds（那一块也是桌面系表达）。
   desk_height_cm: 12.0
 
+calibration:
+  # 手机全屏显示 ID0 标记，量黑框外边长及屏幕离桌高度（含手机壳），单位 cm。
+  marker_cm: 5.2
+  phone_height_cm: 0.8
+  # 标记中心相对于底座轴桌面投影的 [x 前, y 左] 偏移（cm）和偏航角（度）。
+  paper_offset_cm: [0.0, 0.0]
+  paper_yaw_deg: 0.0
+
 device:
   # ESP32 在实验室路由上的地址。首次用串口 `wifi 玖号公寓 <WiFi密码>` 配好，
   # 之后它每次上电自动连上并拿到 DHCP 地址。固件加 mDNS 后可改成 lamp.local
@@ -25,6 +33,9 @@ device:
 
 camera:
   # 现用 Orbbec ASTRA PRO：彩色（RGB）走 UVC（uvc_*），深度走 OpenNI2（vision.depth）。
+  # 面板视频源：vision = 读视觉进程写出的 runs/frame.jpg（同一个摄像头，避免两进程抢设备）；
+  # rtsp = 旧网络摄像头（已退役，保留做回退）。
+  source: vision
   # PC 自带摄像头也能跑 demo（--camera 1，或改成对应的序号/设备名）。
   uvc_index: astra           # 按 DirectShow 设备名解析（astra/orbbec）；插拔后序号会变，别写死数字
   uvc_width: 640
@@ -40,28 +51,30 @@ camera:
   read_timeout_s: 5.0
 
 audio:
-  # 主用 PC 的 USB 麦克风，摄像头那路 PCMA 音频作兜底（后门）
+  # 使用电脑录音设备。voice.mic 未设置时读取 audio.usb_device。
   primary: usb          # usb | camera
   fallback: camera
   usb_device: null      # null = 系统默认输入设备；填名字或索引可指定
   sample_rate: 16000
   frame_ms: 30
-  # 摄像头音频：直接从 RTSP 抽音轨，不需要额外硬件
+  # 历史音频设置，当前运行时不从摄像头取音。
   camera_audio_from: stream_vision
 
 voice:
-  # 主线语音（runtime）：百炼 Paraformer 实时流式听写 + CosyVoice v3-flash（龙婉）播报，
-  # 与 voice_demo 同一套接口。需要百炼 DashScope 密钥：环境变量 DASHSCOPE_API_KEY
+  # 主线语音（runtime）：百炼 Qwen Audio 3.1 实时流式听写 + CosyVoice v3-flash（龙婉）播报，
+  # 百炼 DashScope 密钥可通过环境变量 DASHSCOPE_API_KEY
   # 或本机 DPAPI 加密的 %LOCALAPPDATA%\S03_VoiceControl\dashscope.key。
+  mode: push                 # push=面板点麦克风按钮才录一句（默认）；always=常开麦克风连续听
   asr_provider: dashscope
   tts_provider: dashscope
-  mic: null                  # 麦克风设备；null = 用 audio.usb_device（再退回系统默认输入）
-  # 百炼 Paraformer 实时识别参数（vocabulary_id 是「定制热词」里为固件口令建的表）
+  mic: "麦克风阵列 MME"       # 电脑内置阵列，按设备名称匹配，避免摄像头抢占默认输入
+  asr_model: qwen-audio-3.1-asr-flash-streaming
+  # 主模型每轮生成即时热词，旧预编译词表仅供 Paraformer 回退使用
   vocabulary_id: vocab-lampcmd-54ed677170d14fab814a5d51f4b9564e
-  max_sentence_silence: 700
+  max_sentence_silence: 1500
   natural_tts: true          # true：CosyVoice，超时/失败降级 Windows 本地中文语音
   speak_reply: true          # 是否把回复念出来
-  # ---- 旧阿里云智能语音交互（NLS）配置：主线已不使用，保留字段兼容旧脚本 ----
+  # 以下历史 NLS 参数不参与运行，原有凭据字段保持不变。
   language: zh-CN
   region: cn-shanghai
   appkey: ""
@@ -70,7 +83,7 @@ voice:
   tts_voice: xiaoyun         # NLS 音色：xiaoyun 女声 / xiaogang 男声 / zhimi 童声
   timeout_s: 8.0
   vad_threshold: 0.02
-  silence_ms: 700
+  silence_ms: 1500
 
 brain:
   provider: aliyun      # 阿里百炼 DashScope
@@ -87,16 +100,20 @@ brain:
   max_turns: 6          # 上下文保留最近几轮，超出的压成一句摘要
   max_chars: 6000       # 上下文硬上限，防止 token 烧穿
   temperature: 0.0
-  # 不填则读环境变量 DASHSCOPE_API_KEY；两边都没有就自动降级到本地规则（StubBrain）
+  # 留空时使用环境变量或本机保存的百炼凭据。云端不可用时不执行语音指令。
   api_key: null
   # 人格。改这里不用动代码，但别写成说明书——短、口语化、明确"做事就调工具"
-  persona: |
-    你是小灯，一盏能控制亮度、色温和方向的机械臂台灯。说话简短、口语化，一到两句，可以用一点轻松的语气。
-    闲聊、问候、打招呼、闲聊提问（例如「你好」「在吗」「说句话」「你是谁」「?」）时，直接用文字回答，不要调用任何工具。
-    只有用户明确要求控制灯/机械臂、查询桌面物品或记忆时才调用工具；不要因为上下文里刚做过动作就重复调用工具。
-    调用工具时，正文 content 也必须写一句自然的中文确认（例如「好，我点个头」「好的，灯调亮一点」），不能留空；面板和语音播报都用这句话。
-    预设动作只能从这些真实动作名里选：home/nod/shake/look_l/look_r/look_c/greet/alert/sigh/sleep/breathe/near，用户没要求具体动作就不要调用 arm_action。
-    调光时优先匹配场景预设。物品位置必须查询，不能猜测。
+  style: "你叫小灯，温和、俏皮、简短，理解自然语言与上下文，避免频繁动作。"
+  strict_schema: true
+
+# 仅本次会话统计。时间单位为秒，按需调整。
+reminders:
+  enabled: true
+  interval_s: 120
+  lean: {enabled: true, after_s: 15, cooldown_s: 180}
+  down: {enabled: true, after_s: 40, cooldown_s: 240}
+  phone: {enabled: true, after_s: 600, cooldown_s: 900}
+  presence: {enabled: true, after_s: 3600, cooldown_s: 1800}
 
 panel:
   # 默认只监听本机。面板能下发 pose/light/stop 等真实设备命令，
@@ -112,9 +129,15 @@ panel:
   poll_interval_s: 1.0
   # 视觉叠加超过这个时间没更新就标过期，画面上会提示，不会假装还看得到
   overlay_ttl_s: 3.0
+  log_dir: runs/logs    # 每次启动单独保存面板日志，设为 null 可关闭
   event_limit: 800
 
 vision:
+  # 视觉进程（vision.demo --state）写出的最新状态；runtime 每秒轮询它，把物品同步给大模型。
+  # 相对路径按 host 目录解析；文件缺失/超过 2.5 秒未更新时按「视觉未接入」处理。
+  state: runs/state.json
+  # 视觉进程写出的最新彩色画面（JPEG），面板用它做 MJPEG 直播与坐标叠加。
+  frame: runs/frame.jpg
   # 检测 + 骨架 + 驼背。权重首次运行自动下载（几 MB），离线环境需提前放进 host/
   detector: yolo11n.pt          # 物品检测；yolo11s.pt 更准但慢一点
   pose_model: yolo11n-pose.pt   # COCO-17 骨架，直接对面板 pose.landmarks
@@ -131,15 +154,27 @@ vision:
   hunch_cooldown_s: 30.0        # 提醒后多久不再重复
   track_iou: 0.3                # 物品 id 跟踪的 IoU 匹配阈值
 
+  # ---- 坐标时间稳定化（给灯座用）：同一跟踪 id 的滑窗中位数 + 波动判定 ----
+  # 单帧深度坐标会抖 ±几 cm；建议灯座照准只认 valid=true 且 stable=true 的坐标。
+  # 最后一次可信测量后允许照射的秒数，其他物品默认 5 秒
+  memory_ttl_s: {显示器: 60, 键盘: 30, 笔记本: 30, 书: 15, 杯子: 8, 瓶子: 8, 鼠标: 5, 手机: 3}
+  stabilize:
+    enabled: true
+    window_s: 1.5               # 时间窗（秒）：窗口内样本取中位数
+    min_samples: 8              # 至少这么多帧才判稳定（30fps 约 0.27s）
+    max_std_cm: 2.0             # 三轴标准差最大值 <= 此值才判稳定（cm）
+
   # ---- 深度相机（S05 接入 / S07 标定，见 docs/坐标系规范.md）----
   # 没有这一路时 vision 走 pixel_to_desk 兜底，坐标只够"大概指个方向"，
   # payload 里 mode=approx。深度接上后 mode=depth，坐标才可用于照准。
   depth:
-    enabled: false
+    enabled: true               # 现用 Astra Pro 已接深度；没插/没装 OpenNI 时 demo 自动退回 approx
     backend: openni2            # openni2 = Astra Pro 老款（OpenNI 协议）；orbbec_sdk = pyorbbecsdk2 新设备
     openni2_dir: null           # null = 读 OPENNI2_REDIST；否则填 …\OpenNI2\Redist
     serial: ""                  # ASTRA PRO 序列号，多台相机时锁定同一台
-    calib: "calib/latest_T.json"  # 4×4 外参产物，相机一移动就重标
+    calib: "calib/latest_T.json"  # 4×4 外参产物（tools/calib_marker.py 生成），相机一移动就重标
+    color_hfov_deg: 80.9        # 彩色视场角（无 D2C，彩色框→深度框按视场角近似）
+    color_vfov_deg: 51.7
     min_points: 30              # 框内有效点少于此值判 sparse，坐标返回 null
     max_range_cm: 120           # 超过此距离的点按噪点丢弃
 

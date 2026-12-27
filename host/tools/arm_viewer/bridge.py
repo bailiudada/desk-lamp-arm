@@ -1,8 +1,7 @@
-"""串口状态桥：把 ESP32 主控的文本回执解析成查看器能用的状态字典。
+"""面板状态桥：把 ESP32 主控的文本回执解析成查看器能用的状态字典。
 
 ``poll()`` 只发只读命令 ``get``，并被动收集 ``EVT``，**不会下发任何运动/灯光命令**。
-唯一的例外是显式调用的 ``move_to()``：只有服务以 ``--allow-motion`` 启动时才会被
-``/api/move`` 调用（见 ``server.py``）。默认模式开着查看器不会改变设备状态。
+运动接口只在显式允许时开放。默认模式开着查看器不会改变设备状态。
 
 固件 ``get`` 实际返回：
     state=IDLE  pose=(15.0, 0.0, 3.0)cm  pitch=-49.0
@@ -12,6 +11,7 @@
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 import threading
 import time
 from typing import Any
@@ -87,7 +87,7 @@ def parse_get(text: str) -> dict[str, Any] | None:
         return None
     state = _STATE_RE.search(text)
     return {
-        "source": "serial",
+        "source": "shared",
         "connected": True,
         "state": state.group(1) if state else "UNKNOWN",
         "pose": dict(zip(("x", "y", "z", "pitch"), (float(v) for v in pose.groups()))),
@@ -119,73 +119,132 @@ def simulated_state() -> dict[str, Any]:
     }
 
 
-class ArmBridge:
-    """持有一个串口，按 10Hz 量级轮询；poll 与 move_to 用同一把锁互斥。"""
+class PreviewBridge:
+    """离线时只提供姿态预览，不持有设备连接。"""
+    connected = False
 
-    def __init__(self, port: str | None, baud: int = 115200, timeout: float = 0.08):
-        self.port = port
-        self.baud = int(baud)
-        self.timeout = float(timeout)
-        self._serial = None
-        self._buffer = bytearray()
-        self._lock = threading.RLock()
-        self.last_event: dict[str, float] | None = None
+    def poll(self, wait_s=0.35):
+        return simulated_state()
 
-    def open(self) -> bool:
-        if not self.port:
-            return False
+    def head_state(self):
+        raise RuntimeError("离线模拟无法回读舵机")
+
+
+class SharedBridge:
+    """所有 3D 动作均通过主面板的 DeviceLink 执行。"""
+    def __init__(self, panel):
+        self.on_disconnect = None
+        self.last_event = None
+        self.panel = panel
+        self.link = panel.link
+        self._worker = threading.local()
+        self.link.subscribe(self._event)
+
+    def _event(self, ev):
+        if ev.name == "arm.arrived":
+            self.last_event = parse_arrived("EVT arm.arrived " + " ".join(ev.args))
+
+    @property
+    def connected(self):
+        return bool(self.panel.cache.snapshot().get("online")
+                    and getattr(self.link._t, "connected", True))
+
+    def poll(self, wait_s=0.35):
+        if self.connected:
+            try:
+                lines = self.link._cmd("get")
+                state = parse_get("\n".join(lines))
+                if self.link.last_ok and state:
+                    return dict(state, last_event=self.last_event)
+            except OSError:
+                pass
+        if self.on_disconnect:
+            self.on_disconnect()
+        return dict(source="shared", connected=False, state="RECONNECTING",
+                    pose=None, joints=None, ik="NO_REPLY", ts=time.time())
+
+    @contextmanager
+    def playback(self, cancel=None):
+        """一整套预设占用一次队列。手动下发不排队，急停不等待此锁。"""
+        if getattr(self._worker, "owned", False):
+            self.link._check_sequence()
+            yield
+            return
+        rt = self.panel.rt
+        if not rt._utter_lock.acquire(False):
+            raise RuntimeError("语音或展示正在执行，请稍后操作")
         try:
-            from serial import Serial
-        except ImportError as exc:
-            raise RuntimeError("需要 pyserial：pip install pyserial") from exc
-        self._serial = Serial(port=None, baudrate=self.baud, timeout=self.timeout,
-                              write_timeout=0.3, dsrdtr=False, rtscts=False)
-        self._serial.port = self.port
-        self._serial.open()
-        time.sleep(0.25)
-        self._serial.reset_input_buffer()
-        return True
+            if not self.connected:
+                raise ConnectionError("主控未连接")
+            def active():
+                return not rt._stop.is_set() and not (cancel and cancel.is_set())
+            with self.link.motion_sequence(timeout=0, active=active):
+                self.link.wait_idle(interrupt_breathe=True)
+                ready, reason = rt._arm_bus_ready()
+                if not ready:
+                    raise RuntimeError(reason or "舵机总线不可用")
+                self.link._check_sequence()
+                self._worker.owned = True
+                try:
+                    yield
+                finally:
+                    self._worker.owned = False
+        finally:
+            rt._utter_lock.release()
 
-    def _read_lines(self, wait_s: float) -> list[str]:
-        if self._serial is None:
-            return []
-        end = time.monotonic() + wait_s
-        lines: list[str] = []
-        while time.monotonic() < end:
-            chunk = self._serial.read(max(1, self._serial.in_waiting or 1))
-            if not chunk:
-                continue
-            self._buffer.extend(chunk)
-            while b"\n" in self._buffer:
-                raw, _, rest = bytes(self._buffer).partition(b"\n")
-                self._buffer[:] = rest
-                line = raw.decode("utf-8", "replace").rstrip("\r")
-                lines.append(line)
-                ev = parse_arrived(line)
-                if ev:
-                    self.last_event = ev
-        return lines
+    def wait_for_step(self, cancel, duration):
+        # 手机或主面板急停会更新 motion_epoch，长停留也需要及时释放动作锁。
+        until = time.monotonic() + duration
+        while not cancel.wait(max(0, min(.06, until - time.monotonic()))):
+            self.link._check_sequence()
+            if time.monotonic() >= until:
+                return
 
-    def poll(self, wait_s: float = 0.35) -> dict[str, Any]:
-        if self._serial is None:
-            return simulated_state()
-        with self._lock:
-            self._read_lines(0.01)
-            self._serial.write(b"get\n")
-            text = "\n".join(self._read_lines(wait_s))
-        parsed = parse_get(text)
-        if parsed is None:
-            return {"source": "serial", "connected": False, "state": "UNKNOWN",
-                    "pose": None, "joints": None, "ik": "NO_REPLY", "ts": time.time()}
-        parsed["last_event"] = self.last_event
-        return parsed
+    def _motion_reply(self, cmd, timeout):
+        with self.playback():
+            lines = self.link._cmd(cmd, timeout=max(timeout, 2.0))
+            ack = self.link.last_ack
+            self.panel.hub.log("3D", f"{cmd} · {ack or self.link.last_error}",
+                               level="info" if self.link.last_ok else "warn")
+            if not ack:
+                raise ConnectionError(self.link.last_error or "主控未确认")
+            if not self.link.last_ok and ack.startswith("OK"):
+                raise RuntimeError(self.link.last_error or "主控拒绝动作")
+            return [*lines, ack]
+
+    def move_joint(self, name, angle, ms=0):
+        with self.playback():
+            return self._move_joint(name, angle, ms)
+
+    def _query(self, name):
+        if not self.connected:
+            raise ConnectionError("主控未连接")
+        lines = self.link._cmd(name)
+        if not self.link.last_ok:
+            raise RuntimeError(self.link.last_error or "未确认 " + name)
+        return "\n".join(lines)
+
+    def set_light(self, brightness, cct):
+        with self.playback():
+            self._query(f"light {brightness} {cct}")
+
+    def preset_focus(self, target, move_ms):
+        with self.playback():
+            from lamp_host.link.focus import focus_command
+            self._query(focus_command(target, move_ms))
+
+    def stop(self):
+        self.panel.rt.tracking.stop()
+        lines = self.link.stop()
+        if not self.link.last_ok:
+            raise RuntimeError(self.link.last_error or "主控未确认急停")
+        return dict(cmd="stop", reply=lines, sent=True)
 
     def move_to(self, x: float, y: float, z_desk: float, pitch: float,
                 ms: int = 1500) -> dict[str, Any]:
         """显式下发一次 ``pose``：``z_desk`` 是桌面系 D，越界检查也在 D 系做。
 
-        这是本模块**唯一**会写运动命令的地方，且只能由 ``--allow-motion`` 下的
-        ``/api/move`` 调用；``poll()`` 永远只写 ``get``。换算走 lamp_host.world。
+        在桌面系做限位检查，再用 lamp_host.world 换算固件坐标。
         """
         vals = {"x": float(x), "y": float(y), "z": float(z_desk), "pitch": float(pitch)}
         bounds = pose_bounds()
@@ -201,23 +260,21 @@ class ArmBridge:
         z_fw = to_firmware_z(vals["z"], h)
         cmd = (f"pose {vals['x']:.1f} {vals['y']:.1f} {z_fw:.1f} "
                f"{vals['pitch']:.1f}" + ("" if ms == 0 else f" {ms}"))
-        if self._serial is None:
-            return {"cmd": cmd, "reply": ["(演示模式：没有串口，未下发)"],
+        if not self.connected:
+            return {"cmd": cmd, "reply": ["(演示模式：没有串口/TCP，未下发)"],
                     "sent": False, "w_pose": [vals["x"], vals["y"], z_fw, vals["pitch"]]}
-        with self._lock:
-            self._read_lines(0.01)
-            self._serial.write((cmd + "\n").encode("ascii"))
-            lines = self._read_lines(0.6)
+        lines = self._motion_reply(cmd, 2.0)
+        if not any(line in ("OK pose", "ERR pose") for line in lines):
+            raise ConnectionError("未确认落点，已中止播放")
         return {"cmd": cmd, "reply": lines, "sent": True,
                 "w_pose": [vals["x"], vals["y"], z_fw, vals["pitch"]],
                 "last_event": self.last_event}
 
-    def move_joint(self, name: str, angle: float, ms: int = 0) -> dict[str, Any]:
+    def _move_joint(self, name: str, angle: float, ms: int = 0) -> dict[str, Any]:
         """只改一个关节角，其余三轴保持当前回读值，下发 ``joint B S E W``。
 
         用于调试腕俯仰（ID3）这类单轴：固件 ``joint`` 一次要四个角，这里先 poll
         当前姿态补齐另外三轴，避免把其它关节清零。校验用固件关节硬限位。
-        与 move_to 一样，只有 ``--allow-motion`` 下的 ``/api/joint`` 会调用。
         """
         joints = FIRMWARE_JOINT_LIMITS
         if name not in joints:
@@ -228,6 +285,8 @@ class ArmBridge:
             raise ValueError(f"{name}={angle} 超出关节限位 [{lo},{hi}]")
 
         state = self.poll(0.2)
+        if self.connected and state.get("state") != "IDLE":
+            return {"error": "未确认机械臂空闲", "sent": False}
         cur = state.get("joints")
         if cur is None:
             return {"error": "读不到当前关节角，拒绝下发（避免把其它轴清零）", "sent": False}
@@ -244,23 +303,35 @@ class ArmBridge:
         cmd = ("joint " + " ".join(f"{target[k]:.1f}"
                for k in ("base", "shoulder", "elbow", "wrist"))
                + ("" if ms == 0 else f" {ms}"))
-        if self._serial is None:
-            return {"cmd": cmd, "reply": ["(演示模式：没有串口，未下发)"],
+        if not self.connected:
+            return {"cmd": cmd, "reply": ["(演示模式：没有串口/TCP，未下发)"],
                     "sent": False, "joints": target}
-        with self._lock:
-            self._read_lines(0.01)
-            self._serial.write((cmd + "\n").encode("ascii"))
-            lines = self._read_lines(0.6)
+        lines = self._motion_reply(cmd, 0.6)
+        if "OK joint" not in lines:
+            return {"cmd": cmd, "reply": lines, "sent": False, "joints": target,
+                    "error": "主控未确认 joint，请先回读再操作 " + " ".join(lines)}
         return {"cmd": cmd, "reply": lines, "sent": True, "joints": target,
                 "last_event": self.last_event}
 
-    def close(self) -> None:
-        with self._lock:
-            if self._serial is not None:
-                self._serial.close()
-                self._serial = None
+    def head_state(self):
+        # diag 的实测列已应用固件方向和零偏。ID2 在 roll 映射范围外也需保留原始读数。
+        raw = re.search(r"servo\s+2\s*:\s*(\d+)", self._query("servo"))
+        wrist = re.search(r"(?m)^\s*wrist\s+[-.\d]+\s+([-.\d]+)", self._query("diag"))
+        return {"focus": int(raw[1]) if raw else None,
+                "wrist": float(wrist[1]) if wrist else None}
 
-
-__all__ = ["ArmBridge", "parse_get", "parse_arrived", "simulated_state",
-           "pose_bounds", "desk_height", "DEFAULT_BOUNDS", "FIRMWARE_JOINT_LIMITS",
-           "limits_state"]
+    def set_focus(self, target):
+        if type(target) is not int or not 0 <= target <= 800:
+            raise ValueError("ID2 目标位置必须是 0–800 的整数")
+        with self.playback():
+            if self.poll().get("state") != "IDLE" or not self.connected:
+                raise RuntimeError("未确认机械臂空闲")
+            current = self.head_state()["focus"]
+            if current is None or not 0 <= current <= 1000:
+                raise RuntimeError("ID2 回读异常，未下发")
+            duration = max(500, abs(target - current) * 2)
+            self.preset_focus(target, duration)
+            time.sleep(duration / 1000 + 0.15)
+            actual = self.head_state()["focus"]
+            self.panel.rt.tracking.manual_focus()
+            return {"target": target, "actual": actual, "before": current}

@@ -24,13 +24,14 @@ bool HostInput::feed(uint8_t b, uint32_t now, HostEvent* out) {
         if (b == '\n' || b == '\r') {
             return commitText(now, out);
         }
-        if (b >= 0x20 && b < 0x7F) {
+        // 可打印 ASCII 与 UTF-8 多字节字符（如中文 SSID）都算文本；首字节 0x55 已在上面让给二进制帧
+        if (b >= 0x20 && b != 0x7F) {
             if (text_len_ < kTextMax - 1) {
                 text_[text_len_++] = (char)b;
             }
             return false;
         }
-        // 控制字节：丢弃未完成的文本，避免脏字符混进命令
+        // 其余控制字节：丢弃未完成的文本，避免脏字符混进命令
         text_len_ = 0;
         return false;
     }

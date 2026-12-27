@@ -14,6 +14,10 @@
 """
 from __future__ import annotations
 
+import math
+import re
+from datetime import datetime
+from pathlib import Path
 import queue
 import threading
 import time
@@ -21,12 +25,15 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..brain.brain import ARM_ACTIONS
+
 PANEL_VERSION = "1.0.0"
 
 # 设备事件 -> 人话。面板不是日志查看器，看到 EVT 还得查文档就失去意义了。
 _EVENT_TEXT = {
     "arm.arrived": "机械臂到位",
     "arm.done": "动作完成",
+    "arm.breathe_stopped": "已停止呼吸循环，准备执行新动作",
     "hunch": "驼背提醒",
     "mode": "模式切换",
     "say": "请求播报",
@@ -38,14 +45,6 @@ _EVENT_TEXT = {
 
 # 日志级别只留四档，前端不再做二次解释
 LEVELS = ("info", "success", "warn", "error")
-
-# 动作名 -> 中文，事件流里别只显示 nod / look_l
-_ACTION_TEXT = {
-    "home": "回零点", "nod": "点头", "shake": "摇头",
-    "look_l": "向左看", "look_r": "向右看", "look_c": "回正前方",
-    "alert": "驼背提醒", "greet": "打招呼", "sigh": "叹气",
-    "sleep": "收臂休眠", "breathe": "呼吸待机", "near": "照桌面",
-}
 
 
 @dataclass
@@ -84,7 +83,7 @@ def describe_device_event(name: str, args: list[str]) -> str:
     if name == "arm.done":
         if not a:
             return label
-        return f"{label}：{_ACTION_TEXT.get(a[0], a[0])}"
+        return f"{label}：{ARM_ACTIONS.get(a[0], a[0])}"
     if name == "hunch":
         return f"{label}：本次上电第 {a[0]} 次" if a else label
     if name == "mode" and a:
@@ -115,6 +114,28 @@ def normalize_overlay(payload: dict) -> dict:
         "source": str(payload.get("source") or "")[:32],
         "ts": time.time(),
     }
+    try:
+        raw_ts = float(payload.get("ts"))          # 视觉进程给出的采帧时间
+        if math.isfinite(raw_ts) and raw_ts > 0:
+            out["ts"] = raw_ts
+    except (TypeError, ValueError):
+        pass
+    origin = payload.get("origin")
+    if isinstance(origin, dict):
+        # 原点/三轴像素投影（见 panel/origin.py）：只留需要的数值字段
+        try:
+            def _pt(v):
+                return [float(v[0]), float(v[1])]
+            out["origin"] = {
+                "origin": _pt(origin["origin"]),
+                "x": _pt(origin["x"]),
+                "y": _pt(origin["y"]),
+                "z": _pt(origin["z"]),
+                "label": str(origin.get("label") or "原点")[:40],
+                "length_cm": float(origin.get("length_cm", 8.0)),
+            }
+        except (KeyError, TypeError, ValueError, IndexError):
+            pass
 
     frame = payload.get("frame")
     if not isinstance(frame, dict):
@@ -126,6 +147,15 @@ def normalize_overlay(payload: dict) -> dict:
     except (TypeError, ValueError):
         pass
 
+    def _opt_float(v):
+        if v is None:
+            return None
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            return None
+        return round(f, 2) if math.isfinite(f) else None
+
     for item in (payload.get("detections") or [])[:50]:
         if not isinstance(item, dict):
             continue
@@ -136,14 +166,31 @@ def normalize_overlay(payload: dict) -> dict:
             box_out = None
             if isinstance(box, (list, tuple)) and len(box) == 4:
                 box_out = [int(round(float(v))) for v in box]
-            out["detections"].append({
+            x = _opt_float(item.get("x"))
+            y = _opt_float(item.get("y"))
+            z = _opt_float(item.get("z", 0.0) if x is not None else item.get("z"))
+            valid_raw = item.get("valid")
+            valid = bool(valid_raw) if valid_raw is not None else (x is not None)
+            det = {
                 "name": name,
                 "conf": round(conf, 3),
                 "box": box_out,
-                "x": round(float(item.get("x", 0.0)), 1),
-                "y": round(float(item.get("y", 0.0)), 1),
-                "z": round(float(item.get("z", 0.0)), 1),
-            })
+                "x": x if valid else None,
+                "y": y if valid else None,
+                "z": z if valid else None,
+                "valid": bool(valid),
+            }
+            reason = item.get("reason")
+            if reason:
+                det["reason"] = str(reason)[:24]
+            if isinstance(item.get("n_points"), (int, float)):
+                det["n_points"] = int(item["n_points"])
+            if item.get("stable") is not None:
+                det["stable"] = bool(item.get("stable"))
+            n_samples = item.get("n_samples")
+            if isinstance(n_samples, (int, float)):
+                det["n_samples"] = int(n_samples)
+            out["detections"].append(det)
         except (TypeError, ValueError):
             continue
 
@@ -175,6 +222,38 @@ def normalize_overlay(payload: dict) -> dict:
     return out
 
 
+class SessionLog:
+    """专用写线程，避免设备收包等待磁盘。每个事件写一行并立即刷新。"""
+
+    def __init__(self, directory: Path):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.path = directory / datetime.now().strftime("lamp-%Y%m%d-%H%M%S-%f.log")
+        self.error = ""
+        self.queue = queue.SimpleQueue()
+        self.file = self.path.open("x", encoding="utf-8", buffering=1)
+        self.thread = threading.Thread(target=self._run, name="lamp-log", daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            with self.file as stream:
+                while True:
+                    ev = self.queue.get()
+                    if ev is None:
+                        return
+                    stamp = datetime.fromtimestamp(ev.ts).isoformat(" ", timespec="milliseconds")
+                    text = ev.text.replace("\r", " ").replace("\n", " ")
+                    text = re.sub(r"(?i)\b(sk-[\w-]{8,}|bearer\s+\S+|(?:token|api[_-]?key|password)\s*[:=]\s*\S+)", "[已隐藏]", text)
+                    stream.write(f"{stamp} #{ev.seq} {ev.level.upper()} {ev.source} {text}\n")
+        except Exception as exc:
+            self.error = str(exc)
+            print(f"[panel] 日志写入失败：{exc}", flush=True)
+
+    def close(self):
+        self.queue.put(None)
+        self.thread.join(timeout=3)
+
+
 class PanelHub:
     """线程安全的事件环 + 叠加数据槽。
 
@@ -189,6 +268,8 @@ class PanelHub:
         self._lock = threading.RLock()
         self._events: deque[PanelEvent] = deque(maxlen=self.event_limit)
         self._seq = 0
+        self.archive = None
+        self.log_error = ""
         self._subs: list[queue.Queue] = []
 
         self._overlay: dict | None = None
@@ -198,6 +279,21 @@ class PanelHub:
         self.counts = {"events": 0, "commands": 0, "warnings": 0, "errors": 0}
 
     # ------------------------------------------------------------ 事件
+    def start_log(self, directory: Path):
+        try:
+            self.archive = SessionLog(directory)
+        except OSError as exc:
+            self.log_error = str(exc)
+            self.log("PANEL", f"日志文件创建失败：{exc}", level="error")
+            return
+        self.log("PANEL", f"本轮日志 {self.archive.path.name}")
+
+    def stop_log(self):
+        with self._lock:
+            archive, self.archive = self.archive, None
+        if archive is not None:
+            archive.close()
+
     def publish(self, kind: str, level: str, source: str, text: str,
                 name: str = "", data: dict | None = None) -> PanelEvent:
         text = str(text or "")[:800]
@@ -206,6 +302,8 @@ class PanelHub:
             ev = PanelEvent(seq=self._seq, ts=time.time(), kind=kind, level=level,
                             source=source, text=text, name=name, data=data or {})
             self._events.append(ev)
+            if self.archive is not None and not self.archive.error:
+                self.archive.queue.put(ev)
             if kind == "event":
                 self.counts["events"] += 1
             elif kind == "command":

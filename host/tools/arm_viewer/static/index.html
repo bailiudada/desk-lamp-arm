@@ -22,13 +22,28 @@
   button:hover:not(:disabled){filter:brightness(1.15)}
   .out{margin-top:9px;padding:9px 10px;background:#101827;border:1px solid var(--line);border-radius:8px;font-family:monospace;font-size:11.5px;white-space:pre-wrap;max-height:270px;overflow:auto}
   .ok{color:var(--ok)} .bad{color:var(--bad)} .warn{color:var(--warn)}
-  .legend{position:fixed;right:16px;top:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-size:11.5px;color:var(--muted)}
+  .legend{position:fixed;right:424px;top:16px;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;font-size:11.5px;color:var(--muted)}
   .sw{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;vertical-align:middle}
   .note{position:fixed;left:16px;bottom:14px;color:var(--muted);font-size:11.5px}
   #mode{margin-top:8px;padding:6px 8px;border:1px solid var(--line);border-radius:7px;font-size:11.5px}
+  /* 右侧预设设置器面板 */
+  .ppanel{position:fixed;top:16px;right:16px;width:396px;max-height:calc(100vh - 32px);overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px 16px;backdrop-filter:blur(8px);font-size:12.5px;line-height:1.5}
+  .ppanel select{background:#101827;border:1px solid var(--line);color:var(--fg);border-radius:6px;padding:4px 6px;font-family:inherit}
+  .ppanel .row{display:flex;align-items:center;flex-wrap:wrap;gap:2px}
+  .ppanel button{margin:5px 5px 3px 0;padding:6px 10px}
+  .ppanel button.mini{padding:2px 6px;margin:0;font-size:11px}
+  .pslist{margin-top:4px;border:1px solid var(--line);border-radius:8px;max-height:190px;overflow:auto;background:#0c1220}
+  .pslist .item{display:flex;align-items:center;gap:6px;padding:6px 8px;border-bottom:1px solid #1b2539;cursor:pointer;font-size:11.5px}
+  .pslist .item:last-child{border-bottom:0}
+  .pslist .item:hover{background:#141d30}
+  .pslist .item.sel{background:#1d2b48;border-left:3px solid #fbbf24;padding-left:5px}
+  .pslist .item.cur{background:#123526}
+  .pslist .idx{color:#fbbf24;font-family:monospace;min-width:24px}
+  .pslist .xyz{flex:1;font-family:monospace;line-height:1.45}
+  .pslist .del{background:#475569}
 </style>
 <script type="importmap">
-{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}
+{"imports":{"three":"./vendor/three.module.min.js","three/addons/controls/OrbitControls.js":"./vendor/OrbitControls.js"}}
 </script>
 </head>
 <body>
@@ -36,6 +51,7 @@
 
 <div class="panel">
   <h1>机械臂 3D 调试器</h1>
+  <div id="shared-nav"><a href="/" style="color:#7dd3fc">主面板</a>　<a href="/show" target="_blank" rel="noopener" style="color:#7dd3fc">手机遥控</a></div>
   <div class="sub">桌面系 D：x 前 / y 左 / z 上，cm，z=0 是桌面。<br>h=<span id="h">12.0</span>，固件系 W 的 z 比 D 低 h。</div>
   <div class="sub" id="live" style="padding:6px 8px;border:1px solid var(--line);border-radius:7px">状态：连接中…</div>
   <div id="mode">读取运行模式…</div>
@@ -50,11 +66,25 @@
 
   <details id="wristBox" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
     <summary style="cursor:pointer;color:var(--muted)">灯罩俯仰 / 腕舵机 ID3（单轴调试）</summary>
-    <div class="sub" style="margin:6px 0 4px">只改腕俯仰，其余三轴保持当前姿态。粉/蓝模型的灯罩随角度实时俯仰。</div>
-    <div class="row"><label>腕角</label><input id="wristAngle" type="range" min="-90" max="90" step="0.5" value="-76.2" style="width:150px"><input id="wristNum" value="-76.2" style="width:52px"></div>
+    <div class="sub" style="margin:6px 0 4px">预览保留粉色模型的底座、肩和肘。下发腕俯仰只动真机腕轴。要从真机姿态开始，请先点「对齐到实际姿态」。</div>
+    <div class="row"><label>腕角</label><input id="wristAngle" type="range" min="-90" max="90" step="0.1" value="-76.2" style="width:150px"><input id="wristNum" value="-76.2" style="width:52px"></div>
+    <div class="sub" id="wristLive"></div>
     <button id="wristApply" class="ghost">预览腕角</button>
     <button id="wristSend">下发腕俯仰</button>
     <div class="sub" id="wristOut" style="margin-top:5px">拖动滑块预览；下发只改 wrist。</div>
+  </details>
+
+  <details id="focusBox" open style="margin-top:9px;border-top:1px solid var(--line);padding-top:8px">
+    <summary style="cursor:pointer">聚光调节 / 舵机 ID2</summary>
+    <div class="row">
+      <label for="focusTarget">位置</label>
+      <span>0</span><input id="focusTarget" type="range" min="0" max="800" step="1" value="0" style="flex:1;min-width:60px"><span>800</span>
+      <output id="focusValue" for="focusTarget" style="min-width:3ch;text-align:right">0</output>
+    </div>
+    <button class="ghost" id="headRead">回读灯头</button>
+    <button id="focusSend">下发聚光</button>
+    <div class="sub" id="headActual"></div>
+    <div class="sub" id="focusOut">拖动预览目标值，点击下发后 ID2 才会转动。</div>
   </details>
 
   <details id="limitsBox" style="margin-top:9px;border-top:1px solid var(--line);padding-top:8px">
@@ -70,7 +100,7 @@
 </div>
 
 <div class="legend">
-  <div><span class="sw" style="background:#60a5fa"></span>实际姿态（串口实时，蓝色）</div>
+  <div><span class="sw" style="background:#60a5fa"></span>实际姿态（实时回读，蓝色）</div>
   <div><span class="sw" style="background:#f472b6"></span>目标姿态（可拖拽预览，粉色）</div>
   <div><span class="sw" style="background:#4ade80"></span>安全限位框</div>
   <div><span class="sw" style="background:#fbbf24"></span>目标点（拖它）</div>
@@ -79,8 +109,69 @@
 
 <div class="note">蓝轴 = 桌面系 D　·　灰轴 = 固件系 W（原点在桌面上方 h）　·　拖拽空白处旋转 / 滚轮缩放</div>
 
+<div class="ppanel" id="presetPanel">
+  <h1>预设动作设置器</h1>
+  <div class="sub">在左侧拖动黄色球 / 改 x y z pitch 调好一个落点，点「添加当前落点」；<br>
+    点列表项可回填坐标和时长，改完点「更新选中落点」。每个落点可单独设运动时长与停留时间，按列表顺序真机播放。预设保存在 <code>host/presets/</code>。</div>
+
+  <div class="row">
+    <label style="width:44px">名称</label><input id="psName" value="my_action" style="width:118px" placeholder="英文/中文/下划线">
+    <label style="width:40px;margin-left:8px">说明</label><input id="psLabel" value="我的预设" style="width:118px">
+  </div>
+  <div class="row"><input id="psDesc" style="width:95%" placeholder="给模型的动作说明"></div>
+  <div class="row"><label><input type="checkbox" id="psAuto">允许主动使用</label>
+  <label><input type="checkbox" id="psPose">恢复姿态</label><label><input type="checkbox" id="psRestore">恢复灯光</label></div>
+  <div class="row"><label><input type="checkbox" id="psLit">落点灯光</label>
+  亮度<input type="number" id="psBri" value="60" min="0" max="100" style="width:54px">
+  色温<input type="number" id="psCct" value="50" min="0" max="100" style="width:54px"></div>
+  <div class="row" style="gap:6px">
+    <label style="width:auto"><input id="psFocusOn" type="checkbox" style="width:auto">落点聚光</label>
+    <input id="psFocus" aria-label="聚光位置" type="range" min="0" max="800" step="1" value="0" style="flex:1;min-width:68px">
+    <output id="psFocusValue" for="psFocus" style="min-width:3ch">保持</output>
+    <button id="psFocusApply" class="ghost">只更新聚光</button>
+  </div>
+  <div class="row">
+    <label style="width:44px">预设库</label>
+    <select id="psLibrary" style="width:170px"><option value="">（空）</option></select>
+    <button id="psLoad" class="ghost" style="margin-left:4px">载入</button>
+    <label style="width:auto;margin-left:6px"><input id="psLoop" type="checkbox" style="width:auto"> 循环</label>
+  </div>
+
+  <div class="row">
+    <button id="psAdd">＋ 添加当前落点</button>
+    <button id="psUpdate" class="ghost">更新选中落点</button>
+  </div>
+  <div class="row">
+    <label style="width:58px">运动时长</label><input id="psMove" value="800" style="width:52px">
+    <label style="width:44px">停留ms</label><input id="psHold" value="300" style="width:52px">
+    <button id="psApplyTime" class="ghost">套用到选中</button>
+  </div>
+
+  <div id="psList" class="pslist"><div class="sub" style="margin:6px 8px">还没有落点。先在左侧拖目标球 / 填坐标，再点「添加当前落点」。</div></div>
+  <div class="sub" id="psSummary" style="margin:4px 0"></div>
+
+  <div class="row">
+    <button id="psSave">保存到预设库</button>
+    <button id="psExport" class="ghost">导出 JSON</button>
+    <button id="psImport" class="ghost">导入 JSON 并加入</button>
+    <input type="file" id="psFile" accept=".json,application/json" style="display:none">
+  </div>
+  <div class="row">
+    <button id="psPlay">▶ 真机播放</button>
+    <button id="psStop" class="ghost">■ 停止</button>
+  </div>
+  <div class="out" id="psOut" style="max-height:130px;margin-top:6px">等待操作…</div>
+</div>
+
 <script type="module">
 import * as THREE from 'three';
+const panelToken=document.querySelector('meta[name="panel-token"]').content;
+const prefix='/viewer';
+function viewerFetch(path, opts={}){
+  const headers=new Headers(opts.headers);
+  headers.set('X-Panel-Token', panelToken);
+  return fetch(prefix+path, {...opts,headers});
+}
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 
 const L1=2.89,L2=10.43,L3=8.90,L4=17.70;
@@ -204,7 +295,7 @@ const targetSphere=new THREE.Mesh(new THREE.SphereGeometry(1.6,16,12),
 scene.add(targetSphere);
 
 const START={base:0,shoulder:115.7,elbow:-88.5,wrist:-76.2};
-let curJoints={...START},desiredJoints={...START},lastTarget=null;
+let curJoints={...START},desiredJoints={...START},lastTarget={...START};
 armCur.update(curJoints);armTgt.update(START);
 targetSphere.position.set(15,15,0);
 
@@ -215,7 +306,10 @@ function setTargetFromThree(p){
   $('x').value=x.toFixed(1);$('y').value=y.toFixed(1);$('z').value=z.toFixed(1);
   solve(false);
 }
-function setTarget(j,x,y,z){
+function setTarget(j,x,y,z,updateWrist=true){
+  if(updateWrist){
+    $('wristAngle').value=$('wristNum').value=j.wrist.toFixed(1);
+  }
   armTgt.update(j);lastTarget={...j};
   targetSphere.position.set(x,z,y);
 }
@@ -255,6 +349,11 @@ $('c').addEventListener('pointercancel',endDrag);
 
 // ---------- 求解 / 下发 ----------
 function solve(sendMode=false){
+  if(['x','y','z','p'].some(k=>!$(k).value.trim()||!Number.isFinite(Number($(k).value)))){
+    $('send').disabled=true;
+    $('out').textContent='请填写完整的有限数值';
+    return {ok:false};
+  }
   const x=+$('x').value,y=+$('y').value,z=+$('z').value,p=clamp(+$('p').value,'pitch');
   $('p').value=p;
   const w={x,y,z:z-H,pitch:p};
@@ -269,84 +368,135 @@ function solve(sendMode=false){
   }
   // 不写 TIME_MS：固件按 vmax/amax 自动规划梯形曲线，起停平滑（写死时长会退化成线性）
   const cmd='pose '+x.toFixed(1)+' '+y.toFixed(1)+' '+(z-H).toFixed(1)+' '+p;
-  s+='\n串口命令（W 系，时长由固件自动规划）:\n'+cmd;
+  s+='\n主控命令（W 系，时长由固件自动规划）:\n'+cmd;
   if(r.achieved!==undefined&&Math.abs(r.achieved-p)>0.5)
     s+='\n注意：俯仰退让到 '+r.achieved.toFixed(1)+'°，固件 pose 只接受 -90~0°。';
   if(ok) setTarget(r.joints,x,y,z);
   else {targetSphere.position.set(x,z,y);
         targetSphere.material.color.setHex(0xf87171);}
   if(ok) targetSphere.material.color.setHex(0xfbbf24);
-  $('send').disabled=!ok;
+  const valid=[x,y,z,p].every(Number.isFinite);
+  $('send').disabled=!valid;
+  if(valid&&!ok)s+='\n下发时将自动调整到附近的可达位姿。';
   $('out').innerHTML=s;
-  if(sendMode&&ok) send(cmd,x,y,z,p);
+  if(sendMode&&valid) send(cmd,x,y,z,p);
   return {ok,cmd};
 }
 async function send(cmd,x,y,z,p){
   if(!CFG.allow_motion){
     $('out').innerHTML+='\n\n<span class="warn">只读模式：命令已生成，未下发。</span>\n'+
-      '要真的运动，启动服务时加 <b>--allow-motion</b>。';
+      '要控制真机，请从统一入口选择「快速调试」或「全部启动」。';
     return;
   }
   $('send').disabled=true;
   $('out').innerHTML+='\n\n<span class="warn">正在下发…</span>';
   try{
-    const r=await fetch('/api/move',{method:'POST',headers:{'Content-Type':'application/json'},
+    const r=await viewerFetch('/api/move',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({x,y,z,pitch:p,ms:0})});  // 0 = 固件按 vmax/amax 自动规划时长
     const d=await r.json();
-    let s='\n\n<span class="'+(r.ok?'ok':'bad')+'">'+(r.ok?'已下发':'下发失败')+'</span> '+cmd;
+    if(r.ok&&d.adjusted){
+      ['x','y','z','p'].forEach((k,i)=>$(k).value=d.pose[i]);
+      solve(false);
+    }
+    let s='\n\n<span class="'+(r.ok?'ok':'bad')+'">'+(r.ok?(d.adjusted?'已调整并下发':'已下发'):'下发失败')+'</span> '+(d.cmd||cmd);
     if(d.error) s+='\n'+d.error;
     if(d.reply) s+='\n回执: '+d.reply.slice(0,4).join(' | ');
-    s+='\n等待 EVT arm.arrived（蓝色模型会实时跟随）…';
+    if(r.ok)s+='\n等待 EVT arm.arrived（蓝色模型会实时跟随）…';
     $('out').innerHTML=s;
   }catch(e){$('out').innerHTML+='\n<span class="bad">请求失败: '+e+'</span>';}
   setTimeout(()=>{$('send').disabled=false;},1800);
 }
 $('check').onclick=()=>solve(false);
 $('send').onclick=()=>solve(true);
-$('sync').onclick=()=>{
-  const p=fk(desiredJoints)[4];
-  setTargetFromThree(p);$('p').value=(desiredJoints.shoulder+desiredJoints.elbow+desiredJoints.wrist).toFixed(1);
-  solve(false);
-};
+// 直接按关节正解更新粉色目标，不再反解或夹取坐标改变另外三轴。
+function previewJoints(j,updateWrist){
+  const tip=fk(j)[3];
+  const pose={x:tip.x,y:tip.z,z:tip.y,pitch:j.shoulder+j.elbow+j.wrist};
+  setTarget(j,pose.x,pose.y,pose.z,updateWrist);
+  for(const [key,value] of Object.entries(pose)){
+    $(key==='pitch'?'p':key).value=value.toFixed(1);
+  }
+  const outside=Object.keys(pose).filter(k=>{
+    const v=Number(pose[k].toFixed(1)),[lo,hi]=CFG.bounds[k];
+    return v<lo||v>hi;
+  });
+  $('send').disabled=false;
+  targetSphere.material.color.setHex(outside.length?0xf87171:0xfbbf24);
+  $('out').textContent='粉色目标 · 底座 / 肩 / 肘 / 腕 '+[j.base,j.shoulder,j.elbow,j.wrist].map(v=>v.toFixed(1)).join(' / ')+
+    (outside.length?'\n'+outside.join('、')+' 超出落点范围，保存或下发时自动调整。':'\n已同步落点坐标和俯仰角。');
+}
+$('sync').onclick=()=>previewJoints(desiredJoints,true);
 
-// ---------- 灯罩俯仰 / 腕舵机 ID3 单轴调试 ----------
-// 预览：只改粉色模型的 wrist 角，灯罩随之俯仰；不动蓝色实际模型。
 function wristPreview(){
+  if(!$('wristNum').value.trim())return;
   const w=+$('wristNum').value;
   if(!Number.isFinite(w)){$('wristOut').innerHTML='<span class="bad">腕角必须是数字</span>';return;}
   const [lo,hi]=LIM.wrist;
   if(w<lo||w>hi){$('wristOut').innerHTML='<span class="bad">腕角超出限位 ['+lo+', '+hi+']</span>';return;}
   $('wristAngle').value=w;
-  const j={...desiredJoints,wrist:w};
-  const tip=fk(j)[3];                   // three 坐标下的出光口
-  setTarget(j,tip.x,tip.z,tip.y);       // 粉色模型 + 灯罩实时联动
+  const j={...lastTarget,wrist:w};
+  previewJoints(j,false);
   $('wristOut').innerHTML='<span class="ok">预览腕角 '+w.toFixed(1)+'°</span> · 只动了粉色模型';
   return j;
 }
 $('wristAngle').addEventListener('input',()=>{$('wristNum').value=$('wristAngle').value;wristPreview();});
 $('wristNum').addEventListener('input',wristPreview);
 $('wristApply').onclick=wristPreview;
-// 下发：只改 wrist，其余三轴由后端 poll 当前姿态补齐；灯罩随蓝色模型到位。
-$('wristSend').onclick=async()=>{
-  if(!CFG.allow_motion){
-    $('wristOut').innerHTML='<span class="warn">只读模式：未下发。加 --allow-motion 才能下发。</span>';return;
+const headButtons=[$('wristSend'),$('headRead'),$('focusSend'),$('focusTarget')];
+async function headRequest(path,body){
+  if(body&&!CFG.allow_motion)throw Error('未开启真机控制');
+  const r=await viewerFetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
+  const data=await r.json();
+  if(!r.ok||data.error)throw Error(data.error||'请求失败');
+  return data;
+}
+async function readHead(){
+  const h=await headRequest('head');
+  $('headActual').textContent='ID2 '+(h.focus??'无回包')+' · ID3 '+(h.wrist==null?'无回包':h.wrist+'°');
+  if(!focusEdited&&Number.isInteger(h.focus)){
+    $('focusTarget').value=h.focus;
+    $('focusValue').textContent=$('focusTarget').value;
   }
-  const w=+$('wristNum').value;
-  const [lo,hi]=LIM.wrist;
-  if(!Number.isFinite(w)||w<lo||w>hi){
-    $('wristOut').innerHTML='<span class="bad">腕角超出限位 ['+lo+', '+hi+']</span>';return;
-  }
-  $('wristSend').disabled=true;
-  $('wristOut').innerHTML='正在下发 wrist '+w.toFixed(1)+'°…';
-  try{
-    const r=await fetch('/api/joint',{method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({name:'wrist',angle:w,ms:0})});
-    const d=await r.json();
-    $('wristOut').innerHTML=(r.ok?'<span class="ok">已下发</span>':'<span class="bad">失败</span>')+
-      ' <span class="muted">'+JSON.stringify(d.reply||d.error||d.cmd||'')+'</span><br>蓝色模型与灯罩将随实机到位';
-  }catch(e){$('wristOut').innerHTML='<span class="bad">请求失败: '+e+'</span>';}
-  setTimeout(()=>{$('wristSend').disabled=false;},1500);
+  return h;
+}
+async function headAction(id,fn){
+  const out=$(id);
+  headButtons.forEach(b=>b.disabled=true);
+  out.textContent='正在等待主控回读…';
+  try{out.textContent=await fn();}
+  catch(e){out.textContent=e.message;}
+  finally{headButtons.forEach(b=>b.disabled=false);}
+}
+$('headRead').onclick=()=>headAction('focusOut',async()=>{await readHead();return '已更新实测值';});
+let focusEdited=false,headOnline=false;
+$('focusTarget').oninput=()=>{
+  focusEdited=true;
+  $('focusValue').textContent=$('focusTarget').value;
+  $('focusOut').textContent='目标已调整，尚未下发';
 };
+$('focusSend').onclick=()=>headAction('focusOut',async()=>{
+  const d=await headRequest('focus',{target:Number($('focusTarget').value)});
+  $('headActual').textContent='ID2 '+(d.actual??'无回包');
+  focusEdited=false;
+  return '起点 '+d.before+' · 目标 '+d.target+' · 实测 '+(d.actual??'未知')+
+    (d.actual==null||Math.abs(d.target-d.actual)>5?'，未确认到位，请检查机构':'，已到位');
+});
+$('wristSend').onclick=()=>headAction('wristOut',async()=>{
+  const w=Number($('wristNum').value);
+  if(!$('wristNum').value.trim()||!Number.isFinite(w)||w<LIM.wrist[0]||w>LIM.wrist[1])throw Error('请输入限位内的腕角');
+  const r=await headRequest('joint',{name:'wrist',angle:w,ms:0});
+  if(!r.sent)throw Error('未下发');
+  for(let i=0;i<18;i++){
+    await new Promise(resolve=>setTimeout(resolve,300));
+    const state=await headRequest('state');
+    if(state.connected&&state.state==='IDLE'){
+      const h=await readHead();
+      return '目标 '+w.toFixed(1)+'° · 实测 '+(h.wrist==null?'未知':h.wrist+'°')+
+        (h.wrist!=null&&Math.abs(h.wrist-w)<=3?'，已到位':'，未确认到位，请检查 ID3');
+    }
+  }
+  return '主控已接收，未确认到位，请回读灯头';
+});
 
 // ---------- 安全限位（固定只读） ----------
 const LIM_AXES=['base','shoulder','elbow','wrist'];
@@ -368,16 +518,24 @@ function redrawBoundsBox(){
 // ---------- 实时状态 ----------
 function connect(){
   const proto=location.protocol==='https:'?'wss:':'ws:';
-  const ws=new WebSocket(proto+'//'+location.host+'/ws');
-  ws.onopen=()=>{$('conn').innerHTML='<span class="ok">已连接</span>';};
+  const ws=new WebSocket(proto+'//'+location.host+prefix+'/ws?token='+encodeURIComponent(panelToken));
+  ws.onopen=()=>{$('conn').innerHTML='<span class="warn">正在读取设备状态</span>';};
   ws.onmessage=e=>{
     const m=JSON.parse(e.data);
+    if(m.connected&&!headOnline)readHead().catch(()=>{$('headActual').textContent='回读失败，请点击回读灯头';});
+    headOnline=!!m.connected;
+    if(m.state==='RECONNECTING'){
+      $('conn').innerHTML='<span class="warn">主控断线 · 自动重连中</span>';
+      $('live').textContent='正在自动重连，保留当前草稿。连接恢复后请核对姿态再下发。';
+      $('headActual').textContent='等待读取';
+      $('wristLive').textContent='主控离线';
+      return;
+    }
+    $('conn').textContent=m.connected?'主控已连接':m.source==='demo'?'离线演示':'等待设备';
     if(m.joints){
       desiredJoints={...m.joints};              // 逐帧插值，蓝色模型平滑动画
-      // 腕角输入框跟随实际姿态（仅当用户没在拖动滑块时，避免打断输入）
-      if(document.activeElement!==$('wristAngle')&&document.activeElement!==$('wristNum')){
-        $('wristAngle').value=desiredJoints.wrist;$('wristNum').value=desiredJoints.wrist.toFixed(1);
-      }
+      // 实机只更新蓝色模型和回读标签。
+      $('wristLive').textContent='主控腕角 '+desiredJoints.wrist.toFixed(1)+'°';
       const p=m.pose||{};
       let s='<span class="ok">● '+m.source+'</span> · '+m.state+' · '+
         'W('+(p.x??0).toFixed(1)+', '+(p.y??0).toFixed(1)+', '+(p.z??0).toFixed(1)+') pitch '+(p.pitch??0).toFixed(1)+
@@ -391,15 +549,16 @@ function connect(){
   ws.onerror=()=>ws.close();
 }
 connect();
-fetch('/api/config').then(r=>r.json()).then(c=>{
+viewerFetch('/api/config').then(r=>r.json()).then(c=>{
   Object.assign(CFG,c);H=c.h||12.0;$('h').textContent=H.toFixed(1);
   if(c.joints) for(const k of LIM_AXES) LIM[k]=c.joints[k].slice();
   redrawBoundsBox();drawLimitsText();
   $('mode').innerHTML=CFG.allow_motion
     ?'<span class="warn">运动模式</span>：「生成并下发」或「下发腕俯仰」都会让真机运动'
-    :'<span class="ok">只读模式</span>：只生成命令；加 --allow-motion 才能下发';
+    :'<span class="ok">只读模式</span>：只生成命令；选择「快速调试」或「全部启动」后可下发';
   solve(false);
-}).catch(()=>{$('mode').textContent='模式未知（按只读处理）';solve(false);});
+  psInit();
+}).catch(()=>{$('mode').textContent='模式未知（按只读处理）';solve(false);psInit();});
 
 function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight,false);}
 addEventListener('resize',resize);resize();redrawBoundsBox();drawLimitsText();solve(false);
@@ -416,19 +575,350 @@ function animate(){
 }
 animate();
 
+// ---------- 预设动作设置器 ----------
+const PS={steps:[],sel:-1,presets:[],poll:null,stopRequested:false};
+
+function psMsg(text,kind){
+  const el=$('psOut');el.innerHTML='';
+  const sp=document.createElement('span');
+  if(kind) sp.className=kind;
+  sp.textContent=text;
+  el.appendChild(sp);
+}
+function psNum(id,label,lo,hi){
+  const v=Number($(id).value);
+  if(!Number.isFinite(v)) throw new Error(label+' 必须是数字');
+  if(lo!==undefined && (v<lo||v>hi)) throw new Error(label+' 需在 '+lo+'~'+hi+' 之间');
+  return v;
+}
+function psReadPoint(){
+  if(['x','y','z','p'].some(k=>!$(k).value.trim()))throw Error('请填完整的目标坐标和俯仰角');
+  return {
+    x:psNum('x','x'),
+    y:psNum('y','y'),
+    z:psNum('z','z'),
+    pitch:psNum('p','pitch')
+  };
+}
+function psFocusFields(){
+  return $('psFocusOn').checked?{focus:Number($('psFocus').value)}:{};
+}
+function psFocusDisplay(){
+  $('psFocusValue').textContent=$('psFocusOn').checked?$('psFocus').value:'保持';
+}
+$('psFocus').oninput=()=>{$('psFocusOn').checked=true;psFocusDisplay();};
+$('psFocusOn').onchange=psFocusDisplay;
+$('psFocusApply').onclick=()=>{
+  const s=PS.steps[PS.sel];
+  if(!s){psMsg('请先选中一个落点','warn');return;}
+  if($('psFocusOn').checked)s.focus=Number($('psFocus').value);
+  else delete s.focus;
+  psRender();
+  psMsg('已更新落点 #'+(PS.sel+1)+' 的聚光设置，请保存预设','ok');
+};
+function psReadTimes(){
+  return {
+    ...psFocusFields(),
+    ...($('psLit').checked?{light:{brightness:psNum('psBri','亮度',0,100),cct:psNum('psCct','色温',0,100)}}:{}),move_ms:Math.round(psNum('psMove','运动时长',200,5000)),
+    hold_ms:Math.round(psNum('psHold','停留时间',0,10000))
+  };
+}
+function psMeta(p){
+  const m=p.metadata||{};
+  PS.metadata=m;
+  $('psDesc').value=m.description||'';
+  $('psAuto').checked=!!m.allow_autonomous;
+  $('psPose').checked=!!m.restore_pose;
+  $('psRestore').checked=!!m.restore_light;
+}
+function psBody(){
+  const name=$('psName').value.trim();
+  return {
+    version:2,metadata:{...PS.metadata,description:$('psDesc').value,allow_autonomous:$('psAuto').checked,restore_pose:$('psPose').checked,restore_light:$('psRestore').checked},name:name,label:($('psLabel').value.trim()||name),
+    loop:$('psLoop').checked,
+    steps:PS.steps.map(s=>({...s}))
+  };
+}
+function psRender(){
+  const box=$('psList');
+  box.innerHTML='';
+  if(!PS.steps.length){
+    const d=document.createElement('div');d.className='sub';d.style.margin='6px 8px';
+    d.textContent='还没有落点。先在左侧拖目标球 / 填坐标，再点「添加当前落点」。';
+    box.appendChild(d);
+  }else{
+    PS.steps.forEach((s,i)=>{
+      const div=document.createElement('div');
+      div.className='item'+(i===PS.sel?' sel':'');
+      const idx=document.createElement('span');idx.className='idx';idx.textContent='#'+(i+1);
+      const xyz=document.createElement('span');xyz.className='xyz';
+      const l1=document.createElement('div');
+      l1.textContent='('+s.x.toFixed(1)+', '+s.y.toFixed(1)+', '+s.z.toFixed(1)+')  pitch '+s.pitch.toFixed(1);
+      const l2=document.createElement('div');l2.className='muted';
+      l2.textContent='运动 '+s.move_ms+' ms · 停留 '+s.hold_ms+' ms · 聚光 '+(s.focus??'保持');
+      xyz.appendChild(l1);xyz.appendChild(l2);
+      const del=document.createElement('button');del.className='mini del';del.textContent='删';
+      del.onclick=ev=>{ev.stopPropagation();psDelete(i);};
+      div.appendChild(idx);div.appendChild(xyz);div.appendChild(del);
+      div.onclick=()=>psSelect(i);
+      box.appendChild(div);
+    });
+  }
+  const total=PS.steps.reduce((a,s)=>a+s.move_ms+s.hold_ms,0);
+  $('psSummary').textContent=PS.steps.length
+    ?('共 '+PS.steps.length+' 个落点，单轮约 '+(total/1000).toFixed(1)+' 秒'+(PS.sel>=0?' · 当前 #'+(PS.sel+1):''))
+    :'';
+  psHighlight(PS.lastPlaying);
+}
+function psHighlight(i){
+  PS.lastPlaying=(i===undefined?-1:i);
+  document.querySelectorAll('#psList .item').forEach((el,k)=>el.classList.toggle('cur',k===PS.lastPlaying));
+}
+function psSelect(i){
+  if(i<0||i>=PS.steps.length) return;
+  PS.sel=i;
+  const s=PS.steps[i];
+  $('x').value=s.x.toFixed(1);$('y').value=s.y.toFixed(1);$('z').value=s.z.toFixed(1);$('p').value=s.pitch.toFixed(1);
+  $('psFocusOn').checked=s.focus!==undefined;
+  $('psFocus').value=s.focus??$('focusTarget').value;
+  psFocusDisplay();
+  $('psLit').checked=!!s.light;
+  if(s.light){$('psBri').value=s.light.brightness;$('psCct').value=s.light.cct;}
+  $('psMove').value=s.move_ms;$('psHold').value=s.hold_ms;
+  psRender();solve(false);
+}
+function psDelete(i){
+  if(i<0||i>=PS.steps.length) return;
+  PS.steps.splice(i,1);
+  if(PS.sel>=PS.steps.length) PS.sel=PS.steps.length-1;
+  psRender();psMsg('已删除落点 #'+(i+1),'warn');
+}
+function psAdd(){
+  try{
+    const p=psReadPoint(),t=psReadTimes();
+    PS.steps.push({...p,...t});
+    PS.sel=PS.steps.length-1;
+    psRender();psMsg('已添加落点 #'+PS.steps.length,'ok');
+  }catch(e){psMsg(e.message,'bad');}
+}
+function psUpdate(){
+  if(PS.sel<0){psMsg('先在列表里点选一个落点','warn');return;}
+  try{
+    const p=psReadPoint(),t=psReadTimes();
+    PS.steps[PS.sel]={...p,...t};
+    psRender();psMsg('已更新落点 #'+(PS.sel+1),'ok');
+  }catch(e){psMsg(e.message,'bad');}
+}
+function psApplyTime(){
+  if(PS.sel<0){psMsg('先在列表里点选一个落点','warn');return;}
+  try{
+    const t=psReadTimes();
+    PS.steps[PS.sel].move_ms=t.move_ms;PS.steps[PS.sel].hold_ms=t.hold_ms;
+    psRender();psMsg('已把时长套用到落点 #'+(PS.sel+1)+'：运动 '+t.move_ms+'ms / 停留 '+t.hold_ms+'ms','ok');
+  }catch(e){psMsg(e.message,'bad');}
+}
+async function psRefreshLibrary(selectName){
+  try{
+    const r=await viewerFetch('/api/presets');
+    const d=await r.json();
+    PS.presets=Array.isArray(d.presets)?d.presets:[];
+  }catch(e){PS.presets=[];}
+  const sel=$('psLibrary'),cur=selectName||sel.value;
+  sel.innerHTML='';
+  const o0=document.createElement('option');o0.value='';
+  o0.textContent=PS.presets.length?'（选择预设）':'（空）';
+  sel.appendChild(o0);
+  for(const p of PS.presets){
+    const o=document.createElement('option');o.value=p.name;
+    o.textContent=p.name+(p.label&&p.label!==p.name?' · '+p.label:'')+'（'+p.steps.length+' 点）';
+    sel.appendChild(o);
+  }
+  if(cur&&PS.presets.some(p=>p.name===cur)) sel.value=cur;
+}
+function psAdjust(requested,steps){
+  const changed=[];
+  steps.forEach((s,i)=>{
+    if(['x','y','z','pitch'].some(k=>s[k]!==requested[i][k]))changed.push(i+1);
+  });
+  if(!changed.length)return '';
+  if(JSON.stringify(PS.steps)===JSON.stringify(requested)){
+    PS.steps=steps;
+    psRender();
+    if(PS.sel>=0)psSelect(PS.sel);
+  }
+  return ' · 已调整落点 '+changed.join('、');
+}
+async function psSave(){
+  const body=psBody();
+  if(!body.name) throw new Error('先填预设名称');
+  if(!body.steps.length) throw new Error('至少需要一个落点');
+  const r=await viewerFetch('/api/presets',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify(body)});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok||d.error) throw new Error(d.error||('HTTP '+r.status));
+  const adjusted=psAdjust(body.steps,d.preset.steps);
+  await psRefreshLibrary(d.preset.name);
+  psMsg('已保存到预设库：'+d.preset.name+'（'+d.preset.steps.length+' 个落点）'+adjusted,'ok');
+  return d.preset;
+}
+function psLoad(){
+  const name=$('psLibrary').value;
+  const p=PS.presets.find(x=>x.name===name);
+  if(!p){psMsg('先在下拉框里选一个预设','warn');return;}
+  $('psName').value=p.name;
+  $('psLabel').value=p.label||p.name;
+  $('psLoop').checked=!!p.loop;
+  psMeta(p);PS.steps=p.steps.map(s=>({...s}));
+  PS.sel=PS.steps.length?0:-1;
+  psRender();
+  if(PS.sel>=0) psSelect(0);
+  psMsg('已载入预设 '+p.name+'（'+p.steps.length+' 个落点）','ok');
+}
+function psExport(){
+  const body=psBody();
+  if(!body.steps.length){psMsg('还没有落点，不能导出','warn');return;}
+  if(!body.name){psMsg('先填预设名称','warn');return;}
+  const blob=new Blob([JSON.stringify(body,null,2)+'\n'],{type:'application/json'});
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(blob);
+  a.download=body.name+'.json';
+  document.body.appendChild(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+  psMsg('已导出文件：'+a.download,'ok');
+}
+async function psImportFile(file){
+  if(!file) return;
+  let data;
+  try{data=JSON.parse(await file.text());}
+  catch(e){psMsg('导入失败：不是合法的 JSON 文件','bad');return;}
+  if(!data||!Array.isArray(data.steps)||!data.steps.length){psMsg('导入失败：文件里没有 steps 落点列表','bad');return;}
+  if(data.steps.some(s=>!s||typeof s!=='object'||('focus' in s&&(!Number.isInteger(s.focus)||s.focus<0||s.focus>800)))){
+    psMsg('导入失败：请检查落点，聚光值应为 0–800 的整数','bad');return;
+  }
+  const nums=s=>[s.x,s.y,s.z,s.pitch].map(Number);
+  if(data.steps.some(s=>nums(s).some(v=>!Number.isFinite(v)))){psMsg('导入失败：落点坐标不是数字','bad');return;}
+  $('psName').value=String(data.name||file.name.replace(/\.json$/i,''));
+  $('psLabel').value=String(data.label||$('psName').value);
+  $('psLoop').checked=!!data.loop;
+  psMeta(data);PS.steps=data.steps.map(s=>({
+    ...('focus' in s?{focus:s.focus}:{}),...(s.light?{light:s.light}:{}),x:Number(s.x),y:Number(s.y),z:Number(s.z),pitch:Number(s.pitch),
+    move_ms:Math.round(Number(s.move_ms)||800),hold_ms:Math.round(Number(s.hold_ms??300))
+  }));
+  PS.sel=0;
+  psRender();
+  psSelect(0);
+  try{
+    await psSave();
+    psMsg('已导入并加入预设库：'+$('psName').value,'ok');
+  }catch(e){psMsg('已导入编辑器，但保存到预设库失败：'+e.message,'bad');}
+}
+function psStartPoll(){
+  if(PS.poll) return;
+  PS.poll=setInterval(psTick,250);
+  psTick();
+}
+function psStopPoll(){
+  if(PS.poll){clearInterval(PS.poll);PS.poll=null;}
+}
+function renderStepLog(st){
+  let log=$('psStepLog');
+  if(!log){
+    const detail=document.createElement('details');
+    detail.innerHTML='<summary>落点执行日志</summary><pre id="psStepLog" style="max-height:240px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere"></pre>';
+    $('psPlay').parentElement.after(detail);
+    log=$('psStepLog');
+  }
+  const text=(st.log||[]).join('\n') || '暂无执行记录';
+  if(log.textContent!==text){log.textContent=text;log.scrollTop=log.scrollHeight;}
+}
+async function psTick(){
+  let st;
+  try{
+    const r=await viewerFetch('/api/presets/status');
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    st=await r.json();
+  }catch(e){psStopPoll();return;}
+  renderStepLog(st);
+  if(st.state==='playing'){
+    psMsg('播放中：「'+st.name+'」第 '+(st.index+1)+' / '+st.total+' 个落点…','ok');
+    psHighlight(st.index);
+  }else{
+    psStopPoll();psHighlight(-1);
+    if(PS.stopRequested){
+      PS.stopRequested=false;psMsg('已停止播放','warn');
+    }else if(st.state==='error'){
+      psMsg('播放中断：'+(st.error||'未知错误'),'bad');
+    }else if(st.name){
+      psMsg('播放结束：「'+st.name+'」（'+st.total+' 个落点）','ok');
+    }
+  }
+}
+async function psPlay(){
+  if(!CFG.allow_motion){
+    psMsg('只读模式：选择「快速调试」或「全部启动」后可真机播放','warn');return;
+  }
+  const body=psBody();
+  if(!body.name){psMsg('先填预设名称','warn');return;}
+  if(!body.steps.length){psMsg('还没有落点，先添加落点','warn');return;}
+  try{
+    const r=await viewerFetch('/api/presets/play',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    if(!r.ok||d.error){psMsg('播放失败：'+(d.error||('HTTP '+r.status)),'bad');return;}
+    PS.stopRequested=false;
+    psMsg('开始播放「'+d.name+'」（共 '+d.total+' 个落点）'+psAdjust(body.steps,d.steps),'ok');
+    psStartPoll();
+  }catch(e){psMsg('请求失败：'+e.message,'bad');}
+}
+async function psStop(){
+  PS.stopRequested=true;
+  try{await viewerFetch('/api/presets/stop',{method:'POST'});}catch(e){}
+  psStartPoll();
+}
+async function psInit(){
+  await psRefreshLibrary();
+  psRender();
+  try{
+    const r=await viewerFetch('/api/presets/status');
+    if(r.ok){
+      const st=await r.json();
+      renderStepLog(st);
+      if(st.state==='playing') psStartPoll();
+    }
+  }catch(e){}
+}
+$('psAdd').onclick=psAdd;
+$('psUpdate').onclick=psUpdate;
+$('psApplyTime').onclick=psApplyTime;
+$('psLoad').onclick=psLoad;
+$('psSave').onclick=async()=>{try{await psSave();}catch(e){psMsg('保存失败：'+e.message,'bad');}};
+$('psExport').onclick=psExport;
+$('psImport').onclick=()=>$('psFile').click();
+$('psFile').addEventListener('change',()=>{
+  const f=$('psFile').files[0];
+  $('psFile').value='';
+  psImportFile(f);
+});
+$('psPlay').onclick=psPlay;
+$('psStop').onclick=psStop;
+
 // 本地自动化调试用的只读钩子（CDP 端到端验证拖拽/下发）
 window.__armViewer={
+  presets:()=>({steps:PS.steps.map(s=>({...s})),sel:PS.sel,name:$('psName').value,label:$('psLabel').value,loop:$('psLoop').checked}),
+  presetAdd:psAdd,presetUpdate:psUpdate,presetSelect:psSelect,presetDelete:psDelete,
+  presetBody:psBody,presetInit:psInit,
   values:()=>({x:+$('x').value,y:+$('y').value,z:+$('z').value,pitch:+$('p').value}),
   targetScreen:()=>{
     const v=targetSphere.position.clone().project(camera),r=$('c').getBoundingClientRect();
     return {x:r.left+(v.x+1)/2*r.width,y:r.top+(1-v.y)/2*r.height};
   },
   solve:()=>solve(false),send:()=>solve(true),cfg:()=>CFG,
+  targetJoints:()=>({...lastTarget}),
   wristPreview:wristPreview,
   wristValue:()=>+$('wristNum').value,
   shadeTip:()=>armTgt.g.children[armTgt.g.children.length-1].position.toArray(),
   shadeAlign:()=>{  // 灯罩粗端(+Y)与光轴(p2->p3)的点积，应为 +1
-    const j=lastTarget||desiredJoints,p=fk(j);
+    const j=lastTarget,p=fk(j);
     const axis=new THREE.Vector3().subVectors(p[3],p[2]).normalize();
     const up=new THREE.Vector3(0,1,0).applyQuaternion(
       armTgt.g.children[armTgt.g.children.length-1].quaternion);
@@ -438,7 +928,7 @@ window.__armViewer={
 };
 
 let err=false;
-addEventListener('error',()=>{if(!err){err=true;$('out').textContent='three.js 加载失败：请检查网络后刷新。';}});
+addEventListener('error',()=>{if(!err){err=true;$('out').textContent='3D 页面出错，请刷新后检查本机服务。';}});
 </script>
 </body>
 </html>

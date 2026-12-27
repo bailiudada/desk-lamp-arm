@@ -1,0 +1,63 @@
+{
+  "version": 2,
+  "name": "yaotou",
+  "label": "摇头晃脑",
+  "loop": false,
+  "steps": [
+    {
+      "x": 8.2,
+      "y": -18.8,
+      "z": 25.6,
+      "pitch": -30.0,
+      "move_ms": 500,
+      "hold_ms": 50
+    },
+    {
+      "x": 8.7,
+      "y": 15.7,
+      "z": 25.6,
+      "pitch": -30.0,
+      "move_ms": 500,
+      "hold_ms": 50
+    },
+    {
+      "x": 8.1,
+      "y": -18.9,
+      "z": 25.8,
+      "pitch": -30.0,
+      "move_ms": 500,
+      "hold_ms": 50
+    },
+    {
+      "x": 8.1,
+      "y": 14.9,
+      "z": 26.7,
+      "pitch": -30.0,
+      "move_ms": 500,
+      "hold_ms": 50
+    },
+    {
+      "x": 8.4,
+      "y": -15.2,
+      "z": 25.5,
+      "pitch": -30.0,
+      "move_ms": 500,
+      "hold_ms": 50
+    },
+    {
+      "x": 24.8,
+      "y": -2.0,
+      "z": 28.1,
+      "pitch": -30.0,
+      "move_ms": 800,
+      "hold_ms": 50
+    }
+  ],
+  "metadata": {
+    "description": "摇头晃脑",
+    "enabled": true,
+    "allow_autonomous": true,
+    "restore_pose": false,
+    "restore_light": false
+  }
+}

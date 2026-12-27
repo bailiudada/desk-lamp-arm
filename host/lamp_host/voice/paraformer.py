@@ -145,12 +145,47 @@ class VoiceCancelled(RuntimeError):
     """已由本地控制面板停止。"""
 
 
-def task_failure(header):
+STREAMING = "qwen-audio-3.1-asr-flash-streaming"
+FALLBACK = "paraformer-realtime-v2"
+
+
+def parameters(model, rate, silence, words, vocabulary_id):
+    args = dict(format="pcm", sample_rate=rate, language_hints=["zh"],
+                max_sentence_silence=silence)
+    if model == STREAMING:
+        args["vocabulary"] = words
+        args["multi_threshold_mode_enabled"] = False
+    else:
+        args["disfluency_removal_enabled"] = True
+        if vocabulary_id:
+            args["vocabulary_id"] = str(vocabulary_id)
+    return args
+
+
+def start_task(ws, config, model, args):
+    url, key = config
+    sock = open_websocket(ws, url, key)
+    try:
+        task_id = uuid.uuid4().hex
+        sock.send(frame("run-task", task_id, {
+            "task_group": "audio", "task": "asr", "function": "recognition",
+            "model": model, "parameters": args, "input": {},
+        }))
+        header = json.loads(sock.recv())["header"]
+        if header.get("task_id") != task_id or header.get("event") != "task-started":
+            raise task_failure(header, model)
+        return sock, task_id
+    except Exception:
+        sock.close(timeout=0)
+        raise
+
+
+def task_failure(header, model=STREAMING):
     code = header.get("error_code", "unexpected_event")
     if code == "NO_VALID_AUDIO_ERROR":
         return NoSpeech("没有收到有效语音")
     if code == "AccessDenied.Unpurchased":
-        return RuntimeError("百炼尚未开放 Paraformer 实时识别权限（AccessDenied.Unpurchased）。请在华北2（北京）的默认业务空间开通 paraformer-realtime-v2")
+        return RuntimeError(f"百炼未开通 {model}（AccessDenied.Unpurchased）")
     if re.search(r"TIMEOUT|THROTTL|SERVICE_UNAVAILABLE|INTERNAL_ERROR|SERVER_ERROR|SYSTEM_BUSY", str(code), re.I):
         return VoiceConnectionTimeout(f"百炼语音任务暂不可用（{code}）")
     return RuntimeError(f"云语音任务失败（{code}）")
@@ -158,11 +193,14 @@ def task_failure(header):
 
 @contextmanager
 def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_listening=None,
-              vocabulary_id: str | None = None, max_sentence_silence: int = 700):
+              vocabulary_id: str | None = None, max_sentence_silence: int = 1500,
+              model=STREAMING, hotwords=None, on_model=None):
     import sounddevice as audio
     import websocket
 
-    url, key = config
+    from .hotwords import vocabulary
+    if model not in (STREAMING, FALLBACK):
+        raise ValueError("未知的语音识别模型")
     rate = 16000
     try:
         audio.check_input_settings(device=microphone, channels=1, dtype="int16", samplerate=rate)
@@ -171,7 +209,6 @@ def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_li
             rate = int(audio.query_devices(microphone, "input")["default_samplerate"])
         except (ValueError, audio.PortAudioError):
             raise RuntimeError("无法打开麦克风，请检查 Windows 的输入设备") from None
-    task_id = uuid.uuid4().hex
     results = queue.Queue()
     task_done = threading.Event()
     socket = None
@@ -192,59 +229,72 @@ def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_li
                 if header.get("task_id") != task_id:
                     continue
                 if header["event"] == "task-failed":
-                    raise task_failure(header)
+                    raise task_failure(header, selected)
                 if header["event"] == "task-finished":
                     break
                 if header["event"] == "result-generated":
-                    final = final_sentence(event)
-                    if final:
-                        results.put((final, arrived_at))
-                    else:
-                        sentence = event.get("payload", {}).get("output", {}).get("sentence") or {}
-                        if sentence.get("text"):
+                    sentence = event.get("payload", {}).get("output", {}).get("sentence") or {}
+                    if sentence.get("text") and not sentence.get("heartbeat"):
+                        final = final_sentence(event)
+                        if not final:
                             partials += 1
-        except (RuntimeError, ValueError, OSError, websocket.WebSocketException) as exc:
+                        results.put((sentence.get("sentence_id"), final, arrived_at))
+        except (RuntimeError, ValueError, KeyError, TypeError, OSError, websocket.WebSocketException) as exc:
             results.put(exc)
         finally:
             task_done.set()
 
     try:
         ensure_active()
+        silence = max(200, min(6000, int(max_sentence_silence)))
         try:
-            socket = open_websocket(websocket, url, key)
-        except websocket.WebSocketBadStatusException as exc:
-            if exc.status_code >= 500 or exc.status_code == 429:
-                raise VoiceConnectionTimeout(f"百炼连接暂不可用（HTTP {exc.status_code}）") from None
-            raise RuntimeError(f"云语音握手失败（HTTP {exc.status_code}）") from None
-        except TimeoutError:
-            raise VoiceConnectionTimeout("连接百炼语音超时") from None
-        sentence_silence = max(200, min(6000, int(max_sentence_silence)))
-        asr_params = {
-            "format": "pcm", "sample_rate": rate, "language_hints": ["zh"],
-            # 350ms 对正常说话的停顿太短，会把一条口令切成"第二。""那这个。"这种碎片；
-            # 700ms 能收完整句，同时断句延迟仍在可接受范围。
-            "max_sentence_silence": sentence_silence,
-            "disfluency_removal_enabled": True,
-        }
-        if vocabulary_id:
-            # 热词表：开灯/关灯/点个头/摇头/调低一点 等固件动作和控灯口令
-            asr_params["vocabulary_id"] = str(vocabulary_id)
-        socket.send(frame("run-task", task_id, {
-            "task_group": "audio", "task": "asr", "function": "recognition",
-            "model": "paraformer-realtime-v2",
-            "parameters": asr_params,
-            "input": {},
-        }))
-        started = json.loads(socket.recv())["header"]
-        if started.get("task_id") != task_id or started.get("event") != "task-started":
-            raise task_failure(started)
-        # 给 12 秒录音和后续收尾留余量，避免空闲时接收线程先超时。
+            words = hotwords() if hotwords else vocabulary()
+        except (OSError, ValueError, TypeError, KeyError):
+            words = vocabulary()
+        reason = ""
+        # 只在麦克风采集前切换服务，避免同一句话触发两次动作。
+        for selected in dict.fromkeys((model, FALLBACK)):
+            ensure_active()
+            args = parameters(selected, rate, silence, words, vocabulary_id)
+            try:
+                socket, task_id = start_task(websocket, config, selected, args)
+                break
+            except (RuntimeError, OSError, websocket.WebSocketException) as exc:
+                if selected == FALLBACK or isinstance(exc, NoSpeech):
+                    raise
+                reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+        if on_model:
+            on_model(selected, len(args.get("vocabulary", {})), silence, reason)
+        elif reason:
+            print(f"[ASR] {reason}，已回退到 {selected}", flush=True)
+        # 给录音和后续收尾留余量，避免空闲时接收线程先超时。
         socket.settimeout(16)
         receiver = threading.Thread(target=receive, daemon=True)
         receiver.start()
         block = rate // 25
-        result = None
+        segments = {}
+        pending = False
+        end_ms = None
+        arrived_at = None
+        sent_ms = 0
         peak = 0
+
+        def collect():
+            nonlocal pending, end_ms, arrived_at
+            while True:
+                try:
+                    result = results.get_nowait()
+                except queue.Empty:
+                    return
+                if isinstance(result, Exception):
+                    raise result
+                sid, final, arrived = result
+                pending = final is None
+                if final:
+                    text, end_ms = final
+                    segments[sid if sid is not None else ("end", end_ms, text)] = text
+                    arrived_at = arrived
+
         with audio.RawInputStream(device=microphone, samplerate=rate, channels=1,
                                   dtype="int16", blocksize=block, latency="low") as stream:
             ensure_active()
@@ -261,38 +311,34 @@ def recognize(config, microphone=None, *, manual_submit=True, cancel=None, on_li
                 pcm, overflowed = stream.read(block)
                 if overflowed:
                     raise RuntimeError("麦克风采集溢出，请重说")
-                try:
-                    result = results.get_nowait()
-                except queue.Empty:
-                    packet = bytes(pcm)
-                    samples = array("h", packet)
-                    peak = max(peak, max(samples, default=0), -min(samples, default=0))
-                    socket.send_binary(packet)
-                    continue
-                break
-        if isinstance(result, Exception):
-            raise result
-        socket.send(frame("finish-task", task_id, {"input": {}}))
-        if result is None:
-            until = time.monotonic() + 2
-            while result is None and time.monotonic() < until:
-                ensure_active()
-                try:
-                    result = results.get(timeout=0.1)
-                except queue.Empty:
-                    pass
-            if result is None:
-                raise NoSpeech(f"未收到完整语音口令（麦克风峰值 {peak}/32768，"
-                               f"云端中间结果 {partials} 条）")
+                packet = bytes(pcm)
+                samples = array("h", packet)
+                peak = max(peak, max(samples, default=0), -min(samples, default=0))
+                collect()
+                if task_done.is_set():
+                    break
+                socket.send_binary(packet)
+                sent_ms += len(samples) * 1000 / rate
+                # 云端可能提前分句，按音频时间补足剩余静音，不再额外等待整个阈值。
+                if segments and not pending and (end_ms is None or sent_ms >= end_ms + silence):
+                    break
         ensure_active()
-        if isinstance(result, Exception):
-            raise result
-        (text, end_ms), arrived_at = result
+        if not task_done.is_set():
+            socket.send(frame("finish-task", task_id, {"input": {}}))
+        until = time.monotonic() + 3
+        while not task_done.wait(.05):
+            ensure_active()
+            if time.monotonic() >= until:
+                raise VoiceConnectionTimeout("语音任务收尾超时，未提交不完整口令")
+        collect()
+        ensure_active()
+        if not segments or pending:
+            raise NoSpeech(f"未收到完整语音口令（麦克风峰值 {peak}/32768，云端中间结果 {partials} 条）")
+        text = "".join(segments.values())
         speech_end = started_at + end_ms / 1000 if end_ms is not None else None
         if speech_end is not None and speech_end > arrived_at:
             speech_end = None
         yield text, arrived_at, speech_end
-        task_done.wait(0.3)
     except websocket.WebSocketTimeoutException:
         raise VoiceConnectionTimeout("等待百炼语音响应超时") from None
     except NoSpeech:
