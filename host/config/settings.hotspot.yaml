@@ -1,3 +1,69 @@
 # 启动菜单使用此地址，其他设置继承同目录 settings.yaml。
 device:
-  host: 172.20.10.10
+  host: 192.168.43.40
+panel:
+  port: 8081
+
+world:
+  # 实际桌面仍为 Z=0。原肩高 9.3 + 垫座 15.5，已包含固件 L1。
+  shoulder_height_cm: 24.8
+  # 两组实测拟合，详见 docs/坐标系规范.md 1.6、1.7。ESP32 L4=17.70 仍是协议参考长度。
+  # 从腕轴到小口中心，分别沿实际光轴、垂直于光轴向上投影。光轴比固件 CD 向下倾。
+  outlet_length_cm: 2.27
+  outlet_pitch_deg: -25.32
+  outlet_offset_cm: 1.92
+  # 从底座后方向前看，出光口相对舵机中线偏右；随底座一起旋转。
+  outlet_right_cm: 3.0
+
+safety:
+  # 同等高度下优先使用两次桌面验证之间的腕角，照射和跟踪共用，手动控制不受影响。
+  illumination_wrist_preference_deg: [-49.2, -23.8]
+  # 仅自动照射、光斑微调、跟踪。为装配粗测多留 2.5 cm，并复核四轴终点偏差的组合。
+  illumination_shade_margin_cm: 2.5
+  illumination_joint_margin_deg: 5.0
+  # 右偏 3 cm 的光源在侧向可越过 X=0。水平范围由连杆和偏心量给出外包界，
+  # 各点还须通过精确逆解、硬关节限位和整段灯罩防撞。
+  pose_bounds:
+    x: [-3.0, 37.6]
+    y: [-37.6, 37.6]
+    pitch: [-90.0, 90.0]
+  # 仅本机已确认上方空间。手动面板按肩高及实际臂展计算上限，预设仍限 34.2 cm。
+  manual_full_height: true
+  # 自动照射在常规范围没有安全解时才向上搜索，不使用手动上限。
+  illumination_fallback_z_cm: 42.0
+  # 自动照射、微调和跟踪。总装固定罩 + 12 片活动罩的外包络，沿光轴朝目标展开。
+  shade:
+    radius_cm: 14.0        # 大口外半径，向上取整包住固定罩
+    length_cm: 16.0        # 光源到大口的前向距离
+    rear_radius_cm: 4.7    # 小口含固定圈，非 LED 板半径
+    back_cm: 0.6           # 超出光源背面的长度
+    # 上部原底座仍估计为半径 8、高 10 cm。总高从桌面量起，包含垫座。
+    base_radius_cm: 8.0
+    base_height_cm: 25.5
+    # 长边沿 X，转轴离正前方短边 8 cm。盒中心在转轴后 5 cm。
+    riser:
+      length_cm: 26.0
+      width_cm: 16.5
+      height_cm: 15.5
+      center_offset_cm: 5.0
+      yaw_deg: 180.0
+    clearance_cm: 2.0
+    min_height_cm: 16.0
+
+calibration:
+  # Astra Pro 彩色内参，沿用 640×480 的实测值。
+  color_intrinsics: [599.89, 599.89, 369.33, 234.98]
+
+vision:
+  detector: yolo11l.pt
+  depth:
+    # 保留 3 m 内的深度点，供远处物品和人体定位。
+    max_range_cm: 300
+
+# 本机演示计时。久坐提醒沿用公共设置。
+reminders:
+  interval_s: 10
+  lean: {after_s: 10, cooldown_s: 30}
+  down: {after_s: 10, cooldown_s: 30}
+  phone: {after_s: 10, cooldown_s: 30}
+  demo_nod: true

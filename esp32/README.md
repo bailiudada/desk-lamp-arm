@@ -151,15 +151,15 @@ PC 发 event hunch 3（或 0x34 帧）
 
 ### 5.2 关节与连杆
 
-| 关节 | 舵机 ID | 角度范围 | 作用 |
+| 关节 | 舵机 ID | 角度或位置范围 | 作用 |
 |---|---|---|---|
 | 底座 | 6 | −90 ~ 90 | 左右旋转 |
 | 肩 | 5 | 0 ~ 180 | 0° 水平前伸，90° 竖直 |
 | 肘 | 4 | −90 ~ 90 | 抬臂高度 |
 | 腕俯仰 | 3 | −90 ~ 90 | 灯头俯仰 |
-| 腕转 | 2 | −90 ~ 90 | 灯头自转 |
+| 聚光 | 2 | 上位机总线位置 0–900 | 独立控制灯罩收缩 |
 
-- 舵机位置换算：`position = 125 + angle × 750 / 180`。
+- 3–6 号舵机按 `position = 125 + angle × 750 / 180` 换算。改装后的 2 号舵机使用 `servo 2 POS T` 直接指定位置，每格约 0.24°。
 - 连杆：`L1=2.89`、`L2=10.43`、`L3=8.90`、`L4=17.70`（cm）；`L4` 支持运行时 `cfg l4` 标定。
 - 逆解为肘部向下分支，带可达性与关节限位检查；`pitch` 允许在可达范围内退让，响应中报告实际俯仰。
 - 正解与逆解自洽（`FK(IK(pose)) == pose`）。
@@ -167,7 +167,7 @@ PC 发 event hunch 3（或 0x34 帧）
 ### 5.3 安全行为
 
 - 关节硬限位与逆解不可达直接拒绝，返回对应 `ArmResult` 与 `ERR` 哨兵。
-- `stop` 立即停止并回读位置；`sync` 用五只舵机位置反解关节角并更新位姿。
+- `stop` 停止四轴运动，不能中止已经发送给 2 号舵机的独立调焦命令。`sync` 读取 3–6 号舵机位置，反解关节角并更新位姿。
 - 上电后位姿未同步时拒绝运动（`pose_known` 标志）。
 - 位姿为指令值，非闭环反馈；需要精确对准前先 `sync`。
 
@@ -178,14 +178,14 @@ PC 发 event hunch 3（或 0x34 帧）
 ### 6.1 分层
 
 - `LightDriver`（`hal/LightDriver.*`）：输出层。
-  - `UartLightDriver`：UART2（TX=32/RX=33，9600），向 ESP32-C3 灯板发送定长 7 字节帧。
-  - `I2cLightDriver`：备用，SDA=17/SCL=16。
+  - `UartLightDriver` 通过 UART2（TX=32/RX=33，9600）向 ESP32-C3 灯板发送定长 7 字节帧。亮度范围为 0–200。
+  - 备用 `I2cLightDriver` 使用 SDA=17/SCL=16，亮度范围保持 0–100。
   - `NullLightDriver`：无硬件时记录状态。
 - `LightController`（`app/LightController.*`）：效果层。
-  - 静态目标：5ms 步进渐变（每步 2%，全程约 250ms）。
+  - 静态调光每 10 ms 最多变化 4 格，亮度从 0 到 200 的渐变约需 500 ms。离开场景时立即切换到指定静态值。
   - 预设：`LightPreset`（Off/Night/WarmLow/WarmMid/Neutral/Focus/Alert）。
   - 场景：`setScene(modeId, bri)` 直接下发场景帧；场景期间停止下发渐变帧，由灯板自己播放动画；收到 `setTarget`（如 `light`）时退出场景并立即补发静态帧。
-  - 呼吸/闪烁：`setBreathing` 在静态亮度上叠加 ±14%（周期 3s）；`flash` 以 110ms 半周期闪烁用于提醒。
+  - `breath` 由灯板生成呼吸灯效，主控的 `flash` 以 110 ms 半周期闪烁用于提醒。
 
 ### 6.2 帧格式与命令
 
@@ -197,6 +197,9 @@ PC 发 event hunch 3（或 0x34 帧）
 - `CCT` 0=最暖、100=最冷；灯板内部 `warmth = 100 - CCT`。
 - 场景编号：0 white、1 warm、2 night、3 breath、4 rainbow、5 ocean、6 warning、7 sleep（与灯板 `kModes` 一致）。
 - 命令：`light BRI CCT`（静态）、`lightmode NAME BRI`（场景）。
+- `BRI` 用一个字节传递亮度原值，范围 0–200。亮度 0 关灯，`breath` 和 `rainbow` 开启时分别固定为 35 和 60。旧命令、快捷档、预设与表演保留原值，超过 200 的亮度指令会被拒绝。
+- 主控 `status` 在 `light:` 行报告 `bri_max=200`。旧主控未提供 `bri_max` 时，上位机按 0–100 处理。这个标识只说明主控支持的范围。
+- 升级时先烧录 ESP32-C3 灯板，再烧录 ESP32 主控，最后重启上位机。灯板 USB 仅用于烧录，禁止与外部 5V 并接。白光 200 档时 24 颗灯珠估算约需 1.13 A，建议灯板单独使用 5 V、至少 2 A 的稳压电源并与主控共地。详见[硬件与接线](../docs/硬件与接线.md)第七节。
 - 灯板没有回执：`OK light` / `OK lightmode` 表示主控已接受并发出帧；`status` 中 `module=present` 仅表示驱动已启用。
 
 ---
@@ -220,13 +223,14 @@ PC 发 event hunch 3（或 0x34 帧）
 | `status` | 全局状态（模式、位姿、灯光、网络、客户端数） |
 | `pose X Y Z PITCH [T]` | 世界系绝对位姿运动（cm / 度 / 毫秒） |
 | `joint B S E W [T]` | 四关节绝对角度（底座/肩/肘/腕俯仰） |
-| `roll DEG [T]` | 腕转（2 号舵机） |
+| `roll DEG [T]` | 旧版 2 号舵机角度映射，改装机调焦使用 `servo 2 POS T` |
+| `servo 2 POS T` | 调节灯罩聚散，上位机允许位置 0–900，运动时长 200–5000 ms |
 | `servo [ID POS [T]]` | 回读全部或单舵机位置直控（0..1000） |
 | `scan [起ID] [止ID]` | 总线探测 |
 | `get` / `diag` / `sync` | 位姿 / 自检 / 回读并同步 |
 | `home [T]` / `stop` | 回零 / 立即停止 |
-| `light BRI CCT` | 静态亮度/色温 0..100 |
-| `lightmode NAME BRI` | 场景灯效（white/warm/night/breath/rainbow/ocean/warning/sleep） |
+| `light BRI CCT` | UART 灯板亮度 0–200，色温 0–100，均为整数 |
+| `lightmode NAME BRI` | 场景灯效（white/warm/night/breath/rainbow/ocean/warning/sleep），亮度 0 退出并关灯 |
 | `actions` / `action NAME` | 动作表 / 播放动作 |
 | `mode [NAME]` | 查询或设置模式 |
 | `event TYPE [X Y Z]` | 投递事件（object/lost/hunch/posture/voice/voiceend） |
@@ -257,7 +261,7 @@ PC 发 event hunch 3（或 0x34 帧）
 | `0x20` | 世界坐标绝对运动 |
 | `0x21` | 查询位姿 |
 | `0x22` | 关节角绝对运动 |
-| `0x23` | 灯光设定 |
+| `0x23` | 灯光设定，负载为亮度与色温各 1 字节，范围同 `light` |
 | `0x24` | 立即停止 |
 | `0x25` | 回读并同步位姿 |
 | `0x30` / `0x31` | 播放动作 / 动作列表 |

@@ -18,6 +18,9 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ..world import ArmGeometry
+from ..link.light import LEGACY_MAX
+
 # 固件 textPose() / textStatus() 的实际输出（见 esp32/src/app/CommandService.cpp）
 _RE_STATE = re.compile(r"state\s*=\s*([A-Za-z]+)", re.I)
 _RE_POSE = re.compile(
@@ -170,6 +173,7 @@ class StatusCache:
             "action": getattr(st, "action", "") or "",
             "light": {
                 "brightness": int(getattr(st, "light_bri", 0) or 0),
+                "bri_max": getattr(st, "bri_max", LEGACY_MAX),
                 "cct": int(getattr(st, "light_cct", 50) or 0),
                 "module": getattr(st, "light_module", "") or "",
             },
@@ -185,8 +189,14 @@ class StatusCache:
             lines = self.link._cmd("get")
             parsed = parse_pose_text(lines)
             if parsed:
-                pose = {k: parsed[k] for k in ("x", "y", "z", "pitch") if k in parsed}
                 joints = parsed.get("joints") or {}
+                if parsed.get("pose_known") and status["pose_known"]:
+                    axes = ("x", "y", "z", "pitch")
+                    geometry = getattr(self.link, "geometry", None)
+                    if not isinstance(geometry, ArmGeometry):
+                        geometry = ArmGeometry(getattr(self.link, "desk_height_cm", 0.0))
+                    tip = geometry.desk_pose(tuple(parsed[k] for k in axes), base_deg=joints.get("base"))
+                    pose = dict(zip(axes, (round(value, 1) for value in tip)))
                 ik = parsed.get("ik", "")
                 if parsed.get("state"):
                     status["arm"] = parsed["state"]

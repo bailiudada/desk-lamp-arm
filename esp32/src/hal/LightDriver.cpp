@@ -12,8 +12,8 @@ namespace learm {
  *
  * 帧：A5 5A 04 CMD A B SUM
  *     头部 2 字节 + 长度 1 字节（= 命令+数据+校验）+ 命令字 + 两个数据字节 + 校验
- *     CMD=0x01：A=亮度，B=色温（0..100）
- *     CMD=0x02：A=灯效编号 0..7，B=亮度（0..100）
+ *     CMD=0x01：A=亮度（0..200），B=色温（0..100）
+ *     CMD=0x02：A=灯效编号 0..7，B=亮度（0..200）
  * 没有回包：这类模块一般只收不发，所以 present_ 在 begin() 时按"已配置"置位，
  * 真正的通断要靠 light 输出的肉眼观察或万用表。
  * ============================================================ */
@@ -51,8 +51,8 @@ void UartLightDriver::encodeMode(uint8_t modeId, uint8_t bri) {
 }
 
 bool UartLightDriver::setMode(uint8_t modeId, uint8_t bri) {
-    if (modeId >= kSceneCount) return false;
-    brightness_ = bri > 100 ? 100 : bri;
+    if (modeId >= kSceneCount || bri > brightnessMax()) return false;
+    brightness_ = bri;
     encodeMode(modeId, brightness_);
     return true;
 }
@@ -67,13 +67,19 @@ bool UartLightDriver::begin() {
     return present_;
 }
 
-void UartLightDriver::setBrightness(uint8_t percent) {
-    brightness_ = percent > 100 ? 100 : percent;
-    encode(brightness_, color_temp_);
+void UartLightDriver::setBrightness(uint8_t value) {
+    apply(value, color_temp_);
 }
 
 void UartLightDriver::setColorTemp(uint8_t percent) {
-    color_temp_ = percent > 100 ? 100 : percent;
+    apply(brightness_, percent);
+}
+
+void UartLightDriver::apply(uint8_t brightness, uint8_t colorTemp) {
+    // 亮度和色温在同一帧下发，避免先用旧色温点亮、再发重复帧。
+    if (brightness > brightnessMax() || colorTemp > 100) return;
+    brightness_ = brightness;
+    color_temp_ = colorTemp;
     encode(brightness_, color_temp_);
 }
 

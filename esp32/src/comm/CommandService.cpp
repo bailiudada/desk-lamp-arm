@@ -9,6 +9,7 @@
 
 #include "../BoardConfig.h"
 #include "../core/ActionLibrary.h"
+#include "LightValue.h"
 
 namespace learm {
 
@@ -170,7 +171,7 @@ void CommandService::onSetJoints(const Frame& f) {
 }
 
 void CommandService::onSetLight(const Frame& f) {
-    if (f.payloadLen() < 2) {
+    if (f.payloadLen() != 2 || f.payload[0] > app_->light().brightnessMax() || f.payload[1] > 100) {
         replyStatus(CMD_SET_LIGHT, ArmResult::InvalidArg);
         return;
     }
@@ -395,11 +396,11 @@ void CommandService::textStatus() {
     textLine("action=%s  step=%u  busy=%s  plays=%u%s%s", ar.current() ? ar.current()->name : "-",
              ar.current() ? ar.stepIndex() : 0, ar.busy() ? "yes" : "no", ar.playCount(),
              ar.lastError() ? "  err=" : "", ar.lastError() ? ar.lastError() : "");
-    textLine("light: out=%u/%u  target=%u/%u  breathing=%s  module=%s",
+    textLine("light: out=%u/%u  target=%u/%u  breathing=%s  module=%s  bri_max=%u",
              app_->light().outputBrightness(), app_->light().outputColorTemp(),
              app_->light().targetBrightness(), app_->light().targetColorTemp(),
              app_->light().breathing() ? "on" : "off",
-             app_->light().present() ? "present" : "NOT CONNECTED");
+             app_->light().present() ? "present" : "NOT CONNECTED", app_->light().brightnessMax());
     textLine("net: %s", app_->net().stateText());
     textLine("cfg: L4=%.2fcm  trim=(%.1f, %.1f, %.1f, %.1f)  source=%s", app_->config().link4_cm,
              app_->config().trim_deg[0], app_->config().trim_deg[1], app_->config().trim_deg[2],
@@ -435,8 +436,9 @@ void CommandService::printHelp() {
     textLine(" get / diag / sync       位姿 / 自检 / 回读对齐");
     textLine(" home [T]                回机械零点");
     textLine(" stop                    立即停止");
-    textLine(" light BRI CCT           亮度/色温 0..100");
+    textLine(" light BRI CCT           亮度 0..%u，色温 0..100", app_->light().brightnessMax());
     textLine(" lightmode NAME BRI      场景灯效: white/warm/night/breath/rainbow/ocean/warning/sleep");
+    textLine("                         亮度 0..%u，0 关灯，breath/rainbow 开启后固定 35/60", app_->light().brightnessMax());
     textLine(" actions                 动作表");
     textLine(" action NAME             播动作：home/nod/shake/look_l/look_r/look_c/");
     textLine("                         alert/greet/sigh/sleep/breathe/near");
@@ -639,15 +641,14 @@ void CommandService::handleTextImpl(char* line) {
     }
 
     if (!strcmp(op, "light")) {
-        if (n < 3) {
-            textFail("用法: light BRI CCT  (0..100)");
+        uint8_t bri, cct;
+        if (n != 3 || !parseLightValue(tok[1], app_->light().brightnessMax(), bri) ||
+            !parseLightValue(tok[2], 100, cct)) {
+            textFail("用法: light BRI CCT  (亮度 0..%u，色温 0..100，均为整数)", app_->light().brightnessMax());
             return;
         }
-        const float bri = num(1, 0.0f);
-        const float cct = num(2, 0.0f);
-        app_->setLight((uint8_t)(bri < 0 ? 0 : (bri > 100 ? 100 : bri)),
-                       (uint8_t)(cct < 0 ? 0 : (cct > 100 ? 100 : cct)));
-        textLine("light bri=%.0f cct=%.0f%s", bri, cct,
+        app_->setLight(bri, cct);
+        textLine("light bri=%u cct=%u%s", bri, cct,
                  app_->light().present() ? "" : "  (调光模块未接入)");
         return;
     }
@@ -655,7 +656,7 @@ void CommandService::handleTextImpl(char* line) {
     if (!strcmp(op, "lightmode")) {
         static const char* const kScenes[] = {"white", "warm", "night", "breath",
                                               "rainbow", "ocean", "warning", "sleep"};
-        if (n < 3) {
+        if (n != 3) {
             textFail("用法: lightmode MODE BRI  (MODE: white/warm/night/breath/rainbow/ocean/warning/sleep)");
             return;
         }
@@ -670,13 +671,13 @@ void CommandService::handleTextImpl(char* line) {
             textFail("未知灯效，可选: white/warm/night/breath/rainbow/ocean/warning/sleep");
             return;
         }
-        const float bri = num(2, -1.0f);
-        if (!(bri >= 0.0f && bri <= 100.0f)) {
-            textFail("亮度须在 0..100");
+        uint8_t bri;
+        if (!parseLightValue(tok[2], app_->light().brightnessMax(), bri)) {
+            textFail("亮度须为 0..%u 的整数", app_->light().brightnessMax());
             return;
         }
-        app_->light().setScene((uint8_t)scene, (uint8_t)bri);
-        textLine("lightmode %s bri=%.0f%s", tok[1], bri,
+        app_->light().setScene((uint8_t)scene, bri);
+        textLine("lightmode %s bri=%u%s", tok[1], app_->light().targetBrightness(),
                  app_->light().present() ? "" : "  (调光模块未接入)");
         return;
     }

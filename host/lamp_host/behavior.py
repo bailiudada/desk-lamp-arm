@@ -3,9 +3,10 @@
 import threading
 import time
 from .aim import plan_pose
-from .world import to_firmware_z
 from .brain.agent import library
 from .brain.brain import Plan, ToolCall
+from .link.focus import FOCUS_COMMANDS, FOCUS_LEVELS, FOCUS_MAX, valid_focus_position
+from .link.light import check_preset_brightness
 from .panel.state import parse_pose_text
 
 
@@ -26,25 +27,26 @@ def confirmed(link):
 
 def set_focus(link, value):
     """ID2 独立运动不体现在 arm.busy 中，等待后用实测位置确认。"""
-    levels = (0, 400, 800)
     tolerance = 8
-    if not ((type(value) is int and value in levels) or value in ("up", "down")):
-        raise ValueError("聚光仅支持 0、400、800 或上下调一档")
+    if not ((type(value) is int and value in FOCUS_COMMANDS) or value in ("up", "down")):
+        raise ValueError(f"聚光仅支持 0、400、{FOCUS_MAX}、旧档 800 或上下调一档")
     current = link.read_focus()
+    if value in ("up", "down") and not valid_focus_position(current):
+        return False, f"聚光实测 {current} 超出 0–{FOCUS_MAX}，请先检查灯罩行程"
     if value == "up":
-        target = next((v for v in levels if v > current + tolerance), 800)
+        target = next((v for v in FOCUS_LEVELS if v > current + tolerance), FOCUS_MAX)
     elif value == "down":
-        target = next((v for v in reversed(levels) if v < current - tolerance), 0)
+        target = next((v for v in reversed(FOCUS_LEVELS) if v < current - tolerance), 0)
     else:
         target = value
-    if abs(current - target) <= tolerance:
+    if valid_focus_position(current) and abs(current - target) <= tolerance:
         return True, f"聚光已在 {target} 档，实测 {current}"
     ms = max(500, 2 * abs(current - target))
     link.preset_focus(target, ms)
     confirmed(link)
     delay(link, ms / 1000 + 0.15)
     actual = link.read_focus()
-    if abs(actual - target) > tolerance:
+    if not valid_focus_position(actual) or abs(actual - target) > tolerance:
         return False, f"聚光未到位，目标 {target}，实测 {actual}"
     return True, f"聚光已调至 {target} 档，实测 {actual}"
 
@@ -95,13 +97,15 @@ def _step(rt, key, index, total, step, requested):
         rejected = []
         while True:
             link._check_sequence()
-            aim = plan_pose(*requested, height=rt.desk_h, bounds=rt.pose_bounds,
+            aim = plan_pose(*requested, geometry=rt.geometry, bounds=rt.pose_bounds,
                             illuminate=False, excluded=rejected)
             x, y, z, pitch = aim.pose
             adjusted = aim.pose != requested
             log(f"{'自动调整' if adjusted else '原位'} 桌面 {aim.pose} 位置偏差 {aim.miss:.2f}cm "
-                f"俯仰变化 {pitch-requested[3]:+.1f}° 固件 Z={to_firmware_z(z, rt.desk_h):.1f}cm")
+                f"俯仰变化 {pitch-requested[3]:+.1f}° 固件 Z={rt.geometry.wire_pose(aim.pose)[2]:.1f}cm")
             phase = "pose"
+            if rt.geometry.shade:
+                link.check_pose_path(rt.geometry.wire_pose(aim.pose))
             lines = link.pose(x, y, z, pitch, step["move_ms"])
             report(phase, lines)
             if link.last_ok:
@@ -139,6 +143,7 @@ def play(rt, key):
         raise RuntimeError(detail or "舵机总线不可用")
     meta = preset.get("metadata", {})
     link = rt.link
+    check_preset_brightness(link, preset["steps"])
     saved = (
         snapshot(link)
         if meta.get("restore_pose") or meta.get("restore_light")
@@ -173,12 +178,11 @@ def run_preset(rt, key):
 def schedule(rt):
     if rt.notice_busy or rt._utter_lock.locked() or rt._stop.is_set():
         return
-    if not hasattr(rt.brain, "decide") or not rt.panel or rt._capture.locked():
+    voice = rt.voice
+    if not hasattr(rt.brain, "decide") or not rt.panel or not voice or rt._capture.locked():
         return
-    if rt.voice and (
-        rt.voice._cancel is not None
-        or rt.voice.phase in ("thinking", "speaking", "connecting")
-    ):
+    if (not voice.speak_reply or voice._cancel is not None
+            or voice.phase in ("thinking", "speaking", "connecting")):
         return
     st = rt.panel.cache.snapshot().get("status") or {}
     if st.get("busy") or st.get("arm") == "MOVING":
@@ -189,21 +193,28 @@ def schedule(rt):
     rt.notice_busy = True
 
     def worker():
+        captured = rt._capture.acquire(False)
+        resume = False
         try:
-            plan = rt.on_utterance("、".join(events), source="reminder")
-            if (
-                plan.reply
-                and plan.confidence
-                and rt.voice
-                and not rt._stop.is_set()
-                and set(events).intersection(rt.senses.due())
-            ):
-                rt.voice.notice(
-                    plan.reply, lambda: bool(set(events).intersection(rt.senses.due()))
-                )
+            if not captured or rt._stop.is_set():
+                return
+            resume = bool(voice._thread and voice._thread.is_alive())
+            if resume:
+                voice.stop()
+                if voice._thread.is_alive():
+                    return
+            rt.on_utterance("、".join(events), source="reminder")
         except Exception as exc:
             print("[提醒]", type(exc).__name__)
         finally:
-            rt.notice_busy = False
+            try:
+                if captured:
+                    try:
+                        if resume and not rt._stop.is_set() and not voice._thread.is_alive():
+                            voice.start()
+                    finally:
+                        rt._capture.release()
+            finally:
+                rt.notice_busy = False
 
     threading.Thread(target=worker, daemon=True, name="reminder").start()

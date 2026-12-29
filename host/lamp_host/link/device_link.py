@@ -16,8 +16,13 @@ import re
 from contextlib import contextmanager
 from threading import Lock, local
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Protocol
+
+from ..aim import Aim, _limits, ik_error, illumination_fallback_limits, pose_ranges, validate_manual_pose
+from ..shade import illumination_guard
+from ..world import ArmGeometry
+from .light import BRIGHTNESS_MAX, LEGACY_MAX, valid_light
 
 
 class Transport(Protocol):
@@ -270,7 +275,7 @@ class ArmState:
         ---- 状态 ----
         arm=IDLE  pose_known=yes  mode=idle  alert_count=0
         action=-  step=0  busy=no  plays=3
-        light: out=60/50  target=60/50  breathing=off  module=present
+        light: out=60/50  target=60/50  breathing=off  module=present  bri_max=200
         net: STA 192.168.1.23
         cfg: L4=17.70cm  trim=(0.0, 0.0, 0.0, 0.0)  source=flash
     """
@@ -289,6 +294,7 @@ class ArmState:
     alert_count: int = 0
     action: str = ""           # 正在播的动作名，空表示没有
     light_module: str = ""     # present / NOT CONNECTED
+    bri_max: int = LEGACY_MAX  # 旧主控不提供上限，超过 100 会被裁剪
     net: str = ""              # "STA 192.168.1.23" / "AP 192.168.4.1"
     l4: float = 0.0
     raw: str = ""
@@ -306,16 +312,19 @@ class DeviceLink:
     """下行命令的唯一入口。"""
 
     def __init__(self, transport: Transport, bounds: dict | None = None,
-                 cmd_timeout: float = 5.0, desk_height_cm: float = 0.0):
+                 cmd_timeout: float = 5.0, desk_height_cm: float = 0.0,
+                 geometry: ArmGeometry | None = None):
         """``desk_height_cm`` 是桌面系→固件系的竖直偏移 h（见 ``lamp_host.world``）。
 
         默认 0 表示调用方传入的已经是固件系坐标（旧行为）。runtime 会传实测值，
         上层（视觉、大模型、面板）因此只谈"桌面系"，灯头才不会整体低一个 h。
         """
         self._t = transport
-        self._bounds = bounds or {}
         self.cmd_timeout = float(cmd_timeout)
-        self.desk_height_cm = float(desk_height_cm)
+        self.geometry = geometry or ArmGeometry(float(desk_height_cm))
+        self._bounds = bounds or {}
+        if self.geometry.shade:
+            self._bounds = pose_ranges(self._bounds, self.geometry)
         self._subs: list[Callable[[Event], None]] = []
         self._reply = local()  # 面板轮询和语音在不同线程，状态查询不能覆盖运动回执。
         self.last_ok = False
@@ -323,6 +332,14 @@ class DeviceLink:
         self._sequence_lock = Lock()
         self.motion_epoch = 0
         self._expected_breathe_abort = None
+
+    @property
+    def desk_height_cm(self):
+        return self.geometry.h
+
+    @desk_height_cm.setter
+    def desk_height_cm(self, value):
+        self.geometry = replace(self.geometry, h=float(value))
 
     @contextmanager
     def motion_sequence(self, epoch=None, *, timeout=8.0, active=None):
@@ -333,8 +350,10 @@ class DeviceLink:
         try:
             self._reply.ticket = ticket
             self._reply.active = active
+            self._reply.illumination_starts = None
             yield
         finally:
+            del self._reply.illumination_starts
             del self._reply.active
             del self._reply.ticket
             self._sequence_lock.release()
@@ -407,6 +426,7 @@ class DeviceLink:
     # ---------------- 内部 ----------------
     def _cmd(self, line: str, timeout: float | None = None) -> list[str]:
         with self._reply_lock:
+            self._reply.illumination_starts = None
             op = line.split()[0].lower()
             if op in ("light","lightmode","servo"):
                 self._check_sequence()
@@ -504,16 +524,53 @@ class DeviceLink:
     def pose(self, x: float, y: float, z: float, pitch: float, ms: int = 1500) -> list[str]:
         """``z`` 是**桌面系**高度（0 = 桌面）。
 
-        越界检查也在桌面系做——``safety.pose_bounds`` 整块都用桌面系表达，
-        这样"最低允许桌面下 2cm"这种话能直接写进配置，不用跟着 h 改。
-        检查完再减 h 换成固件系下发；顺序反了会把桌面上所有点都判成越界。
+        检查真实出光口的桌面系范围，再换算为固件 W 参考点。
         """
         self._check("x", x)
         self._check("y", y)
         self._check("z", z)
         self._check("pitch", pitch)
-        z_fw = z - self.desk_height_cm
-        return self._cmd(f"pose {x:.1f} {y:.1f} {z_fw:.1f} {pitch:.1f} {ms}")
+        wire = self.geometry.wire_pose((x, y, z, pitch))
+        if self.geometry.eccentric:
+            for key, value in zip(("x","y","z","pitch"), self.geometry.desk_pose(wire)):
+                self._check(key, round(value, 1))
+        return self._send_pose(wire, ms)
+
+    def manual_pose(self, pose, ms: int = 1500) -> list[str]:
+        """显式手动位姿。扩展高度仅在动作锁内、通过实测路径检查后使用。"""
+        if not self.geometry.shade:
+            return self.pose(*pose, ms=ms)
+        if not hasattr(self._reply, "ticket"):
+            raise RuntimeError("手动位姿需要在动作队列内执行")
+        target = validate_manual_pose(pose, self._bounds, self.geometry)
+        wire = self.geometry.wire_pose(target)
+        actual = tuple(round(v, 1) for v in self.geometry.desk_pose(wire))
+        validate_manual_pose(actual, self._bounds, self.geometry)
+        self.check_pose_path(wire)
+        return self._send_pose(wire, ms)
+
+    def illuminate(self, aim: Aim, ms: int = 1500) -> list[str]:
+        """仅给自动照射规划使用备用高度。原范围内走普通位姿入口。"""
+        if not aim.height_fallback:
+            if self.geometry.shade:
+                self.check_pose_path(self.geometry.wire_pose(aim.pose), reuse_diag=True, automatic=True)
+            return self.pose(*aim.pose, ms=ms)
+        limits = illumination_fallback_limits(self.geometry, _limits(self._bounds, self.geometry))
+        if not limits:
+            raise ValueError("未启用照射备用高度")
+        wire = self.geometry.wire_pose(aim.pose)
+        actual = self.geometry.desk_pose(wire)
+        for value, sent, (lo, hi) in zip(aim.pose, actual, limits):
+            if not lo <= value <= hi or not lo <= round(sent, 1) <= hi:
+                raise ValueError("照射位姿超出备用范围")
+        if actual[2] > limits[2][1]:
+            raise ValueError("协议换算后的光源高度超过备用上限")
+        # 同一动作锁内，上一条命令的双起点仍可用于发出前复核，避免跟踪重复查总线。
+        self.check_pose_path(wire, reuse_diag=True, automatic=True)
+        return self._send_pose(wire, ms)
+
+    def _send_pose(self, wire, ms):
+        return self._cmd("pose " + " ".join(f"{v:.1f}" for v in wire) + f" {ms}")
 
     def joint(self, base: float, shoulder: float, elbow: float, wrist: float,
               ms: int = 1500) -> list[str]:
@@ -554,16 +611,83 @@ class DeviceLink:
             return False, "舵机总线无回包（5 个舵机都/部分不应答，请检查舵机供电开关与总线插头）"
         return True, ""
 
+    def check_pose_path(self, wire, *, reuse_diag=False, automatic=False):
+        """在动作锁内复核手动或预设位姿，按最终的固件指令计算路径。"""
+        from tools.arm_viewer.kinematics import WorldPose, inverse
+        guard = illumination_guard(self.geometry) if automatic else self.geometry.shade
+        if not guard:
+            return
+        result = inverse(WorldPose(*wire))
+        if not result.ok:
+            raise ValueError(ik_error(result))
+        if not guard.destination_clear(result.joints, self.geometry):
+            raise ValueError("目标位姿的灯罩离桌面或底座过近，未下发")
+        starts = getattr(self._reply, "illumination_starts", None) if reuse_diag else None
+        if not starts:
+            starts = self.illumination_start()
+        clear = (guard.illumination_path(starts, result.joints, self.geometry) if automatic
+                 else all(guard.safe_path(j, result.joints, self.geometry) for j in starts))
+        if not clear:
+            raise ValueError("当前位姿到目标的灯罩路径间隙不足，未下发")
+
+    def illumination_start(self):
+        """同时读轨迹起点和编码器，避免把卡住的关节当作正常到位。"""
+        starts = self._diagnostic_angles(moving=False)
+        if hasattr(self._reply, "ticket"):
+            self._reply.illumination_starts = starts
+        return starts
+
+    def motion_feedback(self):
+        """动作中的只读观测。不能充当规划起点，也不写入任何起点缓存。"""
+        return self._diagnostic_angles(moving=True)
+
+    def _diagnostic_angles(self, *, moving):
+        from tools.arm_viewer.kinematics import JointAngles, link4, within_limits
+        lines = self._cmd("diag", timeout=.7 if moving else 2.0)
+        header = next((s for s in lines if s.startswith("state=")), "")
+        states = ("MOVING", "IDLE") if moving else ("IDLE",)
+        if (not self.last_ok or _kv(header, "state") not in states
+                or _kv(header, "pose_known") != "yes"):
+            if moving:
+                raise ValueError("运动中未确认关节状态")
+            raise ValueError("主控未确认静止位姿，暂停运动")
+        if float(_kv(header, "L4").removesuffix("cm") or 0) != link4():
+            raise ValueError("主控与上位机的 L4 长度不同，暂停运动")
+        angles = {}
+        for line in lines:
+            m = re.match(r"^\s*(base|shoulder|elbow|wrist)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s", line)
+            if m:
+                angles[m[1]] = (float(m[2]), float(m[3]))
+        if len(angles) != 4:
+            raise ValueError("缺少关节回读，无法检查灯罩路径")
+        if any(abs(soft-real) > 5 for soft, real in angles.values()):
+            raise ValueError("舵机偏差超过 5°，请检查是否卡住")
+        starts = tuple(JointAngles(**{k: v[i] for k, v in angles.items()}) for i in (0, 1))
+        if not all(within_limits(j)[0] for j in starts):
+            raise ValueError("关节回读超出限位，请检查机械臂")
+        return starts
+
+    def require_brightness(self, brightness: int) -> None:
+        if type(brightness) is not int or not 0 <= brightness <= BRIGHTNESS_MAX:
+            raise ValueError(f"亮度必须是 0–{BRIGHTNESS_MAX} 的整数")
+        if brightness > LEGACY_MAX:
+            # 旧主控会把高值裁到 100 后仍返回 OK。重连后也重新核对，不能沿用上次设备的上限。
+            st = self.status()
+            if not self.last_ok:
+                raise ConnectionError("未确认主控的亮度范围，未下发")
+            if brightness > st.bri_max:
+                raise ValueError("当前主控只支持 0–100，请先升级 C3 灯板，再升级机械臂主控")
+
     def light(self, brightness: int, cct: int) -> list[str]:
-        b = max(0, min(100, int(brightness)))
-        c = max(0, min(100, int(cct)))
-        return self._cmd(f"light {b} {c}")
+        if not valid_light(brightness, cct):
+            raise ValueError("亮度应为 0–200、色温应为 0–100，均为整数")
+        self.require_brightness(brightness)
+        return self._cmd(f"light {brightness} {cct}")
 
     def light_mode(self, mode: str, brightness: int) -> list[str]:
         if mode not in ("white", "warm", "night", "breath", "rainbow", "ocean", "warning", "sleep"):
             raise ValueError("未知灯效")
-        if type(brightness) is not int or not 0 <= brightness <= 100:
-            raise ValueError("亮度须在 0% 到 100% 之间")
+        self.require_brightness(brightness)
         return self._cmd(f"lightmode {mode} {brightness}")
 
     def mode(self, name: str) -> list[str]:
@@ -598,6 +722,9 @@ class DeviceLink:
                 st.busy = _kv(ln, "busy").lower() == "yes"
                 st.action = "" if _kv(ln, "action") == "-" else _kv(ln, "action")
             elif ln.startswith("light"):
+                # 即使接入曾支持 255 的主控，仍按当前灯板的上限控制。
+                if self.last_ok and _kv(ln, "bri_max") in (str(BRIGHTNESS_MAX), "255"):
+                    st.bri_max = BRIGHTNESS_MAX
                 # 面板滑块和上下文要看目标亮度；out 是渐变/呼吸中的瞬时值，
                 # 拿 out 会看到滑块随呼吸来回抖。旧固件没有 target 时退回 out。
                 out = _kv(ln, "target") or _kv(ln, "out")
@@ -637,6 +764,9 @@ class DeviceLink:
             if got and got.startswith("EVT "):
                 parts = got.split()
                 self._emit(Event(parts[1] if len(parts) > 1 else "unknown", parts[2:]))
+                if parts[1:2] == ["arm.arrived"]:
+                    # 已到位时立即把通信锁让回运行时，下一条动作仍须确认空闲并回读。
+                    return
             if time.monotonic() >= deadline:
                 return
 

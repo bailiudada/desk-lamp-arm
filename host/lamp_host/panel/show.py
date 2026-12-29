@@ -14,6 +14,8 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from ..brain.agent import LABELS, library, Nudge
 from ..brain.brain import Plan, ToolCall
+from ..link.focus import FOCUS_COMMANDS, FOCUS_LEVELS
+from ..link.light import valid_light
 from ..voice.speaker import WindowsSpeaker
 from . import performances
 
@@ -92,7 +94,7 @@ class Remote:
         st = snap.get("status") or {}
         return dict(online=bool(snap.get("online")), arm=st.get("arm"), mode=st.get("mode"),
                     action=st.get("action"), moving=bool(st.get("busy") or st.get("arm")=="MOVING"),
-                    light=st.get("light") or {}, pose=snap.get("pose") or {},
+                    light=st.get("light") or {}, pose=snap.get("pose") or {}, focus_levels=FOCUS_LEVELS,
                     busy=self.busy, result=self.result, tracking=self.rt.tracking.snapshot(),
                     reminders=self.rt.senses.enabled, perception=hasattr(self.rt.brain,"decide"),
                     continuous=self.panel._voice_state()["running"],
@@ -136,11 +138,11 @@ class Remote:
         elif cmd == "preset" and isinstance(arg,str) and arg in self.catalog:
             label = self.catalog[arg]["label"]
             calls = [ToolCall("arm.preset",dict(id=arg))]
-        elif cmd == "light" and isinstance(arg,dict) and set(arg)=={"brightness","cct"} and all(
-                type(v) is int and 0<=v<=100 for v in arg.values()):
+        elif (cmd == "light" and isinstance(arg, dict) and set(arg) == {"brightness", "cct"}
+              and valid_light(**arg)):
             label = "调整灯光"
             calls = [ToolCall("light.set",arg)]
-        elif cmd == "focus" and type(arg) is int and arg in (0,400,800):
+        elif cmd == "focus" and type(arg) is int and arg in FOCUS_COMMANDS:
             label = f"聚光 {arg}"
             calls = [ToolCall("arm.focus",dict(value=arg))]
         elif cmd == "nudge_spot":

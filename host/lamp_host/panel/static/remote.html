@@ -69,7 +69,8 @@ footer button{flex:1;background:#e9efe6;font-size:16px}#stop{flex:1.4;background
 <div id="spot"><button data-dir="forward">↑ 前</button><button data-dir="left">← 左</button>
 <button id="centerSpot" title="回到跟踪物品中心">居中</button><button data-dir="right">右 →</button><button data-dir="backward">↓ 后</button></div>
 <small id="offset"></small></div><h2>照明调节</h2><div class="card">
-<label class="row" for="bri">亮度 <b id="bv"></b></label><input id="bri" type="range" min="0" max="100">
+<label class="row" for="bri">亮度 <b id="bv"></b></label><input id="bri" type="range" min="0" max="200" step="1">
+<small id="briHint"></small>
 <label class="row" for="cct">色温 · 暖 → 冷 <b id="cv"></b></label><input id="cct" type="range" min="0" max="100">
 <button class="primary wide" id="apply">应用灯光</button></div><h2>光斑范围</h2>
 <div id="focus" class="grid three"></div><p><small>切换档位后，本次跟踪保持手动聚光。</small></p></section>
@@ -118,7 +119,7 @@ function button(parent,text,cmd,arg){
   $(parent).append(b);return b;
 }
 function fill(d){
-  const next=JSON.stringify([d.scenes,d.actions,d.presets]);if(layout===next)return;layout=next;
+  const next=JSON.stringify([d.scenes,d.actions,d.presets,d.focus_levels]);if(layout===next)return;layout=next;
   for(const id of ['scenes','presets','actions','moods','focus'])$(id).replaceChildren();
   const order=['welcome','night','angry','shy','curious','proud','study','rest','phone','strict','posture','praise'];
   for(const id of order){
@@ -135,11 +136,12 @@ function fill(d){
   for(const [id,label] of Object.entries(d.presets))button('presets',label,'preset',id);
   if(!$('presets').children.length)$('presets').textContent='暂无可用预设';
   for(const [id,label] of Object.entries(d.actions))button('actions',label,'action',id);
-  for(const [name,brightness,cct] of [['阅读',80,50],['专注',90,70],['暖光',45,18],['夜灯',12,12],['全亮',100,50],['关灯',0,50]])
+  for(const [name,brightness,cct] of [['阅读',80,50],['专注',90,70],['暖光',45,18],['夜灯',12,12],['亮度 100',100,50],['关灯',0,50]])
     button('moods',name,'light',{brightness,cct});
-  for(const [name,v] of [['分散',0],['适中',400],['集中',800]])button('focus',name,'focus',v);
+  if(d.focus_levels) d.focus_levels.forEach((v,i)=>button('focus',['分散','适中','集中'][i]+' '+v,'focus',v));
+  else $('focus').textContent='请重启上位机更新聚光档位';
 }
-function values(){$('bv').textContent=$('bri').value+'%';$('cv').textContent=$('cct').value;}
+function values(){$('bv').textContent=$('bri').value+' / '+$('bri').max;$('cv').textContent=$('cct').value;}
 function controls(){
   const busy=sending||state?.busy||!connected;
   document.querySelectorAll('#scenes button,#presets button,#actions button,#spot button,#focus button,#moods button,#home,#apply,#sync').forEach(b=>{
@@ -152,7 +154,10 @@ function render(d){
   $('badge').className=d.online?'live':'';$('badge').textContent=d.online?'● 主控在线':'○ 主控离线';
   $('arm').textContent=!d.online?'仅语音演示':d.moving?'动作执行中':d.busy?'正在执行':d.arm==='IDLE'?'准备就绪':d.arm||'等待设备';
   $('mode').textContent=d.online?'机械臂  /  '+({idle:'待机',manual:'手动',sleep:'休眠'}[d.mode]||d.mode||'连接中'):'电脑已连接';
-  $('light').textContent=d.online?'亮度 '+(d.light.brightness??'—')+'%　色温 '+(d.light.cct??'—'):'检查台灯供电和网络';
+  const max=d.light.bri_max===200?200:100;
+  if(Number($('bri').max)!==max){$('bri').max=max;dirty=false;}
+  $('briHint').textContent=max===200?'高亮前请确认灯板供电和散热。':'当前主控上限为 100，升级两块板后可调至 200。';
+  $('light').textContent=d.online?'亮度 '+(d.light.brightness??'—')+' / '+max+'　色温 '+(d.light.cct??'—'):'检查台灯供电和网络';
   $('tracking').hidden=!d.tracking.active;
   const [dx,dy]=d.tracking.offset_cm||[0,0];
   $('offset').textContent=d.tracking.active?'跟踪偏移 · '+(dx<0?'后':'前')+Math.abs(dx)+' / '+(dy<0?'右':'左')+Math.abs(dy)+' 厘米':'按台灯方向移动，跟踪时可回到物品中心。';

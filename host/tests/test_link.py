@@ -255,11 +255,48 @@ class TestSafety(unittest.TestCase):
         with self.assertRaises(ValueError):
             link.event("explode")
 
-    def test_light_clamped_not_rejected(self):
+    def test_light_invalid_never_written(self):
         t = FakeTransport()
         link = DeviceLink(t)
-        link.light(999, -5)
-        self.assertEqual(t.sent, ["light 100 0"])
+        for b,c in ((-1,50),(201,50),(255,50),(999,-5),(100,101),(True,50),(1.1,50),(0,None)):
+            with self.assertRaises(ValueError):
+                link.light(b,c)
+        for b in (-1,201,255,True,1.1):
+            with self.assertRaises(ValueError):
+                link.light_mode("white", b)
+        self.assertEqual(t.sent, [])
+
+    def test_brightness_is_byte_not_percentage(self):
+        from tests.fake_device import MemoryTransport
+        t = MemoryTransport()
+        link = DeviceLink(t, cmd_timeout=.1)
+        for bri in range(201):
+            link.light(bri, 100)
+            self.assertTrue(link.last_ok)
+            self.assertEqual(t.arm.light, (bri, 100))
+        self.assertEqual(link.status().light_bri, 200)
+        t.arm.bri_max = 100
+        self.assertEqual(link.status().bri_max, 100)
+        t.commands.clear()
+        with self.assertRaisesRegex(ValueError, "升级"):
+            link.light(101, 100)
+        self.assertEqual(t.commands, ["status"])
+        link.light(100, 50)
+        self.assertEqual(t.arm.light, (100, 50))
+
+    def test_lightmode_and_unknown_max(self):
+        t = FakeTransport({"status":["light: target=90/70 bri_max=200", "OK status"],
+                           "lightmode white 200":["OK lightmode"]})
+        link = DeviceLink(t, cmd_timeout=.02)
+        link.light_mode("white", 200)
+        self.assertTrue(link.last_ok)
+        self.assertEqual(t.sent, ["status", "lightmode white 200"])
+        t.script["status"] = ["light: target=90/70 bri_max=255", "OK status"]
+        self.assertEqual(link.status().bri_max, 200)
+        t.script["status"] = ["light: target=90/70 bri_max=200", "ERR status"]
+        with self.assertRaises(ConnectionError):
+            link.light_mode("white", 200)
+        self.assertEqual(t.sent[-1], "status")
 
 
 class TestStatusParsing(unittest.TestCase):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import asdict
 from pathlib import Path
 
 try:  # CI 不装 FastAPI；这里只为了让路由的类型标注可被 FastAPI 解析
@@ -9,8 +10,12 @@ try:  # CI 不装 FastAPI；这里只为了让路由的类型标注可被 FastAP
 except ImportError:  # pragma: no cover
     Request = WebSocket = object  # type: ignore[assignment,misc]
 
-from .bridge import PreviewBridge, SharedBridge, desk_height, limits_state, pose_bounds
-from lamp_host.aim import plan_pose
+from .bridge import PreviewBridge, SharedBridge, configured_geometry, limits_state, pose_bounds
+from lamp_host.shade import SETTLE_MARGIN_CM
+from lamp_host.link.focus import FOCUS_MAX
+from lamp_host.world import ArmGeometry
+from lamp_host.aim import ik_error, plan_pose, validate_manual_pose
+from .kinematics import WorldPose, inverse
 from .presets import PresetPlayer, list_presets, save_preset, validate_preset
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -44,7 +49,10 @@ def create_app(panel, *, allow_motion: bool = False):
 
     app = FastAPI(title="Arm viewer")
     app.state.panel = panel
-    bridge = SharedBridge(panel) if allow_motion else PreviewBridge()
+    geometry = getattr(panel, "geometry", None)
+    if not isinstance(geometry, ArmGeometry):
+        geometry = configured_geometry()
+    bridge = SharedBridge(panel) if allow_motion else PreviewBridge(geometry)
 
     @app.get("/")
     def embedded(request: Request):
@@ -54,7 +62,9 @@ def create_app(panel, *, allow_motion: bool = False):
         html = html.replace("<script ", f'<script nonce="{request.state.nonce}" ')
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
 
-    player = PresetPlayer(bridge)
+    cfg = getattr(panel, "cfg", None)
+    preset_bounds = pose_bounds(cfg, geometry=geometry)
+    player = PresetPlayer(bridge, geometry=geometry, bounds=preset_bounds)
     bridge.on_disconnect = player.disconnected
     app.state.arm_bridge = bridge
     app.state.allow_motion = bool(allow_motion)
@@ -76,11 +86,19 @@ def create_app(panel, *, allow_motion: bool = False):
 
     @app.get("/api/config")
     async def config():
-        st = limits_state()
+        st = limits_state(cfg, geometry=geometry)
         return JSONResponse({
             "allow_motion": bool(allow_motion),
-            "h": desk_height(),
+            "focus_max": FOCUS_MAX,
+            "h": geometry.h,
+            "outlet_offset_cm": geometry.offset_cm,
+            "outlet_right_cm": geometry.right_cm,
+            "outlet_length_cm": geometry.outlet_length_cm,
+            "outlet_pitch_deg": geometry.outlet_pitch_deg,
+            "shade": asdict(geometry.shade) if geometry.shade else None,
+            "settle_margin_cm": SETTLE_MARGIN_CM,
             "bounds": st["bounds"],
+            "preset_bounds": preset_bounds,
             "joints": st["joints"],
             "transport": "shared" if allow_motion else "demo",
         })
@@ -88,20 +106,29 @@ def create_app(panel, *, allow_motion: bool = False):
     @app.get("/api/limits")
     async def get_limits():
         """只读：安全限位固定（按逆运动学可达范围），面板只展示不可改。"""
-        return JSONResponse(limits_state())
+        return JSONResponse(limits_state(cfg, geometry=geometry))
 
     # ---------------- 预设动作库（读写文件，不触碰串口） ----------------
     @app.get("/api/presets")
     async def get_presets():
-        return JSONResponse({"presets": list_presets()})
+        presets = await asyncio.to_thread(list_presets, include_requested=True,
+                                          geometry=geometry, bounds=preset_bounds)
+        for preset in presets:
+            requested = preset.pop("_requested")
+            changed = [i for i, (a, b) in enumerate(zip(requested, preset["steps"]), 1)
+                       if a != tuple(b[k] for k in ("x", "y", "z", "pitch"))]
+            if changed:
+                preset["adjusted_steps"] = changed
+        return JSONResponse({"presets": presets})
 
     @app.post("/api/presets")
     async def post_preset(request: Request):
         """保存/导入一个预设到 host/presets/<name>.json（同名覆盖）。"""
         try:
             body = await request.json()
-            projected = await asyncio.to_thread(validate_preset, body, adjust=True)
-            preset = await asyncio.to_thread(save_preset, projected)
+            projected = await asyncio.to_thread(validate_preset, body, adjust=True,
+                                                geometry=geometry, bounds=preset_bounds)
+            preset = await asyncio.to_thread(save_preset, projected, bounds=preset_bounds)
             if panel.show.remote:
                 from lamp_host.brain.agent import library
                 remote = panel.show.remote
@@ -149,19 +176,32 @@ def create_app(panel, *, allow_motion: bool = False):
 
         @app.post("/api/move")
         async def move(request: Request):
-            """收桌面系 D 目标，换算与越界检查都在 bridge.move_to 里做。"""
+            """手动下发桌面系 D 目标。垫高后的读回可能超限，禁止改成其他位姿。"""
             try:
                 body = await request.json()
                 requested = tuple(float(body[k]) for k in ("x", "y", "z", "pitch"))
-                aim = await asyncio.to_thread(plan_pose, *requested, height=desk_height(),
-                                              bounds=pose_bounds(), illuminate=False)
-                result = await asyncio.to_thread(bridge.move_to, *aim.pose, int(body.get("ms", 1500)))
-                result.update(adjusted=requested != aim.pose, pose=aim.pose)
+                bounds = preset_bounds
+                if geometry.shade:
+                    target = validate_manual_pose(requested, bounds, geometry)
+                    wire = geometry.wire_pose(target)
+                    solution = inverse(WorldPose(*wire))
+                    if not solution.ok:
+                        raise ValueError(ik_error(solution))
+                    if not geometry.shade.destination_clear(solution.joints, geometry):
+                        raise ValueError("目标位姿的灯罩离桌面或底座过近，未下发")
+                    adjusted = False
+                else:
+                    aim = await asyncio.to_thread(plan_pose, *requested, geometry=geometry,
+                                                 bounds=bounds, illuminate=False)
+                    target = aim.pose
+                    adjusted = requested != target
+                result = await asyncio.to_thread(bridge.move_to, *target, int(body.get("ms", 1500)), manual=True)
+                result.update(adjusted=adjusted, pose=target)
                 if not result["sent"] or "OK pose" not in result["reply"]:
                     return JSONResponse(result, status_code=409)
                 return JSONResponse(result)
-            except (KeyError, TypeError, ValueError) as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                return JSONResponse({"error": str(exc), "sent": False}, status_code=400)
 
         @app.post("/api/presets/play")
         async def play_preset(request: Request):

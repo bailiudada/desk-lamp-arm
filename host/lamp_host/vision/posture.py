@@ -85,10 +85,9 @@ def torso_tilt_deg(kpts: Sequence,
 
 def head_drop_ratio(kpts: Sequence,
                     min_score: float = DEFAULT_MIN_SCORE) -> float | None:
-    """鼻子到肩线的垂直距离 / 肩宽，仅用于调参观察，不参与报警。
+    """鼻子到肩线的垂直距离 / 肩宽，低头提醒使用的图像指标。
 
-    低头/含胸时这个比值会变小。保留它是因为正面机位下它比倾角更稳，
-    以后要换成「正面驼背」指标时可以拿它当输入。
+    低头或含胸时这个比值可能变小，也会随人物朝向和相机视角变化。
     """
     nose = _xy(kpts, NOSE, min_score)
     ls = _xy(kpts, LEFT_SHOULDER, min_score)

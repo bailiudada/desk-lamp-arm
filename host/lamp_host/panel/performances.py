@@ -1,5 +1,6 @@
 """手机演示专用分镜。位置单位为桌面系厘米，俯仰单位为度。"""
 from concurrent.futures import ThreadPoolExecutor
+from ..link.focus import FOCUS_MAX, valid_focus_position
 
 WELCOME_LINES = (
     "嗨，我是小灯，一盏会跳舞的台灯！见到你们真开心！",
@@ -129,8 +130,8 @@ def perform(rt, key, speaker, epoch, active, log):
         st = link.status()
         behavior.confirmed(link)
         original = link.read_focus()
-        if not 0 <= original <= 800:
-            raise RuntimeError("请先同步聚光舵机")
+        if not valid_focus_position(original):
+            raise RuntimeError(f"聚光实测 {original} 超出 0–{FOCUS_MAX}，请先检查灯罩行程")
         link._check_sequence()
         if key in ("study", "night"):
             rt.tracking.stop()
@@ -194,10 +195,11 @@ def perform(rt, key, speaker, epoch, active, log):
                 if complete:
                     delta = abs(original - link.read_focus())
                     if key != "welcome" or delta > 8:
-                        ms = 900 if key == "welcome" else max(500, delta * 2)
+                        ms = max(900 if key == "welcome" else 500, delta * 2)
                         link.preset_focus(original, ms)
                         behavior.confirmed(link)
                         behavior.delay(link, ms / 1000 + .15)
-                        if abs(link.read_focus() - original) > 8:
+                        actual = link.read_focus()
+                        if not valid_focus_position(actual) or abs(actual - original) > 8:
                             raise RuntimeError("聚光未恢复到原位置")
         return result

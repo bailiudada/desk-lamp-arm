@@ -20,7 +20,7 @@ class LightController {
     /** 每 5ms 调一次；内部按时间判断是否该下发，多调不会更费总线 */
     void update(uint32_t now);
 
-    /** 直接给数值目标 */
+    /** 亮度 0..brightnessMax()，色温 0..100 */
     void setTarget(uint8_t brightness, uint8_t cct);
 
     /** 场景灯效（0..7 对应灯板 kModes）；灯板自己播动画，主控不再覆盖亮度帧 */
@@ -35,6 +35,7 @@ class LightController {
     /** 提醒闪烁：亮灭 n 次后恢复（用于驼背提醒的第一下"招呼"） */
     void flash(uint8_t times);
 
+    uint8_t brightnessMax() const { return driver_ ? driver_->brightnessMax() : 100; }
     uint8_t targetBrightness() const { return target_bri_; }
     uint8_t targetColorTemp() const { return target_cct_; }
     uint8_t outputBrightness() const { return out_bri_; }

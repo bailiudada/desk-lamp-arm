@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from threading import Event as ThreadEvent
 
-from .aim import plan_pose
+from .aim import item_point, plan_pose
 from .perception import Perception
 from .brain.agent import CloudAgent
 from . import behavior
@@ -26,7 +26,7 @@ from .video.source import FileFrameSource, RtspSource
 from .vision.statefile import read_detections
 from .voice.bailian_pipeline import BailianVoicePipeline
 from .voice.paraformer import STREAMING, configuration as paraformer_config
-from .world import desk_height_cm as _desk_height_cm, to_desk_z
+from .world import ArmGeometry
 
 # 需要真正下发到 ESP32 的工具。其余工具由上位机处理。
 _DEVICE_TOOLS = {"arm.nudge_spot","arm.center_spot","arm.focus","arm.wait","arm.stop","arm.preset","arm.point_at", "arm.action", "arm.home", "light.set"}
@@ -45,8 +45,8 @@ class Runtime:
         self._turn_listeners: list = []
 
         dev = cfg.get("device", {})
-        # 桌面系→固件系的竖直偏移。视觉给出的 z 是"离桌面多高"，固件的 z 以肩轴为零点。
-        self.desk_h = _desk_height_cm(cfg)
+        self.geometry = ArmGeometry.from_config(cfg)
+        self.desk_h = self.geometry.h
         # 先按光轴和逆运动学求可行灯头位姿（DeviceLink.pose 仍保留严格校验作为最后一道保险）。
         self.pose_bounds = (cfg.get("safety") or {}).get("pose_bounds") or {}
         self.link: DeviceLink | None = None
@@ -63,7 +63,7 @@ class Runtime:
                 transport,
                 bounds=cfg.get("safety", {}).get("pose_bounds"),
                 cmd_timeout=dev.get("cmd_timeout_s", 5.0),
-                desk_height_cm=self.desk_h,
+                geometry=self.geometry,
             )
             self.link.subscribe(self._on_device_event)
 
@@ -227,13 +227,15 @@ class Runtime:
     def _on_device_event(self, ev: DevEvent) -> None:
         # 事件既进上下文（模型下一轮要知道刚才发生了什么），也进面板（S04）
         args = list(ev.args or [])
-        if ev.name == "arm.arrived" and len(args) >= 4:
-            # 固件报的是自己的坐标系（z 以肩轴为零点），进上下文前统一换成桌面系，
-            # 否则模型会看到"灯头在 z=-12"，而物品在 z=+9，两个数没法比较。
+        if ev.name == "arm.arrived":
+            t = self.tracking.target
+            if t and t.state == "等待机械臂空闲":
+                t.next_check = 0
+        if ev.name in ("arm.arrived", "arm.synced") and len(args) >= 4:
             try:
-                args[2] = "%.1f" % to_desk_z(float(args[2]), self.desk_h)
+                args[:4] = self.geometry.event_pose(args)
             except (TypeError, ValueError):
-                pass
+                args = []  # 无法换算时不把 W 坐标写入桌面上下文
         self.ctx.note_event(ev.name, args)
         print(f"[evt] {ev.name} {args}")
 
@@ -387,17 +389,25 @@ class Runtime:
                 if not ready:
                     return False, why
             try:
-                aim = plan_pose(*xyz, pitch, height=self.desk_h, bounds=self.pose_bounds)
+                starts = self.link.illumination_start() if self.geometry.shade else ()
+                goal = item_point(hit["name"], xyz, self.geometry) if hit else xyz
+                aim = plan_pose(*goal, pitch, geometry=self.geometry, bounds=self.pose_bounds,
+                                starts=starts)
             except ValueError as exc:
                 return False, str(exc)
             if generation != self.tracking.generation:
                 return False, "跟踪已取消"
-            self.link.pose(*aim.pose)
+            if self.geometry.shade:
+                self.link.illuminate(aim)
+            else:
+                self.link.pose(*aim.pose)
             if not self.link.last_ok:
                 reason = getattr(self.link, "last_error", "")
                 return False, f"主控未接受照射位姿：{reason or '设备拒绝或未确认'}"
             x, y, z, angle = aim.pose
             result = "已下发照射指令" if aim.miss <= 1 else "已下发近似位姿，无法精确照准"
+            if aim.height_fallback:
+                result += "，常规高度无解，使用备用高度"
             if hit and hit.get("id"):
                 result += "，" + self.tracking.start(hit, xyz, aim.pose, a.get("_auto", True), generation)
             if remembered:
@@ -504,6 +514,15 @@ class Runtime:
                 plan.tracking_generation = tracking_generation
                 if self._stop.is_set() or (events and not set(events).intersection(self.senses.due())):
                     return Plan()
+                if events:
+                    def reminder_current():
+                        return not self._stop.is_set() and bool(set(events).intersection(self.senses.due()))
+
+                    if not plan.confidence or not plan.reply or not self.voice:
+                        return Plan()
+                    plan.pre_spoken = self.voice.notice(plan.reply, reminder_current)
+                    if not plan.pre_spoken or not reminder_current():
+                        return Plan()
                 if source=="voice" and self.voice and plan.calls and plan.calls[0].name not in ("arm.stop", "tracking.stop"):
                     if self.voice.interrupted():
                         return Plan()
@@ -689,6 +708,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     cfg = settings.load(a.cfg)
+    if a.cfg:
+        # 命令行直接启动时，云端动作库等独立读取配置的组件也应使用同一机型。
+        os.environ["LAMP_CFG"] = str(Path(cfg["_path"]).resolve())
     if a.unified:
         cfg.setdefault("panel", {}).update(host="127.0.0.1", unified=True)
     if a.debug_only:

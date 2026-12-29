@@ -32,6 +32,7 @@ ONI_PIXEL_FORMAT_DEPTH_100_UM = 101
 PROP_HORIZONTAL_FOV = 1
 PROP_VERTICAL_FOV = 2
 PROP_VIDEO_MODE = 3
+PROP_MIRRORING = 7
 
 _CANDIDATES = (
     r"C:\Program Files\Orbbec\OpenNI2\Redist\OpenNI2.dll",
@@ -106,6 +107,7 @@ class OniCamera:
         self._dev = C.c_void_p()
         self._stream = C.c_void_p()
         self._opened = False
+        self.depth_mirrored = False
         self.device_name = ""
         self.uri = ""
         self.mode: tuple[int, int, int, int] | None = None
@@ -150,6 +152,12 @@ class OniCamera:
         st = self._lib.oniStreamStart(self._stream)
         if st != 0:
             raise RuntimeError(f"启动深度流失败：{self._err()}")
+        mirror = C.c_int()
+        size = C.c_int(C.sizeof(mirror))
+        result = self._lib.oniStreamGetProperty(
+            self._stream, PROP_MIRRORING, C.byref(mirror), C.byref(size),
+        )
+        self.depth_mirrored = result == 0 and bool(mirror.value)
         self.mode = (mode.resolutionX, mode.resolutionY, mode.fps,
                      mode.pixelFormat)
         self.device_name = info.name.decode("utf-8", "replace").strip("\x00")
@@ -195,7 +203,11 @@ class OniCamera:
             buf = C.string_at(f.data, f.dataSize)
             px = np.frombuffer(buf, dtype=np.uint16)
             stride_px = f.stride // 2 if f.stride else f.width
-            px = px.reshape(f.height, stride_px)[:, :f.width].copy()
+            px = px.reshape(f.height, stride_px)[:, :f.width]
+            # UVC 彩色图按原图方向输出，先消除驱动的深度镜像再按内参反投影。
+            if self.depth_mirrored:
+                px = px[:, ::-1]
+            px = px.copy()
             if f.videoMode.pixelFormat == ONI_PIXEL_FORMAT_DEPTH_100_UM:
                 px = (px // 10).astype(np.uint16)      # 0.1mm → 1mm
             return px, self._intrinsics(f.width, f.height)

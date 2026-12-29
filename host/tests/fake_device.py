@@ -15,11 +15,13 @@ class FakeArm:
         self.lock = threading.RLock()
         self.x, self.y, self.z, self.pitch = 15.0, 0.0, 15.0, -30.0
         self.joints = {"base": 0.0, "shoulder": 90.0, "elbow": -45.0, "wrist": 0.0}
+        self.encoder = {}  # 默认跟随软位姿，可独立模拟偏差或掉线
         self.mode = "idle"
         self.busy = False
         self.action = ""
         self.focus = 400
         self.light = (60, 50)
+        self.bri_max = 200
         self.alert_count = 0
         self.plays = 3
         self.l4 = 17.70
@@ -35,7 +37,8 @@ class FakeArm:
                 f"arm={arm}  pose_known=yes  mode={self.mode}  alert_count={self.alert_count}",
                 f"action={act}  step=1  busy={'yes' if self.busy else 'no'}  plays={self.plays}",
                 (f"light: out={self.light[0]}/{self.light[1]}  "
-                 f"target={self.light[0]}/{self.light[1]}  breathing=off  module=present"),
+                 f"target={self.light[0]}/{self.light[1]}  breathing=off  module=present"
+                 + ("  bri_max=200" if self.bri_max == 200 else "")),
                 f"net: {self.net}",
                 (f"cfg: L4={self.l4:.2f}cm  trim=(0.0, 0.0, 0.0, 0.0)  "
                  f"source=flash"),
@@ -115,7 +118,7 @@ class MemoryTransport:
             arm.set_joints(num(0), num(1, 90), num(2, -45), num(3))
             self._send(["joint ACCEPTED  ik=OK"] + arm.pose_text() + ["OK joint"])
         elif op == "light":
-            b = max(0, min(100, int(num(0, 60))))
+            b = max(0, min(arm.bri_max, int(num(0, 60))))
             c = max(0, min(100, int(num(1, 50))))
             with arm.lock:
                 arm.light = (b, c)
@@ -170,14 +173,21 @@ class MemoryTransport:
                 self._send([f"event {kind}", "OK event"])
         elif op == "servo" and not args:
             self._send([f"  servo 2 : {arm.focus}", "OK servo"])
-        elif op == "servo" and num(0) == 2 and 0 <= num(1) <= 800:
+        elif op == "servo" and num(0) == 2 and 0 <= num(1) <= 1000:
             arm.focus = int(num(1))
             self._send([f"servo 2 -> {int(num(1))}", "OK servo"])
         elif op == "roll":
             self._send([f"roll {num(0):.1f} deg -> servo 2", "OK roll"])
         elif op == "diag":
-            self._send(["---- 自检 ----", "state=IDLE  pose_known=yes  L4=17.70cm",
-                              "OK diag"])
+            state = "MOVING" if arm.busy else "IDLE"
+            lines = ["---- 自检 ----", f"state={state}  pose_known=yes  L4={arm.l4:.2f}cm"]
+            for key, value in arm.joints.items():
+                measured = arm.encoder.get(key, value)
+                if measured is None:
+                    lines.append("舵机无回包，停止比对")
+                    break
+                lines.append(f"  {key:8s} {value:8.1f} {measured:8.1f} {value-measured:8.1f}")
+            self._send(lines + ["OK diag"])
         elif op == "cfg":
             self._send(["cfg: L4=17.70cm  trim 0/0/0/0", "OK cfg"])
         else:

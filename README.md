@@ -33,6 +33,8 @@
 
 ## 启动与调试
 
+**升级到 0–200 亮度**　先检查[灯板供电和接线](docs/硬件与接线.md)第七节，依次更新 ESP32-C3 灯板和 ESP32 主控，再重启上位机。新版主控 `status` 应报告 `bri_max=200`。缺少亮度上限字段的旧主控保持 0–100。灯板不通过 UART 回传固件版本，需要单独确认烧录成功。
+
 双击根目录的 [启动台灯.cmd](启动台灯.cmd)。**5 秒后默认进入全部启动**，只想在电脑上预览时可直接运行 `.\启动台灯.cmd simulate`。切换模式前先点「停止全部」。
 
 | 按键 | 模式 | 用途 |
@@ -116,7 +118,7 @@ flowchart LR
 ### 灯板固件（ESP32-C3）
 
 - **硬件**：24 颗 NeoPixel（GPIO3），外接按键（GPIO1）与 BOOT 键（GPIO9），USB CDC 调试串口，UART1（RX=GPIO6 / TX=GPIO7，9600 8N1）接主控。
-- **两种输入**：主控 UART 定长二进制帧；USB 串口文本命令 `GET` / `MODE <name> [brightness]` / `SET <bri> <warmth>`。
+- 灯板接收主控 UART 定长二进制帧，保留 USB 串口文本命令 `GET`、`LIMITS`、`MODE <name> <brightness>` 和 `SET <bri> <warmth>`。
 - **渲染**：静态模式按 `CCT ↔ warmth` 混光；场景模式按 `kModes` 调色板和时间曲线逐帧刷新（25ms 节拍）。
 
 ### 上位机
@@ -138,15 +140,15 @@ flowchart LR
 
 ### 舵机与运动学
 
-| 关节 | 舵机 ID | 角度范围 | 作用 |
+| 关节 | 舵机 ID | 角度或位置范围 | 作用 |
 |---|---|---|---|
 | 底座 | 6 | −90 ~ 90 | 左右旋转 |
 | 肩 | 5 | 0 ~ 180 | 0° 水平前伸，90° 竖直 |
 | 肘 | 4 | −90 ~ 90 | 抬臂高度 |
 | 腕俯仰 | 3 | −90 ~ 90 | 灯头俯仰 |
-| 聚光 | 2 | 0 ~ 800 | 0 最分散，800 最聚光 |
+| 聚光 | 2 | 总线位置 0–900 | 0 最分散，900 最聚光 |
 
-2 号舵机使用独立的聚光位置值。0 最分散，400 为中档，800 最聚光。
+2 号舵机独立控制灯罩。主面板和 3D 页面可逐格调节，0–900 的行程约为 216°。手机和语音使用 0、400、900 三档。自动跟踪和已有表演沿用 0、400、800，旧预设中的 800 仍按原值执行。
 
 连杆参数（cm）：`L1=2.89`、`L2=10.43`、`L3=8.90`、`L4=17.70`（腕轴到出光口，换灯罩后可通过 `cfg l4` 标定）。`h=12.0 cm` 为桌面到固件坐标原点的竖直距离（`settings.yaml` 的 `world.desk_height_cm`）。
 
@@ -161,13 +163,14 @@ flowchart LR
 
 ### 圆环灯板（ESP32-C3）
 
-- NeoPixel 24 颗接 GPIO3，单通道上限 50/255（该亮度下整灯静态约 0.3A）。
-- 接主控：`PA4/GPIO32 → J4 IO6`，`PA5/GPIO33 → J4 IO7`，`GND → GND`；最终不插 USB 时灯板 5V 从主控或外部 5V 供电并共地。
+- GPIO3 驱动 24 颗 NeoPixel。上位机、主控与灯板直传 0–200 的整数亮度。色温保持 0–100。旧命令、快捷档、预设和表演在范围内沿用原数值，超过 200 的目标会被拒绝。升级后说「亮度调到 100」和「亮度调到百分之五十」都得到 100，说「亮度调到百分之百」得到 200。
+- 白光场景调到 200 时，仅灯珠的估算电流约 1.13 A。建议灯板单独使用 5 V、至少 2 A 的稳压电源，另为主控和其他负载留足余量。详见[硬件与接线](docs/硬件与接线.md)第七节。
+- 主控接线为 `PA4/GPIO32 → J4 IO6`、`PA5/GPIO33 → J4 IO7`、`GND → GND`。独立供电时与主控共地，断开两板间 5V。灯板 USB 仅用于烧录，禁止与外部 5V 同时接入。
 - 主控 `light BRI CCT` → 灯板 `A5 5A 04 01 BRI CCT SUM`；`lightmode NAME BRI` → `A5 5A 04 02 MODE BRI SUM`。
 
 场景灯效（`lightmode`）：
 
-| 名称 | 编号 | 默认亮度 | 特点 |
+| 名称 | 编号 | 默认亮度（原始值） | 特点 |
 |---|---:|---:|---|
 | `white` | 0 | 55 | 冷白/白光 |
 | `warm` | 1 | 50 | 暖光 |
@@ -189,13 +192,13 @@ flowchart LR
 | `help` / `ver` / `status` | 帮助 / 版本+舵机 / 全局状态 |
 | `pose X Y Z PITCH [T]` | 世界坐标运动（固件世界系 cm/度，T 毫秒） |
 | `joint B S E W [T]` | 关节角绝对运动（度） |
-| `servo 2 POS T` | 聚光位置 0–800，语音使用 0 / 400 / 800 三档，3D 滑条可逐值调整 |
+| `servo 2 POS T` | 上位机聚光位置 0–900，运动时长 200–5000 ms |
 | `servo [ID POS [T]]` | 回读全部或单舵机直控（0..1000） |
 | `scan [起ID] [止ID]` | 探测总线 |
 | `get` / `diag` / `sync` | 位姿 / 自检 / 回读并同步位姿 |
 | `home [T]` / `stop` | 回零 / 立即停止 |
-| `light BRI CCT` | 静态亮度/色温 0..100（CCT 0 暖 / 100 冷） |
-| `lightmode NAME BRI` | 8 种场景灯效，NAME 见上表 |
+| `light BRI CCT` | 静态亮度 0–200，色温 0–100（0 暖 / 100 冷） |
+| `lightmode NAME BRI` | 场景亮度 0–200，0 退出并关灯，`breath` 和 `rainbow` 开启时分别固定为 35 和 60 |
 | `actions` / `action NAME` | 动作表 / 播放动作（home/nod/shake/look_l/look_r/look_c/alert/greet/sigh/sleep/breathe/near） |
 | `mode [NAME]` | 查询/设置模式：manual/idle/follow/alert/talk |
 | `event TYPE [X Y Z]` | 投递事件：object/lost/hunch/posture/voice/voiceend |
@@ -213,36 +216,44 @@ flowchart LR
 | 静态亮度/色温 | `A5 5A 04 01 BRI CCT SUM` | `SUM = (0x01 + BRI + CCT) & 0xFF` |
 | 场景灯效 | `A5 5A 04 02 MODE BRI SUM` | `SUM = (0x02 + MODE + BRI) & 0xFF` |
 
-`BRI`、`CCT` 取 0..100；`MODE` 取 0..7，顺序同场景表。灯板收到合法帧后立即切换；场景模式由灯板自行按时间刷新。
+`BRI` 取 0–200，`CCT` 取 0–100，`MODE` 取 0–7，顺序同场景表。灯板收到合法帧后立即切换，场景模式由灯板自行按时间刷新。
 
-### 灯板 USB 文本协议（调试，115200）
+### 灯板固件保留的 USB 文本协议（115200）
+
+`brightness` 为 0–200，`warmth` 为 0–100，与主控色温相反。现场仅在烧录时接入灯板 USB。
 
 - `GET` → `LAMP STATE <brightness> <warmth>`
+- `LIMITS` → `LAMP LIMITS 200 100`，只读查询亮度和暖度上限
 - `MODE <name> <brightness>` → 切换灯效并回 `LAMP MODE <name> <bri> <warmth>`
 - `SET <brightness> <warmth>` → 静态亮度/暖度，回 `LAMP OK` 或 `LAMP ERR`
 
 ---
 
-### 编译主控固件
+### 先更新 ESP32-C3 灯板
 
-```powershell
-cd esp32
-pio test -e native                                # 31 项核心逻辑测试
-pio run -e esp32dev                               # 编译
-.\..\tools\build_firmware.ps1 -Upload -Port COM10 -BuildDir "$env:TEMP\LampArmBuild"
-```
-
-仓库路径含中文时需通过 `tools/build_firmware.ps1` 同步到纯英文构建目录再编译/烧录；不要直接编辑脚本生成的构建目录。
-
-### 编译灯板固件
+更新亮度范围需要两块板都升级。先点「停止全部」，关闭串口工具，断开主控或外部电源接入灯板的 5V，再接灯板 USB，避免倒灌。请将示例端口 `COM12` 换成灯板实际端口。
 
 ```bash
-arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc esp32c3/LampSerial
+arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --output-dir out esp32c3/LampSerial
 arduino-cli upload -p COM12 --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc \
-  --input-dir <编译输出目录>
+  --input-dir out
 ```
 
-环境：Arduino-ESP32 `2.0.12`，Adafruit NeoPixel `1.12.0`，`USB CDC On Boot = Enabled`。
+原项目使用 Arduino-ESP32 `2.0.12`。本版在 Arduino-ESP32 `3.3.7-cn`、Adafruit NeoPixel `1.12.0`、`USB CDC On Boot = Enabled` 下编译通过。
+
+### 再更新 ESP32 主控
+
+先拔掉灯板 USB。请将示例端口 `COM10` 换成主控实际端口。从仓库根目录运行以下命令，脚本会同步到纯英文构建目录以兼容中文路径。
+
+```powershell
+.\tools\build_firmware.ps1 -Test                                  # 核心逻辑测试
+.\tools\build_firmware.ps1 -BuildDir "$env:TEMP\LampArmBuild"    # 仅编译
+.\tools\build_firmware.ps1 -Upload -Port COM10 -BuildDir "$env:TEMP\LampArmBuild"
+```
+
+脚本会镜像覆盖 `BuildDir`，只使用专用构建目录，不要在其中保存其他文件。
+
+确认两块板烧录完成，恢复灯板独立供电并共地，再重新启动上位机。从低亮度开始，逐步调亮，检查供电压降、接头和灯板温升。
 
 ---
 

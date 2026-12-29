@@ -23,6 +23,18 @@ def point(d):
         return xyz
 
 
+def coherent_motion(trail):
+    """三次不同观测连续同向，且中间点未明显偏离轨迹。"""
+    if len(trail) != 3:
+        return False
+    (ta, a), (tb, b), (tc, c) = trail
+    if not ta < tb < tc or tc-ta >= .65 or dist(a,b) > 7 or dist(b,c) > 7:
+        return False
+    if sum((y-x)*(z-y) for x,y,z in zip(a,b,c)) <= 0:
+        return False
+    return dist(b, tuple((x+z)/2 for x,z in zip(a,c))) <= 1.8
+
+
 @dataclass
 class Track:
     uid: str
@@ -97,16 +109,9 @@ class Track:
 
     def velocity_point(self):
         """仅供跟踪任务使用。连续三帧方向一致，拒绝孤立跳点。"""
-        if not self.moving or len(self.trail) < 3:
-            return None
-        (ta, a), (tb, b), (tc, c) = self.trail
-        if not ta < tb < tc or dist(a,b) > 7 or dist(b,c) > 7:
-            return None
-        if sum((y-x)*(z-y) for x,y,z in zip(a,b,c)) <= 0:
-            return None
-        if dist(b, tuple((x+z)/2 for x,z in zip(a,c))) > 1.8:
-            return None
-        return c
+        if self.moving and coherent_motion(self.trail):
+            return self.trail[-1][1]
+        return None
 
     def export(self, now):
         age = now - self.seen

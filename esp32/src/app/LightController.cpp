@@ -4,10 +4,9 @@ namespace learm {
 
 namespace {
 
-/** 每 5ms 最多变化的百分比：100% 全程约 250ms，肉眼看是"缓缓亮起" */
-constexpr uint8_t kRampStep = 2;
-/** 渐变刷新周期 */
-constexpr uint32_t kRampPeriodMs = 5;
+// UART 9600 8N1 的 7 字节帧约需 7.3 ms。每两次主循环发一帧，保留原有渐变速率。
+constexpr uint8_t kRampStep = 4;
+constexpr uint32_t kRampPeriodMs = 10;
 /** 闪烁：每次亮灭各 110ms */
 constexpr uint32_t kFlashHalfMs = 110;
 
@@ -27,7 +26,7 @@ uint8_t approach(uint8_t current, uint8_t target, uint8_t step) {
 
 void LightController::begin(LightDriver* driver, uint8_t brightness, uint8_t cct) {
     driver_ = driver;
-    target_bri_ = brightness > 100 ? 100 : brightness;
+    target_bri_ = brightness > brightnessMax() ? brightnessMax() : brightness;
     target_cct_ = cct > 100 ? 100 : cct;
     out_bri_ = 0;  // 上电从灭开始，避免接通瞬间闪一下
     out_cct_ = target_cct_;
@@ -43,10 +42,11 @@ void LightController::push(uint8_t bri, uint8_t cct) {
 }
 
 void LightController::setTarget(uint8_t brightness, uint8_t cct) {
+    if (brightness > brightnessMax() || cct > 100) return;
     const bool leaving_scene = scene_ >= 0;
     scene_ = -1;
-    target_bri_ = brightness > 100 ? 100 : brightness;
-    target_cct_ = cct > 100 ? 100 : cct;
+    target_bri_ = brightness;
+    target_cct_ = cct;
     if (leaving_scene) {
         // 灯板此时停在场景灯效上，立刻发一帧静态亮度/色温覆盖，避免等渐变却始终被场景顶着。
         out_bri_ = target_bri_;
@@ -56,13 +56,23 @@ void LightController::setTarget(uint8_t brightness, uint8_t cct) {
 }
 
 void LightController::setScene(uint8_t modeId, uint8_t brightness) {
-    if (!driver_ || modeId >= 8) return;
-    const uint8_t bri = brightness > 100 ? 100 : brightness;
+    if (!driver_ || modeId >= 8 || brightness > brightnessMax()) return;
+    flash_times_ = 0;
+    if (brightness == 0) {
+        // 旧灯板也认识静态关灯帧，避免固定亮度场景在 0 时仍点亮。
+        scene_ = -1;
+        target_bri_ = 0;
+        push(0, target_cct_);
+        return;
+    }
+    // C3 的呼吸和彩虹由灯板固定亮度，状态同步报告实际档位。
+    uint8_t bri = brightness;
+    if (modeId == 3) bri = 35;
+    if (modeId == 4) bri = 60;
     if (scene_ == (int8_t)modeId && target_bri_ == bri) return;
     scene_ = (int8_t)modeId;
     target_bri_ = bri;
     out_bri_ = bri;
-    flash_times_ = 0;
     driver_->setMode(modeId, bri);
 }
 
@@ -98,7 +108,8 @@ void LightController::update(uint32_t now) {
         } else {
             const uint32_t elapsed = now - flash_start_ms_;
             const bool on = ((elapsed / kFlashHalfMs) % 2) == 0;
-            push(on ? target_bri_ : 0, target_cct_);
+            const uint8_t bri = on ? target_bri_ : 0;
+            if (bri != out_bri_ || target_cct_ != out_cct_) push(bri, target_cct_);
             return;
         }
     }

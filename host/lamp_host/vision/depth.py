@@ -13,6 +13,8 @@
 """
 from __future__ import annotations
 
+import math
+
 import json
 import time
 from dataclasses import dataclass
@@ -186,19 +188,20 @@ class Calib:
 
     def measure_box(self, depth_mm, box, *, intr: Intrinsics,
                     min_points: int = 30, max_mm: float = 8000.0,
-                    step: int = 2) -> dict:
-        """框内点云 → 规范字段（x/y 中位数、z 90 分位、n_points/valid/reason）。"""
+                    step: int = 2, aim_top: bool = False) -> dict:
+        """框内点云转桌面坐标，可从顶部的一片点云取同一个照射目标。"""
         if depth_mm is None or box is None:
             return {"x": None, "y": None, "z": None,
                     "n_points": 0, "valid": False, "reason": "no_depth"}
         h, w = depth_mm.shape[:2]
-        x1, y1, x2, y2 = _clip_box(box, w, h)
+        x1, y1, x2, y2 = _clip_box(box, w, h, inset=0.06 if aim_top else 0.15)
         region = depth_mm[y1:y2:step, x1:x2:step]
-        valid = (region > 0) & (region < max_mm)
+        measured = region > 0
+        valid = measured & (region < max_mm)
         n = int(valid.sum())
         if n == 0:
-            return {"x": None, "y": None, "z": None,
-                    "n_points": 0, "valid": False, "reason": "no_depth"}
+            return {"x": None, "y": None, "z": None, "n_points": 0, "valid": False,
+                    "reason": "out_of_range" if measured.any() else "no_depth"}
         if n < int(min_points):
             return {"x": None, "y": None, "z": None,
                     "n_points": n, "valid": False, "reason": "sparse"}
@@ -212,10 +215,31 @@ class Calib:
         xc = (u - intr.cx) * zc / intr.fx
         yc = (v - intr.cy) * zc / intr.fy
         desk = self.transform(np.stack([xc, yc, zc], axis=1))
+        if aim_top:
+            # 去掉比框内近侧物体远很多的点，避免高处背景盖过真实顶面。
+            near_depth = float(np.percentile(zc, 25))
+            foreground_mask = zc <= near_depth + max(80.0, 0.08 * near_depth)
+            if y2 - y1 > 1.25 * (x2 - x1):
+                # 细长物品的瓶盖或顶部失去深度时，不把下段当顶部。
+                foreground_mask &= v <= y1 + 0.30 * (y2 - y1)
+            foreground = desk[foreground_mask]
+            required = max(5, math.ceil(min_points * 0.15))
+            if len(foreground) >= required:
+                top_z = float(np.percentile(foreground[:, 2], 95))
+                top = foreground[np.abs(foreground[:, 2] - top_z) <= 2.0]
+            else:
+                top = foreground
+            if len(top) < required:
+                return {"x": None, "y": None, "z": None, "n_points": n,
+                        "valid": False, "reason": "top_sparse"}
+            x, y, z = np.median(top, axis=0)
+        else:
+            x, y = np.median(desk[:, :2], axis=0)
+            z = np.percentile(desk[:, 2], 90)
         return {
-            "x": round(float(np.median(desk[:, 0])), 1),
-            "y": round(float(np.median(desk[:, 1])), 1),
-            "z": round(float(np.percentile(desk[:, 2], 90)), 1),
+            "x": round(float(x), 1),
+            "y": round(float(y), 1),
+            "z": round(float(z), 1),
             "n_points": n,
             "valid": True,
             "reason": None,

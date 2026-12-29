@@ -3,6 +3,7 @@
 用例来源：esp32/test/test_core/test_main.cpp。若固件运动学改了而这里没改，
 这些测试必须红——这是防止"工具说可达、固件说不可达"的唯一办法。
 """
+import json
 import math
 import os
 import tempfile
@@ -102,11 +103,20 @@ def panel_stub(online=False):
     return panel
 
 
+def hotspot_stub(online=False):
+    from lamp_host.config import settings
+    from lamp_host.world import ArmGeometry
+    panel = panel_stub(online)
+    panel.cfg = settings.load(settings.DEFAULT_PATH.with_name("settings.hotspot.yaml"))
+    panel.geometry = ArmGeometry.from_config(panel.cfg)
+    return panel
+
+
 def connected_bridge():
     from contextlib import nullcontext
     bridge = SharedBridge(panel_stub(online=True))
     # Here we test wire commands. The lock and emergency stop run in test_unified.
-    bridge.playback = nullcontext
+    bridge.playback = lambda *args, **kwargs: nullcontext()
     return bridge
 
 
@@ -164,7 +174,7 @@ class TestBridgeParsing(unittest.TestCase):
 
     def test_move_to_rejects_out_of_bounds(self):
         b = connected_bridge()
-        for bad in ({"z": 99.0}, {"x": -50.0}, {"y": 80.0}, {"pitch": 45.0}):
+        for bad in ({"z": 99.0}, {"x": -50.0}, {"y": 80.0}, {"pitch": 46.0}):
             args = {"x": 15.0, "y": 0.0, "z": 15.0, "pitch": -30.0} | bad
             with self.assertRaises(ValueError):
                 b.move_to(args["x"], args["y"], args["z"], args["pitch"])
@@ -180,7 +190,7 @@ class TestFixedLimits(unittest.TestCase):
         self.assertEqual((0.0, 37.0), DEFAULT_BOUNDS["x"])
         self.assertEqual((-37.0, 37.0), DEFAULT_BOUNDS["y"])
         self.assertEqual((10.0, 34.2), DEFAULT_BOUNDS["z"])
-        self.assertEqual((-77.3, 0.0), DEFAULT_BOUNDS["pitch"])
+        self.assertEqual((-77.3, 45.0), DEFAULT_BOUNDS["pitch"])
         self.assertEqual({k: list(v) for k, v in DEFAULT_BOUNDS.items()},
                          {k: list(v) for k, v in pose_bounds().items()})
         st = limits_state()
@@ -210,6 +220,25 @@ class TestFixedLimits(unittest.TestCase):
         self.assertGreaterEqual(pose.pitch, -77.3 - 1e-6)
         self.assertEqual("OK", inverse(WorldPose(pose.x, pose.y, pose.z, pose.pitch)).status)
 
+    def test_short_head_preview_matches_panel(self):
+        panel = hotspot_stub()
+        geometry = panel.geometry
+        limits = limits_state(panel.cfg, geometry=geometry)["bounds"]
+        self.assertEqual(limits, {"x": [-3, 22.6], "y": [-22.6, 22.6],
+                                  "z": [16, 47.1], "pitch": [-90, 90]})
+        home = PreviewBridge(geometry).poll()
+        self.assertFalse(home["connected"])
+        self.assertEqual(home["joints"], vars(JointAngles()))
+        pose = geometry.desk_pose(tuple(home["pose"].values()), base_deg=home["joints"]["base"])
+        self.assertEqual(tuple(round(v, 2) for v in pose), (7.78, -3, 44.10, 19.68))
+        self.assertLess(pose[2], limits["z"][1])
+        wire = geometry.wire_pose((15, -3, 33, -30))
+        self.assertEqual(wire, (29.7, 0, 9.1, -4.7))
+        solution = inverse(WorldPose(*wire))
+        self.assertTrue(solution.ok)
+        self.assertTrue(geometry.shade.destination_clear(solution.joints, geometry))
+        self.assertTrue(geometry.shade.safe_path(JointAngles(), solution.joints, geometry))
+
 
 class TestMoveJoint(unittest.TestCase):
     def _bridge_with_get(self):
@@ -236,16 +265,16 @@ class TestMoveJoint(unittest.TestCase):
 
     @patch("tools.arm_viewer.bridge.time.sleep")
     def test_focus_absolute(self, sleep):
-        for target in (0, 317, 800):
+        for target in (0, 317, 800, 801, 900):
             b = self._bridge_with_get()
-            b.head_state = Mock(side_effect=[{"focus": 4}, {"focus": target}])
+            b.link.read_focus.side_effect = [4, target]
             b._query = Mock()
             self.assertEqual(b.set_focus(target)["actual"], target)
             b._query.assert_called_once_with(f"servo 2 {target} {max(500, abs(target-4)*2)}")
 
     def test_focus_limits(self):
         b = self._bridge_with_get()
-        for target in (-1, 801, 1000, True, 1.5, "500", None):
+        for target in (-1, 901, 1000, True, 1.5, "500", None):
             with self.assertRaises(ValueError):
                 b.set_focus(target)
         b.link._cmd.assert_not_called()
@@ -275,6 +304,30 @@ class TestMoveJoint(unittest.TestCase):
 
 
 class TestMotionOptIn(unittest.TestCase):
+    def test_short_head_rejects_base_and_table_collisions_without_sending(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("未装 fastapi")
+        panel = hotspot_stub(online=True)
+        with TestClient(create_app(panel, allow_motion=True)) as c:
+            config = c.get("/api/config").json()
+            self.assertEqual(config["bounds"], c.get("/api/limits").json()["bounds"])
+            self.assertEqual(config["bounds"]["z"], [16, 47.1])
+            self.assertEqual(config["preset_bounds"]["z"], [10, 34.2])
+            self.assertEqual(config["outlet_pitch_deg"], -25.32)
+            self.assertEqual(config["outlet_length_cm"], 2.27)
+            self.assertEqual(config["settle_margin_cm"], .5)
+            for z, pitch in ((28, -85), (16, -55)):
+                pose = dict(x=15, y=-3, z=z, pitch=pitch)
+                wire = panel.geometry.wire_pose(tuple(pose.values()))
+                self.assertTrue(inverse(WorldPose(*wire)).ok)
+                r = c.post("/api/move", json=pose)
+                self.assertEqual(r.status_code, 400, r.text)
+                self.assertIn("灯罩", r.json()["error"])
+                self.assertFalse(r.json()["sent"])
+        panel.link._cmd.assert_not_called()
+
     def test_move_route_absent_by_default(self):
         try:
             app = create_app(panel_stub(), allow_motion=False)
@@ -319,6 +372,18 @@ def _sample_preset(name="demo", **over):
 
 
 class TestPresetStore(unittest.TestCase):
+    def test_explicit_geometry_does_not_inherit_legacy_limits(self):
+        from lamp_host.config import settings
+        from lamp_host.world import ArmGeometry
+        cfg = settings.load(settings.DEFAULT_PATH.with_name("settings.hotspot.yaml"))
+        geometry = ArmGeometry.from_config(cfg)
+        with patch.dict(os.environ, {"LAMP_CFG": str(settings.DEFAULT_PATH)}):
+            for step in (dict(x=-3, y=-15, z=33, pitch=-30),
+                         dict(x=16, y=-3, z=33, pitch=45.1)):
+                preset = validate_preset(_sample_preset(steps=[step]), geometry=geometry,
+                                         adjust=True, check_reach=True)
+                self.assertEqual({k: preset["steps"][0][k] for k in step}, step)
+
     def test_validate_preset_normalizes_and_rejects_bad_input(self):
         p = validate_preset(_sample_preset())
         self.assertEqual(p["version"], 1)
@@ -441,13 +506,13 @@ class TestReconnect(unittest.TestCase):
 class TestPresetFocus(unittest.TestCase):
     def test_round_trip(self):
         data = _sample_preset()
-        data["steps"][0]["focus"] = 0
+        data["steps"][0]["focus"] = 900
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"LAMP_PRESET_DIR": td}):
             save_preset(data)
             result = load_preset(data["name"])
-        self.assertEqual(result["steps"][0]["focus"], 0)
+        self.assertEqual(result["steps"][0]["focus"], 900)
         self.assertNotIn("focus", result["steps"][1])
-        for bad in (-1, 801, None, True, 1.5, "20"):
+        for bad in (-1, 901, None, True, 1.5, "20"):
             data["steps"][1]["focus"] = bad
             with self.assertRaises(ValueError):
                 validate_preset(data)
@@ -457,13 +522,15 @@ class TestPresetFocus(unittest.TestCase):
         data = _sample_preset()
         data["steps"][0]["focus"] = 0
         data["steps"].append(dict(data["steps"][1], focus=800, move_ms=600))
+        data["steps"].append(dict(data["steps"][1], focus=900, move_ms=500))
         b = FakePresetBridge()
         b.preset_focus = Mock()
         player = PresetPlayer(b)
         player.play(data)
         self.assertTrue(_wait_idle(player))
         self.assertEqual(player.state["state"], "idle")
-        rt = Mock(selected_presets={"demo": data}, desk_h=desk_height(), pose_bounds={})
+        from lamp_host.world import ArmGeometry
+        rt = Mock(selected_presets={"demo": data}, geometry=ArmGeometry(desk_height()), pose_bounds={})
         rt.link.pose.return_value = ["pose ACCEPTED"]
         rt.link.preset_focus.return_value = []
         rt.link.last_ok = True
@@ -471,7 +538,8 @@ class TestPresetFocus(unittest.TestCase):
         with patch("lamp_host.behavior.library", return_value=rt.selected_presets):
             self.assertTrue(play(rt, "demo")[0])
         for device in (b, rt.link):
-            self.assertEqual([c.args for c in device.preset_focus.call_args_list], [(0, 400), (800, 600)])
+            self.assertEqual([c.args for c in device.preset_focus.call_args_list],
+                             [(0, 400), (800, 600), (900, 500)])
 
     def test_id2_wire_format(self):
         from lamp_host.link.device_link import DeviceLink
@@ -480,11 +548,66 @@ class TestPresetFocus(unittest.TestCase):
         b.preset_focus(0, 400)
         b._query.assert_called_once_with("servo 2 0 400")
         link = Mock()
-        DeviceLink.preset_focus(link, 800, 600)
-        link._cmd.assert_called_once_with("servo 2 800 600")
+        for bad in (-1, 901, 996, True, 900.0):
+            with self.assertRaises(ValueError):
+                DeviceLink.preset_focus(link, bad, 600)
+        link._cmd.assert_not_called()
+        DeviceLink.preset_focus(link, 900, 600)
+        link._cmd.assert_called_once_with("servo 2 900 600")
 
 
 class TestPresetPlayer(unittest.TestCase):
+    def test_guarded_wait_can_be_stopped_locally_or_from_main_panel(self):
+        from lamp_host.link.device_link import DeviceLink
+        from tests.fake_device import MemoryTransport
+
+        class MovingTransport(MemoryTransport):
+            def send_line(self, line):
+                super().send_line(line)
+                if line.startswith("pose "):
+                    self.arm.busy = True
+                if line == "status" and self.arm.busy:
+                    waiting.set()
+
+        for local_stop in (True, False):
+            with self.subTest(local_stop=local_stop):
+                waiting = threading.Event()
+                panel = hotspot_stub(online=True)
+                transport = MovingTransport()
+                panel.link = DeviceLink(transport, geometry=panel.geometry, cmd_timeout=.3)
+                panel.rt._stop = threading.Event()
+                panel.rt._utter_lock = threading.Lock()
+                panel.rt._arm_bus_ready.return_value = (True, "")
+                player = PresetPlayer(SharedBridge(panel), geometry=panel.geometry)
+                step = dict(x=15, y=-3, z=33, pitch=-30, move_ms=200, hold_ms=0)
+                player.play(_sample_preset(steps=[step, step]))
+                self.assertTrue(waiting.wait(2))
+                if local_stop:
+                    player.stop()
+                else:
+                    panel.link.stop()
+                self.assertTrue(_wait_idle(player, timeout=1))
+                self.assertFalse(panel.rt._utter_lock.locked())
+                self.assertEqual(player.state["state"], "idle" if local_stop else "error")
+                self.assertEqual(transport.commands.count("stop"), 1)
+                self.assertEqual(sum(cmd.startswith("pose ") for cmd in transport.commands), 1)
+
+    def test_guarded_sequence_requires_idle_before_next_point(self):
+        from contextlib import nullcontext
+        panel = hotspot_stub(online=True)
+        bridge = SharedBridge(panel)
+        bridge.playback = nullcontext
+        panel.link.wait_idle.side_effect = RuntimeError("未确认静止")
+        player = PresetPlayer(bridge, geometry=panel.geometry)
+        step = dict(x=15, y=-3, z=33, pitch=-30, move_ms=200, hold_ms=0)
+        player.play(_sample_preset(steps=[step, step]))
+        self.assertTrue(_wait_idle(player))
+        self.assertEqual(player.state["state"], "error")
+        self.assertIn("未确认静止", player.state["error"])
+        panel.link.wait_idle.assert_called_once()
+        panel.link.check_pose_path.assert_called_once_with((29.7, 0, 9.1, -4.7))
+        panel.link._cmd.assert_called_once_with("pose 29.7 0.0 9.1 -4.7 200", timeout=2.0)
+
     def test_play_requires_connected_bridge(self):
         player = PresetPlayer(FakePresetBridge(connected=False))
         with self.assertRaises(ValueError):
@@ -545,6 +668,53 @@ class TestPresetPlayer(unittest.TestCase):
 
 
 class TestPresetRoutes(unittest.TestCase):
+    def test_legacy_preset_list_marks_adjusted_steps_without_overwriting(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("未装 fastapi")
+        panel = hotspot_stub()
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"LAMP_PRESET_DIR": tmp}):
+            preset = _sample_preset(steps=[dict(x=24.8, y=-2, z=28.1, pitch=-30),
+                                           dict(x=15, y=-3, z=33, pitch=-30)])
+            path = Path(tmp) / "demo.json"
+            original = json.dumps(preset)
+            path.write_text(original, encoding="utf-8")
+            with TestClient(create_app(panel)) as c:
+                [listed] = c.get("/api/presets").json()["presets"]
+            self.assertEqual(listed["adjusted_steps"], [1])
+            self.assertNotIn("_requested", listed)
+            self.assertLessEqual(listed["steps"][0]["x"], 22.6)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
+    def test_save_list_and_play_share_panel_limits(self):
+        try:
+            from fastapi.testclient import TestClient
+        except ImportError:
+            self.skipTest("未装 fastapi")
+        from lamp_host.config import settings
+        panel = hotspot_stub()
+        # 现场机型可以越过 X=0，但面板进一步收窄到 -1.5，预设应严格跟随面板。
+        panel.cfg["safety"]["pose_bounds"]["x"][0] = -1.5
+        step = dict(x=-3, y=-15, z=33, pitch=-30, move_ms=200, hold_ms=0)
+        data = _sample_preset(steps=[step])
+        expected = dict(step, x=-1.5)
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+                "LAMP_PRESET_DIR": tmp, "LAMP_CFG": str(settings.DEFAULT_PATH)}):
+            app = create_app(panel, allow_motion=True)
+            player = app.state.preset_player
+            player.bridge = FakePresetBridge()
+            with TestClient(app) as c:
+                saved = c.post("/api/presets", json=data)
+                self.assertEqual(200, saved.status_code, saved.text)
+                self.assertEqual(saved.json()["preset"]["steps"], [expected])
+                self.assertEqual(c.get("/api/presets").json()["presets"][0]["steps"], [expected])
+                played = c.post("/api/presets/play", json=data)
+                self.assertEqual(200, played.status_code, played.text)
+                self.assertEqual(played.json()["steps"], [expected])
+                self.assertTrue(_wait_idle(player))
+                self.assertEqual(player.bridge.calls, [(-1.5, -15, 33, -30, 200)])
+
     def _client(self, allow_motion):
         try:
             from fastapi.testclient import TestClient
@@ -574,6 +744,8 @@ class TestPresetRoutes(unittest.TestCase):
 
     def test_play_routes_absent_without_allow_motion(self):
         with self._client(allow_motion=False) as c:
+            config = c.get("/api/config").json()
+            self.assertEqual(config["bounds"], config["preset_bounds"])
             paths = [getattr(r, "path", "") for r in c.app.routes]
             self.assertIn("/api/presets", paths)
             self.assertNotIn("/api/presets/play", paths)
@@ -590,6 +762,10 @@ class TestPresetRoutes(unittest.TestCase):
                        "$('psAdd').onclick=psAdd"):
             self.assertIn(needle, html)
         self.assertIn("/api/presets/play", html)
+        self.assertNotIn("x 0–37", html)
+        self.assertNotIn("z:[10,34.2]", html)
+        self.assertIn("presetHeightIssue(data.steps)", html)
+        self.assertIn("inverseReason(result)", html)
 
 
 if __name__ == "__main__":

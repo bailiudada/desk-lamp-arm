@@ -126,7 +126,13 @@ void NetLink::refresh() {
     uint8_t w = 0;
     for (uint8_t i = 0; i < client_count_; ++i) {
         if (clients_[i] && clients_[i].connected()) {
-            clients_[w++] = clients_[i];
+            // Arduino-ESP32 2.0.17 的 WiFiClient::operator= 先 stop()。
+            // 原地赋值会关掉刚接入的连接，只有前面出现空位时才移动。
+            if (w != i) {
+                clients_[w] = clients_[i];
+                clients_[i] = WiFiClient();
+            }
+            ++w;
         } else {
             clients_[i].stop();
         }

@@ -31,7 +31,7 @@
     lastAssistantSeq: 0,
     poseDirty: false,
     jointDirty: false,
-    lightTimer: 0,
+    radialBusy: false,
     failCount: 0,
     activeTab: 'control',
     streamAt: 0,
@@ -119,6 +119,7 @@
       +(h.calibrating?' · 坐姿标定中':h.calibrated?.length?' · 已标定':' · 默认基准'),
       ...Object.values(h.behaviors||{}).map(v=>v.label+'   '+(v.active==null?'无法判断':v.active?v.seconds+' / '+v.threshold+' 秒':'未触发'))].join('\n');
     app.failCount = 0;
+    renderTracking(s.tracking || {});
     renderBadges(s);
     renderReadouts(s);
     renderVideo(s);
@@ -127,15 +128,96 @@
     renderChatStatus(s);
   }
 
-  function renderBadges(s) {
-    const follow = s.tracking || {};
+  function renderTracking(follow) {
     $('tracking-box').hidden = !follow.active;
-    if (follow.active) {
-      const focus = follow.auto_focus ? '自动聚光 ' + (follow.focus ?? '待确认') : '手动聚光';
-      const [dx,dy] = follow.offset_cm || [0,0];
-      const shift = dx||dy ? '偏移 '+(dx<0?'后':'前')+Math.abs(dx)+' / '+(dy<0?'右':'左')+Math.abs(dy)+' cm' : '';
-      $('tracking-status').textContent = [follow.name, follow.state, focus,shift].filter(Boolean).join(' · ');
+    renderRadial(follow);
+    if (!follow.active) return;
+    const focus = follow.auto_focus ? '自动聚光 ' + (follow.focus ?? '待确认') : '手动聚光';
+    const [dx, dy] = follow.offset_cm || [0, 0];
+    const shift = [dx && (dx < 0 ? '后' : '前') + Math.abs(dx),
+                   dy && (dy < 0 ? '右' : '左') + Math.abs(dy)].filter(Boolean).join(' / ');
+    const status = $('tracking-status');
+    status.textContent = [follow.name, follow.state, focus, shift && '偏移 ' + shift + ' cm'].filter(Boolean).join(' · ');
+    const details = $('tracking-details');
+    details.hidden = !('observed_xyz' in follow || follow.goal_xyz || follow.pose);
+    const seen = Number.isFinite(follow.observed_xyz?.[2]);
+    const holding = follow.state !== '跟踪中' || (!details.hidden && !seen);
+    status.classList.toggle('warn-text', holding);
+    if (details.hidden) return;
+
+    // 空值表示没有有效观测，不能转成 0 cm。无解或等待时显示最近一次下发的指令。
+    const value = (v, unit = ' cm') => Number.isFinite(v) ? num(v) + unit : '—';
+    $('tracking-observed').textContent = value(follow.observed_xyz?.[2]);
+    $('tracking-goal-label').textContent = holding ? '上次目标 Z' : '本步目标 Z';
+    $('tracking-goal').textContent = value(follow.goal_xyz?.[2]);
+    $('tracking-source-label').textContent = holding ? '上次光源 Z' : '光源指令 Z';
+    $('tracking-source').textContent = value(follow.pose?.[2]);
+    $('tracking-pitch-label').textContent = holding ? '上次俯仰' : '指令俯仰';
+    $('tracking-pitch').textContent = value(follow.pose?.[3], '°');
+    const gap = $('tracking-gap');
+    gap.textContent = !seen ? '暂无有效观测，保留上次指令' :
+      (holding ? '上次目标' : '本步目标') + '距当前所需照射点 ' + value(follow.remaining_cm) +
+      '（含偏移及桌面修正）';
+    gap.classList.toggle('warn-text', holding || follow.remaining_cm >= 1.2);
+
+    const fb = follow.feedback;
+    const feedback = $('tracking-feedback');
+    if (!fb) {
+      feedback.textContent = '暂无编码器回读';
+      return;
     }
+    const deviation = (v, negative, positive) => {
+      if (!Number.isFinite(v)) return '—';
+      if (Math.abs(v) < .05) return '0.0 cm';
+      return (v < 0 ? negative : positive) + ' ' + value(Math.abs(v));
+    };
+    const radial = deviation(fb.spot_error_cm, '偏近（靠底座）', '偏远');
+    const height = deviation(fb.height_error_cm, '偏低', '偏高');
+    feedback.textContent = '编码器估算 · 光源 Z ' + value(fb.pose?.[2]) + ' · 俯仰 ' + value(fb.pose?.[3], '°') +
+      '\n相对已下发目标 · 径向 ' + radial + ' · 高度 ' + height + '\n以上为模型估算，未实测光斑。';
+  }
+
+  function hasRadial(follow) {
+    return follow?.active && follow.object_id && Number.isFinite(follow.radial_cm) &&
+      typeof follow.radial_ready === 'boolean';
+  }
+
+  function renderRadial(follow) {
+    const row = $('tracking-radial');
+    row.hidden = !hasRadial(follow);
+    $$('[data-radial]', row).forEach((b) => {
+      b.disabled = row.hidden || app.radialBusy || !follow.radial_ready;
+    });
+    if (row.hidden) return;
+    const cm = follow.radial_cm;
+    const amount = (cm > 0 ? '向外 ' : cm < 0 ? '向内 ' : '') + Math.abs(cm) + ' cm';
+    const state = app.radialBusy ? ' · 正在提交' : follow.radial_ready ? '' : ' · 暂不可调';
+    $('tracking-radial-state').textContent = '累计 ' + amount + state;
+  }
+
+  async function adjustRadial(step) {
+    const follow = app.state?.tracking;
+    if (!hasRadial(follow) || !follow.radial_ready || app.radialBusy || ![-1, 0, 1].includes(step)) return;
+    app.radialBusy = true;
+    renderRadial(follow);
+    try {
+      const result = await api('/api/tracking/radial', {
+        method: 'POST', body: {object_id: follow.object_id, step_cm: step}, timeout: 15000,
+      });
+      const ok = result?.ok === true;
+      const detail = result?.detail || (ok ? '桌面光斑修正已提交' : '桌面光斑修正失败');
+      const same = app.state?.tracking?.object_id === follow.object_id;
+      toast(same ? detail : '上次跟踪 · ' + detail, ok ? 'ok' : 'warn');
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      // 请求期间可能已换目标或抬起物品；使用最新状态判断能否继续。
+      app.radialBusy = false;
+      renderRadial(app.state?.tracking);
+    }
+  }
+
+  function renderBadges(s) {
     const d = s.device || {};
     const v = s.video || {};
     const b = s.brain || {};
@@ -232,14 +314,40 @@
   }
 
   function renderControl(s) {
+    const compatible = $('panel-version').content === s.panel?.version &&
+      s.panel?.focus_max === Number($('focus-target').max);
+    $('old-panel').hidden = compatible;
+    focusConnection(compatible && !!s.device?.online);
+    if (!compatible) focusMessage('请重启上位机加载聚散接口', 'warn-text');
+    const limits = axesLimits();
+    if (!limits) {
+      $('pose-limits').textContent = '未收到当前手动范围，暂不能下发。';
+      return;
+    }
+    const ranges = ['x', 'y', 'z', 'pitch'].map((key) => {
+      const [lo, hi] = limits[key];
+      const input = $('pose-' + key);
+      input.min = lo;
+      input.max = hi;
+      return key === 'pitch' ? `俯仰 ${lo}° 至 ${hi}°` : `${key.toUpperCase()} ${lo} 至 ${hi} cm`;
+    });
+    $('pose-limits').textContent = '手动范围为 ' + ranges.join('、') + '。';
     const st = (s.device || {}).status || {};
     const light = st.light || {};
+    const max = light.bri_max === 200 ? 200 : 100;
+    const ready = compatible && !!s.device?.online && light.brightness !== undefined;
+    const bri = $('light-bri'), number = $('out-bri'), cct = $('light-cct');
+    bri.disabled = number.disabled = cct.disabled = !ready;
+    $$('[data-preset]').forEach(b => { b.disabled = !ready; });
+    if (Number(bri.max) !== max) bri.max = number.max = max;
+    $('light-range').textContent = ready ? '亮度 0–' + max : '等待读取主控范围';
+    $('light-hint').textContent = !ready ? '' : max === 200
+      ? '高亮前请确认灯板供电和散热。仅 USB 供电时请勿调至高亮。'
+      : '当前主控上限为 100。先更新 C3 灯板，再更新机械臂主控，可调至 200。';
     if (light.brightness !== undefined) {
-      const bri = $('light-bri');
-      const cct = $('light-cct');
-      if (document.activeElement !== bri) {
+      if (!isEditing(['light-bri', 'out-bri'])) {
         bri.value = light.brightness;
-        $('out-bri').textContent = light.brightness;
+        number.value = light.brightness;
       }
       if (document.activeElement !== cct) {
         cct.value = light.cct;
@@ -252,8 +360,9 @@
       $('pose-x').value = num(p.x, 1);
       $('pose-y').value = num(p.y, 1);
       $('pose-z').value = num(p.z, 1);
-      $('pose-pitch').value = num(p.pitch, 0);
+      $('pose-pitch').value = num(p.pitch, 1);
     }
+    previewHeights();
     const j = jointsOf(s);
     if (j && j.base !== undefined && !app.jointDirty
         && !isEditing(['joint-base', 'joint-shoulder', 'joint-elbow', 'joint-wrist'])) {
@@ -297,7 +406,13 @@
       ['模式', st.mode || w.mode],
       ['固件状态', st.arm || '—'],
       ['网络', st.net || '—'],
-      ['L4 杆长', st.l4 ? `${num(st.l4, 2)} cm` : '—'],
+      ['肩轴离桌', d.shoulder_height_cm != null ? `${num(d.shoulder_height_cm, 2)} cm` : '—'],
+      ['腕轴到光源的轴向投影', d.outlet_length_cm != null ? `${num(d.outlet_length_cm, 2)} cm` : '—'],
+      ['光轴安装俯仰', d.outlet_pitch_deg != null ? `${num(d.outlet_pitch_deg, 2)}°` : '—'],
+      ['出光口法向偏移', d.outlet_offset_cm != null ? `${num(d.outlet_offset_cm, 2)} cm` : '—'],
+      ['出光口右偏', d.outlet_right_cm != null ? `${num(d.outlet_right_cm)} cm` : '—'],
+      ['自动照射光源高度下限', d.min_light_z_cm != null ? `${num(d.min_light_z_cm)} cm` : '—'],
+      ['固件参考长度 L4', st.l4 ? `${num(st.l4, 2)} cm` : '—'],
       ['位姿可信', st.pose_known ? 'yes' : 'no / 需 sync'],
       ['状态延时', d.latency_ms != null ? `${num(d.latency_ms, 0)} ms` : '—'],
       ['快照年龄', d.age_s != null ? `${num(d.age_s, 1)} s` : '—'],
@@ -308,6 +423,8 @@
       ['灯头 X', p.x !== undefined ? `${num(p.x)} cm` : '—'],
       ['灯头 Y', p.y !== undefined ? `${num(p.y)} cm` : '—'],
       ['灯头 Z', p.z !== undefined ? `${num(p.z)} cm` : '—'],
+      ['灯罩最低点离桌（估算）', d.shade_lowest_z_cm != null ? `${num(d.shade_lowest_z_cm)} cm` : '—',
+        d.shade_lowest_z_cm != null && d.shade_lowest_z_cm <= d.shade_clearance_cm ? 'warn-text' : ''],
       ['俯仰', p.pitch !== undefined ? `${num(p.pitch)}°` : '—'],
       ['底座 base', j.base !== undefined ? `${num(j.base)}°` : '—'],
       ['肩 shoulder', j.shoulder !== undefined ? `${num(j.shoulder)}°` : '—'],
@@ -319,7 +436,7 @@
     ]);
 
     $('st-light').innerHTML = kvRows([
-      ['亮度', light.brightness != null ? `${light.brightness} / 100` : '—'],
+      ['亮度', light.brightness != null ? `${light.brightness} / ${light.bri_max ?? 100}` : '—'],
       ['色温', light.cct != null ? `${light.cct} / 100（0 暖 100 冷）` : '—'],
       ['调光模块', light.module || '—'],
     ]);
@@ -442,15 +559,84 @@
       else if (!quiet) toast(`灯光 ${body.brightness}/${body.cct} 已下发`, 'ok');
     } catch (e) { toast(e.message, 'err'); }
   }
-  function scheduleLight() {
-    clearTimeout(app.lightTimer);
-    app.lightTimer = setTimeout(() => sendLight(true), 180);
+
+  // ID2 位置与亮度、四轴位姿独立。只在连接时、取当前和下发时回读。
+  let focusOnline = null, focusBusy = false, focusSession = 0;
+  function focusMessage(text, cls = '') {
+    $('focus-status').textContent = text;
+    $('focus-status').className = cls;
+  }
+  function focusControls() {
+    const input = $('focus-target');
+    const locked = !focusOnline || focusBusy;
+    $$('#focus-box input, #focus-box button').forEach(el => { el.disabled = locked; });
+    $('btn-focus-send').disabled = locked || !input.validity.valid;
+    $$('[data-focus]').forEach(b => {
+      const selected = Number(b.dataset.focus) === input.valueAsNumber;
+      b.classList.toggle('on', selected);
+      b.setAttribute('aria-pressed', String(selected));
+    });
+  }
+  function previewFocus(value) {
+    const input = $('focus-target');
+    if (value !== undefined) input.value = value;
+    if (input.validity.valid) {
+      $('focus-slider').value = input.value;
+      focusMessage('目标 ' + input.value + '，尚未下发');
+    } else {
+      focusMessage('请输入 0–' + input.max + ' 的整数位置', 'warn-text');
+    }
+    focusControls();
+  }
+  function focusConnection(online) {
+    if (online === focusOnline) return;
+    focusOnline = online;
+    focusSession++;
+    $('focus-actual').textContent = '—';
+    $('focus-target').value = '';
+    if (online && !focusBusy) requestFocus(false);
+    else {
+      focusMessage(online ? '请重新取当前值' : '设备离线，无法调节', 'warn-text');
+      focusControls();
+    }
+  }
+  async function requestFocus(send) {
+    const input = $('focus-target');
+    if (!focusOnline || focusBusy || (send && !input.validity.valid)) return;
+    const target = input.valueAsNumber, session = focusSession;
+    focusBusy = true;
+    focusControls();
+    focusMessage(send ? '正在调节并回读位置…' : '正在读取 2 号舵机…');
+    try {
+      const data = await api('/api/focus', send
+        ? { method: 'POST', body: { target }, timeout: 18000 } : {});
+      if (session !== focusSession) return;
+      $('focus-actual').textContent = data.actual;
+      if (!Number.isInteger(data.actual) || data.actual < 0 || data.actual > Number(input.max)) {
+        input.value = '';
+        focusMessage('实测超出 0–' + input.max + '，请检查灯罩行程', 'warn-text');
+      } else if (!send) {
+        input.value = data.actual;
+        $('focus-slider').value = data.actual;
+        focusMessage('已读取当前位置');
+      } else {
+        const msg = '目标 ' + target + '，实测 ' + data.actual;
+        focusMessage(data.ok ? '已到位 · ' + msg : '未到位 · ' + msg + '，请检查灯罩', data.ok ? 'ok-text' : 'warn-text');
+      }
+    } catch (err) {
+      if (session !== focusSession) return;
+      $('focus-actual').textContent = '—';
+      focusMessage(err.message, 'err-text');
+    } finally {
+      focusBusy = false;
+      focusControls();
+    }
   }
 
   function readPose() {
     return {
-      x: Number($('pose-x').value), y: Number($('pose-y').value),
-      z: Number($('pose-z').value), pitch: Number($('pose-pitch').value),
+      x: $('pose-x').valueAsNumber, y: $('pose-y').valueAsNumber,
+      z: $('pose-z').valueAsNumber, pitch: $('pose-pitch').valueAsNumber,
       ms: Number($('pose-ms').value) || 1500,
     };
   }
@@ -459,13 +645,59 @@
     $('pose-x').value = num(p.x, 1);
     $('pose-y').value = num(p.y, 1);
     $('pose-z').value = num(p.z, 1);
-    $('pose-pitch').value = num(p.pitch, 0);
+    $('pose-pitch').value = num(p.pitch, 1);
     app.poseDirty = false;
+    $('pose-feedback').textContent = '';
+    previewHeights();
+  }
+  // 静态试算只依赖 X、Y、俯仰。保留不连续的高度区间，不把目标吸附到边界。
+  let heightKey = '', heightTimer, heights = null;
+  function previewHeights() {
+    if (!$('old-panel').hidden || !app.state?.device?.min_light_z_cm) return;
+    const {x, y, z, pitch} = readPose();
+    const el = $('pose-heights');
+    const key = [x, y, pitch].every(Number.isFinite)
+      ? new URLSearchParams({x, y, pitch}).toString() : '';
+    if (heightKey !== key) {
+      clearTimeout(heightTimer);
+      heightKey = key;
+      heights = null;
+      el.className = '';
+      el.textContent = key ? '正在试算可达高度…' : '';
+      if (key) heightTimer = setTimeout(async () => {
+        try {
+          const data = await api('/api/pose/heights?' + key, { timeout: 4000 });
+          if (heightKey !== key) return;
+          heights = data.intervals;
+          previewHeights();
+        } catch (_) {
+          if (heightKey === key) el.textContent = '未能试算高度，下发时仍会校验位姿。';
+        }
+      }, 250);
+    }
+    if (!heights) return;
+    const allowed = heights.some(([lo, hi]) => z >= lo && z <= hi);
+    el.classList.toggle('warn-text', !allowed);
+    const spans = heights.map(([lo, hi]) => lo === hi ? num(lo) : num(lo) + '–' + num(hi));
+    el.textContent = spans.length
+      ? (allowed ? '' : '此高度不可达。') + '固定 X、Y 和俯仰，可选 Z 约 ' + spans.join('、') + ' cm。下发时另验路径。'
+      : '固定 X、Y 和俯仰时无可达高度，请调整其中一项。';
   }
   async function sendPose(body, label = '位姿') {
+    if (!body && !app.poseDirty) {
+      toast('请先修改位姿参数', 'warn');
+      return;
+    }
     const p = body || readPose();
-    if ([p.x, p.y, p.z, p.pitch].some((v) => !Number.isFinite(v))) {
-      toast('位姿必须是数字', 'warn'); return;
+    const limits = axesLimits();
+    if (!limits) { toast('还未收到后台手动范围', 'warn'); return; }
+    $('pose-feedback').textContent = '';
+    for (const key of ['x', 'y', 'z', 'pitch']) {
+      const [lo, hi] = limits[key];
+      if (!Number.isFinite(p[key]) || p[key] < lo || p[key] > hi) {
+        toast(`请将 ${key.toUpperCase()} 设在手动范围 ${lo} 至 ${hi} 内`, 'warn');
+        return;
+      }
     }
     try {
       const r = await api('/api/pose', { method: 'POST', body: p, timeout: 8000 });
@@ -476,12 +708,17 @@
       } else {
         toast('设备拒绝位姿，检查限位 / 逆解可达性（看日志）', 'warn');
       }
-    } catch (e) { toast(e.message, 'err'); }
+    } catch (e) {
+      $('pose-feedback').textContent = e.message;
+      toast(e.message, 'err');
+    }
   }
 
   function axesLimits() {
-    const s = app.state || {};
-    return s.limits || { x: [5, 35], y: [-25, 25], z: [0, 30], pitch: [-80, 20] };
+    const limits = app.state?.limits;
+    return ['x', 'y', 'z', 'pitch'].every(k =>
+      Array.isArray(limits?.[k]) && limits[k].length === 2 && limits[k].every(Number.isFinite)
+    ) ? limits : null;
   }
 
   function jog(axis, dir) {
@@ -489,7 +726,19 @@
     const stepDeg = stepCm >= 5 ? 10 : 5;
     const p = readPose();
     if (!Number.isFinite(p[axis])) { toast('当前位姿不是数字', 'warn'); return; }
-    const lim = axesLimits()[axis];
+    const limits = axesLimits();
+    if (!limits) { toast('还未收到后台手动范围', 'warn'); return; }
+    // 回零或固定关节动作可能在手动限位框外。不可把整个超限差值当作一步微调。
+    const current = poseOf(app.state);
+    for (const key of ['x', 'y', 'z', 'pitch']) {
+      const [lo, hi] = limits[key];
+      if ((current && (current[key] < lo || current[key] > hi)) ||
+          !Number.isFinite(p[key]) || p[key] < lo || p[key] > hi) {
+        toast(`${key.toUpperCase()} 超出手动范围 ${lo} 至 ${hi}，已取消微调。请单独设定可达位姿。`, 'warn');
+        return;
+      }
+    }
+    const lim = limits[axis];
     let next = p[axis] + dir * (axis === 'pitch' ? stepDeg : stepCm);
     if (lim) next = clamp(next, Number(lim[0]), Number(lim[1]));
     p[axis] = Math.round(next * 10) / 10;
@@ -809,6 +1058,7 @@
     } catch (e) {
       app.failCount += 1;
       if (app.failCount === 1) {
+        if (!app.wsOk) focusConnection(false);
         toast(`状态接口不可用：${e.message}`, 'err', 4000);
         setBadge('badge-device', 'err', '面板断开');
         setBadge('badge-camera', 'err', '状态不可用');
@@ -838,22 +1088,39 @@
     ['light-bri', 'light-cct'].forEach((id) => {
       const el = $(id);
       el.addEventListener('input', () => {
-        $(id === 'light-bri' ? 'out-bri' : 'out-cct').textContent = el.value;
-        scheduleLight();
+        if (id === 'light-bri') $('out-bri').value = el.value;
+        else $('out-cct').textContent = el.value;
       });
-      el.addEventListener('change', () => { clearTimeout(app.lightTimer); sendLight(false); });
+      el.addEventListener('change', () => sendLight(false));
+    });
+    $('out-bri').addEventListener('keydown', e => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      if (!e.target.reportValidity()) return;
+      $('light-bri').value = e.target.valueAsNumber;
+      sendLight(false);
     });
     $$('[data-preset]').forEach((b) => b.addEventListener('click', () => {
       const p = (app.state && app.state.presets || []).find((x) => x.name === b.dataset.preset);
       if (!p) return;
-      $('light-bri').value = p.brightness; $('out-bri').textContent = p.brightness;
+      $('light-bri').value = p.brightness; $('out-bri').value = p.brightness;
       $('light-cct').value = p.cct; $('out-cct').textContent = p.cct;
       sendLight(false);
     }));
 
+    $('focus-slider').addEventListener('input', e => previewFocus(e.target.value));
+    $('focus-target').addEventListener('input', () => previewFocus());
+    $$('[data-focus]').forEach(b => b.addEventListener('click', () => previewFocus(b.dataset.focus)));
+    $('btn-focus-read').addEventListener('click', () => requestFocus(false));
+    $('btn-focus-send').addEventListener('click', () => requestFocus(true));
+
     // 位姿
     ['pose-x', 'pose-y', 'pose-z', 'pose-pitch'].forEach((id) => {
-      $(id).addEventListener('input', () => { app.poseDirty = true; });
+      $(id).addEventListener('input', () => {
+        app.poseDirty = true;
+        $('pose-feedback').textContent = '';
+        previewHeights();
+      });
     });
     $('btn-pose-send').addEventListener('click', () => sendPose());
     $('btn-pose-current').addEventListener('click', () => {
@@ -909,6 +1176,7 @@
       postSimple('/api/mode', { name: b.dataset.mode }, `模式切到「${b.textContent}」`, b);
     }));
 
+    $$('[data-radial]').forEach((b) => b.addEventListener('click', () => adjustRadial(Number(b.dataset.radial))));
     // 急停 / 回零 / 同步
     $('btn-unfollow').addEventListener('click', () =>
       postSimple('/api/tracking/stop', {}, '已停止跟踪', $('btn-unfollow')));

@@ -40,7 +40,6 @@ class BailianVoicePipeline:
         self.asr_kwargs = dict(asr_kwargs or {})
         self._thread: threading.Thread | None = None
         self.on_error = None
-        self._notice = None
         self._continuous_speaker = None
         self._stop = threading.Event()
         self.last_text = ""
@@ -204,18 +203,26 @@ class BailianVoicePipeline:
             if speaker is not self._continuous_speaker:
                 speaker.__exit__(None,None,None)
 
-    def notice(self, text, valid):
-        if self._thread and self._thread.is_alive():
-            self._notice = (text, valid)
-        elif self.phase in ("idle", "stopped") and valid():
-            speaker = self._open_speaker()
-            if speaker:
-                self.phase = "speaking"
-                try:
-                    speaker.speak(text, cloud_deadline=None)
-                finally:
-                    self.phase = "idle"
-                    speaker.__exit__(None,None,None)
+    def notice(self, text, valid) -> bool:
+        """提示播完才返回。调用方先暂停持续聆听，再决定是否执行动作。"""
+        if (self._thread and self._thread.is_alive()) or not valid():
+            return False
+        speaker = self._open_speaker()
+        if speaker is None:
+            return False
+        self.phase = "speaking"
+        try:
+            if not valid():
+                return False
+            speaker.speak(text, cloud_deadline=None)
+            self.last_audio_source = getattr(speaker, "last_source", "")
+            return True
+        except Exception as exc:
+            self._report_error(exc)
+            return False
+        finally:
+            self.phase = "idle"
+            speaker.__exit__(None, None, None)
 
     def _run(self) -> None:
         speaker = self._open_speaker()
@@ -225,15 +232,6 @@ class BailianVoicePipeline:
         errors = 0
         try:
             while not self._stop.is_set():
-                if self._notice and speaker:
-                    notice, self._notice = self._notice, None
-                    if notice[1]():
-                        self.phase = "speaking"
-                        try:
-                            speaker.speak(notice[0],cloud_deadline=None)
-                        except Exception as exc:
-                            self._report_error(exc)
-                        self.phase = "listening"
                 try:
                     with self._recognize(self.config, self.microphone, manual_submit=False,
                                          cancel=self._stop, **self.asr_kwargs) as (text, _ready_at, speech_end):
