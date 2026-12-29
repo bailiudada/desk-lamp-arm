@@ -19,6 +19,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from ..world import ArmGeometry
+from ..link.light import LEGACY_MAX
 
 # 固件 textPose() / textStatus() 的实际输出（见 esp32/src/app/CommandService.cpp）
 _RE_STATE = re.compile(r"state\s*=\s*([A-Za-z]+)", re.I)
@@ -172,6 +173,7 @@ class StatusCache:
             "action": getattr(st, "action", "") or "",
             "light": {
                 "brightness": int(getattr(st, "light_bri", 0) or 0),
+                "bri_max": getattr(st, "bri_max", LEGACY_MAX),
                 "cct": int(getattr(st, "light_cct", 50) or 0),
                 "module": getattr(st, "light_module", "") or "",
             },

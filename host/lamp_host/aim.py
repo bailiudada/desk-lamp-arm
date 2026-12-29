@@ -6,7 +6,7 @@ from functools import lru_cache
 from itertools import product
 from dataclasses import dataclass, replace
 
-from tools.arm_viewer.kinematics import L2, L3, WorldPose, inverse, link4
+from tools.arm_viewer.kinematics import L2, L3, LIMITS, WorldPose, inverse, link4
 from .shade import SETTLE_MARGIN_CM, illumination_guard
 from .world import ArmGeometry, POSE_MAX_Z_CM
 
@@ -51,8 +51,24 @@ def _limits(bounds, geometry=None):
 
 
 def pose_ranges(bounds, geometry):
-    """手动控制、预设与查看器共用的范围，不含自动照射的备用高度。"""
+    """普通位姿和预设范围，不含手动扩展与自动照射的备用高度。"""
     return dict(zip(("x", "y", "z", "pitch"), _limits(bounds, geometry)))
+
+
+def manual_ranges(bounds, geometry):
+    """主面板、3D 单次手动下发专用。更低的用户限高及灯罩保护均优先。"""
+    ranges = pose_ranges(bounds, geometry)
+    if geometry and geometry.shade:
+        low, high = ranges["z"]
+        low = max(low, geometry.shade.min_height_cm)
+        if geometry.manual_full_height and high == POSE_MAX_Z_CM:
+            # 侧向偏心不贡献高度。这里仅计算外包界，实际还要按具体姿态验证。
+            reach = L2 + L3 + math.hypot(geometry.light_length, geometry.offset_cm)
+            high = math.floor((geometry.shoulder_height_cm + reach) * 10) / 10
+        if low > high:
+            raise ValueError("手动高度与灯罩安全范围没有交集")
+        ranges["z"] = (low, high)
+    return ranges
 
 
 def validate_manual_pose(pose, bounds, geometry=None):
@@ -61,12 +77,46 @@ def validate_manual_pose(pose, bounds, geometry=None):
         raise ValueError("位姿必须是有限数字")
     outside = [
         f"{axis}={value:g}（允许 {lo:g} 至 {hi:g}）"
-        for axis, value, (lo, hi) in zip(("X", "Y", "Z", "俯仰"), pose, _limits(bounds, geometry))
+        for axis, value, (lo, hi) in zip(("X", "Y", "Z", "俯仰"), pose, manual_ranges(bounds, geometry).values())
         if not lo <= value <= hi or not lo <= round(value, 1) <= hi
     ]
     if outside:
         raise ValueError("位姿超出安全范围：" + "、".join(outside))
     return tuple(round(value, 1) for value in pose)
+
+
+def ik_error(result):
+    """给出这个精确目标超限的所有关节，不替换用户的位姿。"""
+    details = []
+    if result.joints is not None:
+        for name, label in (("base","底座"), ("shoulder","肩"), ("elbow","肘"), ("wrist","腕")):
+            angle = getattr(result.joints, name)
+            lo, hi = LIMITS[name]
+            if not lo <= angle <= hi:
+                details.append(f"{label}轴需 {angle:.1f}°（允许 {lo:g}° 至 {hi:g}°）")
+    if not details:
+        details.append({"TOO_CLOSE": "腕轴离肩轴过近", "OUT_OF_REACH": "腕轴超出臂展"}.get(
+            result.status, "请修改目标参数"))
+    return f"当前位姿无精确逆解（{result.status}），" + "、".join(details)
+
+
+def manual_z_intervals(x, y, pitch, bounds, geometry):
+    """按协议最小步长枚举静态可达 Z，保留不连续区间。此处不读设备或检查运动路径。"""
+    ranges = manual_ranges(bounds, geometry)
+    lo, hi = ranges["z"]
+    limits = tuple(ranges.values())
+    intervals = []
+    last = None
+    for i in range(math.ceil(lo*10), math.floor(hi*10)+1):
+        pose = (round(x, 1), round(y, 1), i/10, round(pitch, 1))
+        if not all(a <= v <= b for v, (a,b) in zip(pose, limits)) or not _reachable(pose, geometry, limits):
+            continue
+        if last is None or i != last + 1:
+            intervals.append([i/10, i/10])
+        else:
+            intervals[-1][1] = i/10
+        last = i
+    return intervals
 
 
 def _reachable(pose, geometry, limits):

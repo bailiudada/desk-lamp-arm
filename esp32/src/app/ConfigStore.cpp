@@ -1,4 +1,5 @@
 #include "ConfigStore.h"
+#include "LightValue.h"
 
 #include <Preferences.h>
 #include <string.h>
@@ -36,7 +37,7 @@ bool ConfigStore::load(PersistentConfig& cfg) {
     cfg.link4_cm = prefs.getFloat("l4", kLink4);
     prefs.getBytes("trim", cfg.trim_deg, sizeof(cfg.trim_deg));
     prefs.getBytes("dirs", cfg.dir, sizeof(cfg.dir));
-    cfg.light_bri = prefs.getUChar("lbri", cfg.light_bri);
+    cfg.light_bri = storedBrightness(prefs.getUChar("lbri", cfg.light_bri));
     cfg.light_cct = prefs.getUChar("lcct", cfg.light_cct);
 
     String ssid = prefs.getString("ssid", "");
@@ -58,7 +59,7 @@ bool ConfigStore::save(const PersistentConfig& cfg) {
     prefs.putFloat("l4", cfg.link4_cm);
     prefs.putBytes("trim", cfg.trim_deg, sizeof(cfg.trim_deg));
     prefs.putBytes("dirs", cfg.dir, sizeof(cfg.dir));
-    prefs.putUChar("lbri", cfg.light_bri);
+    prefs.putUChar("lbri", storedBrightness(cfg.light_bri));
     prefs.putUChar("lcct", cfg.light_cct);
     prefs.putString("ssid", cfg.ssid);
     prefs.putString("pass", cfg.pass);

@@ -46,6 +46,8 @@ void LampApp::begin() {
     // 之前漏掉这一句导致 light 永远报 NOT CONNECTED、灯板收不到任何帧。
     if (light_driver_) light_driver_->begin();
     light_.begin(light_driver_, cfg_.light_bri, cfg_.light_cct);
+    cfg_.light_bri = light_.targetBrightness();
+    cfg_.light_cct = light_.targetColorTemp();
 
     // 上电即上力矩：总线舵机默认卸载，不使能就能徒手掰动、断重力矩消失后下垂。
     // 必须在 sync 之前做——先让舵机握住当前位置，再回读，读到的是稳态位置。
@@ -260,6 +262,7 @@ bool LampApp::postEvent(EventType type, float v1, float v2, float v3) {
 /* ==================== 灯光 ==================== */
 
 void LampApp::setLight(uint8_t brightness, uint8_t cct) {
+    if (brightness > light_.brightnessMax() || cct > 100) return;
     light_.setTarget(brightness, cct);
     cfg_.light_bri = brightness;
     cfg_.light_cct = cct;

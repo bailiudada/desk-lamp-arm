@@ -16,7 +16,9 @@
 #include "JointMap.h"
 #include "Kinematics.h"
 #include "LightPreset.h"
+#include "LightValue.h"
 #include "MotionPlanner.h"
+#include "app/LightController.h"
 
 using namespace learm;
 
@@ -457,6 +459,79 @@ void test_alert_auto_exit() {
     TEST_ASSERT_TRUE(o.light == LightPreset::Neutral);
 }
 
+/* ---------------- 灯板 ---------------- */
+
+void test_light_command_range() {
+    uint8_t value = 0;
+    TEST_ASSERT_TRUE(parseLightValue("0", kLampBrightnessMax, value));
+    TEST_ASSERT_EQUAL_UINT8(0, value);
+    TEST_ASSERT_TRUE(parseLightValue("200", kLampBrightnessMax, value));
+    TEST_ASSERT_EQUAL_UINT8(200, value);
+    TEST_ASSERT_TRUE(parseLightValue("100", 100, value));
+    TEST_ASSERT_FALSE(parseLightValue("101", 100, value));
+    const char* bad[] = {nullptr, "", "-1", "201", "255", "256", "99999999999999", "1.5", "1e2", "30x"};
+    for (const auto* token : bad) TEST_ASSERT_FALSE(parseLightValue(token, kLampBrightnessMax, value));
+    TEST_ASSERT_EQUAL_UINT8(100, value);
+}
+
+void test_light_brightness_range_and_presets() {
+    NullLightDriver driver;
+    LightController light;
+    light.begin(&driver, 255, 100);
+    TEST_ASSERT_EQUAL_UINT8(200, light.brightnessMax());
+    TEST_ASSERT_EQUAL_UINT8(0, driver.brightness());
+    for (uint32_t t = 0; t <= 650; t += 5) light.update(t);
+    TEST_ASSERT_EQUAL_UINT8(200, driver.brightness());
+    for (int i = 200; i >= 0; --i) {
+        light.setTarget(i, 100);
+        light.update(660 + (200 - i) * 10);
+        TEST_ASSERT_EQUAL_UINT8(i, light.targetBrightness());
+        TEST_ASSERT_EQUAL_UINT8(i, driver.brightness());
+        TEST_ASSERT_EQUAL_UINT8(100, driver.colorTemp());
+    }
+    light.preset(LightPreset::Focus);
+    TEST_ASSERT_EQUAL_UINT8(95, light.targetBrightness());
+    TEST_ASSERT_EQUAL_UINT8(80, light.targetColorTemp());
+}
+
+void test_light_saved_values_and_invalid_commands() {
+    for (int i = 0; i <= 255; ++i) {
+        TEST_ASSERT_EQUAL_UINT8(i > 200 ? 200 : i, storedBrightness(i));
+    }
+    NullLightDriver driver;
+    LightController light;
+    light.begin(&driver, 201, 45);
+    TEST_ASSERT_EQUAL_UINT8(200, light.targetBrightness());
+    light.setTarget(99, 1);
+    light.setTarget(201, 75);
+    light.setTarget(200, 101);
+    light.setScene(0, 255);
+    light.setScene(3, 201);
+    TEST_ASSERT_EQUAL_INT(-1, light.scene());
+    TEST_ASSERT_EQUAL_UINT8(99, light.targetBrightness());
+    TEST_ASSERT_EQUAL_UINT8(1, light.targetColorTemp());
+}
+
+void test_light_scenes_and_off() {
+    NullLightDriver driver;
+    LightController light;
+    light.begin(&driver, 0, 45);
+    for (uint8_t mode = 0; mode < 8; ++mode) {
+        light.setScene(mode, 200);
+        const int expected = mode == 3 ? 35 : mode == 4 ? 60 : 200;
+        TEST_ASSERT_EQUAL_UINT8(expected, light.targetBrightness());
+        TEST_ASSERT_EQUAL_UINT8(expected, driver.brightness());
+        light.setScene(mode, 0);
+        TEST_ASSERT_EQUAL_INT(-1, light.scene());
+        TEST_ASSERT_EQUAL_UINT8(0, driver.brightness());
+        TEST_ASSERT_EQUAL_UINT8(0, light.targetBrightness());
+    }
+    light.setScene(3, 5);
+    light.setTarget(199, 1);
+    TEST_ASSERT_EQUAL_UINT8(199, driver.brightness());
+    TEST_ASSERT_EQUAL_UINT8(1, driver.colorTemp());
+}
+
 /* ---------------- 入口 ---------------- */
 
 void setUp() {}
@@ -501,6 +576,10 @@ int main(int, char**) {
     RUN_TEST(test_idle_gestures_off_by_default);
     RUN_TEST(test_idle_gesture_needs_arm_free);
     RUN_TEST(test_alert_auto_exit);
+    RUN_TEST(test_light_command_range);
+    RUN_TEST(test_light_brightness_range_and_presets);
+    RUN_TEST(test_light_saved_values_and_invalid_commands);
+    RUN_TEST(test_light_scenes_and_off);
 
     return UNITY_END();
 }

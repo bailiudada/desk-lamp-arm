@@ -40,7 +40,7 @@ class AgentTests(unittest.TestCase):
             dict(tool="point_at", x=10, y=0, z=5),
             dict(tool="joint"),
             dict(tool="set_light", brightness=True, cct=2),
-            dict(tool="set_light", brightness=110, cct=2),
+            dict(tool="set_light", brightness=201, cct=2),
             motion("custom.unknown"),
             motion("builtin.sleep", "expression"),
         ):
@@ -51,8 +51,9 @@ class AgentTests(unittest.TestCase):
 
     @patch("lamp_host.behavior.delay")
     def test_focus_levels(self, delay):
-        for value, start, target in [(0,800,0),(400,1,400),(800,400,800),
-                                     ("up",5,400),("up",397,800),("down",402,0),("down",790,400)]:
+        for value, start, target in [(0,800,0),(400,1,400),(800,400,800),(900,0,900),
+                                     ("up",5,400),("up",397,900),("up",850,900),
+                                     ("down",402,0),("down",790,400),("down",900,400)]:
             self.post.return_value = reply(dict(tool="set_focus", value=value))
             self.rt.link.read_focus.side_effect = [start, target]
             plan = self.rt.on_utterance("调节聚光")
@@ -61,15 +62,17 @@ class AgentTests(unittest.TestCase):
         self.rt.link.light.assert_not_called()
 
     def test_focus_reject_invalid(self):
-        for value in (-1, 1, 200, 801, 400.0, False, "800", None):
+        for value in (-1, 1, 200, 801, 901, 400.0, False, "800", None):
             with self.assertRaises(ValueError):
                 Decision.model_validate_json(reply(dict(tool="set_focus", value=value))["choices"][0]["message"]["content"])
 
     @patch("lamp_host.behavior.delay")
     def test_focus_feedback(self, delay):
         self.post.return_value = reply(dict(tool="set_focus", value="up"))
-        self.rt.link.read_focus.return_value = 798
+        self.rt.link.read_focus.return_value = 898
         self.assertTrue(self.rt.on_utterance("聚光一点")._records[0].ok)
+        self.rt.link.read_focus.return_value = 996
+        self.assertFalse(self.rt.on_utterance("聚光一点")._records[0].ok)
         self.rt.link.preset_focus.assert_not_called()
         self.rt.link.read_focus.side_effect = [2, 3]
         plan = self.rt.on_utterance("聚光一点")
@@ -148,9 +151,13 @@ class AgentTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder, patch.dict("os.environ", {"LAMP_PRESET_DIR": folder}):
             save_preset(p)
             self.assertEqual(load_preset("test"), p)
-        s["light"]["brightness"] = 101
-        with self.assertRaises(ValueError):
-            validate_preset(dict(name="test", steps=[s]))
+        for bri in (0, 100, 101, 200):
+            s["light"]["brightness"] = bri
+            self.assertEqual(validate_preset(dict(name="test", steps=[s]))["steps"][0]["light"], s["light"])
+        for bri, cct in ((201, 22), (0, 101), (1.2, 30), (False, 30)):
+            s["light"] = dict(brightness=bri, cct=cct)
+            with self.assertRaises(ValueError):
+                validate_preset(dict(name="test", steps=[s]))
 
     def test_event_time_and_cooldown(self):
         p = Perception({"phone": {"after_s": 2}})
@@ -289,6 +296,18 @@ class AgentTests(unittest.TestCase):
         self.post.return_value = reply(dict(tool="set_light", brightness=45, cct=30))
         self.rt.on_utterance("稍微暖一点")
         self.rt.link.light.assert_called_once_with(45, 30)
+
+    def test_light_level_and_percent(self):
+        for maximum, value, result in [(100,50,50), (200,50,100), (200,100,200), (200,0,0)]:
+            self.rt.panel = Mock()
+            self.rt.panel.cache.snapshot.return_value = {"status":{"light":{"bri_max":maximum}}}
+            self.post.return_value = reply(dict(tool="set_light_percent", percent=value, cct=60))
+            self.rt.on_utterance(f"调到百分之{value}")
+            self.rt.link.light.assert_called_with(result, 60)
+        for raw in (100, 200):
+            self.post.return_value = reply(dict(tool="set_light", brightness=raw, cct=100))
+            self.rt.on_utterance(f"亮度{raw}")
+            self.rt.link.light.assert_called_with(raw, 100)
 
     def test_clock_and_stale_detection(self):
         import tempfile

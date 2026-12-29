@@ -555,12 +555,44 @@ class PanelGeometryTests(unittest.TestCase):
         self.assertEqual(limits["pitch"], [-90,90])
         self.assertEqual(limits["x"], [-3,22.6])
         self.assertEqual(limits["y"], [-22.6,22.6])
-        self.assertEqual(limits["z"], [10,34.2])
+        self.assertEqual(limits["z"], [16,47.1])
         self.assertEqual(self.client.get("/viewer/api/limits", headers=self.headers).json()["bounds"],
                          limits)
         for path in ("/api/pose", "/viewer/api/move"):
             res = self.client.post(path, json=dict(x=-3,y=-18,z=33,pitch=-50), headers=self.headers)
             self.assertEqual(res.status_code, 200, res.text)
+
+    def test_high_manual_pose_and_static_preview(self):
+        target = dict(x=11.3, y=-3.0, pitch=14.7)
+        self.transport.arm.set_joints(0, 75, -35, 0)
+        self.transport.commands.clear()
+        res = self.client.get("/api/pose/heights", params=target, headers=self.headers)
+        self.assertEqual(res.json()["intervals"], [[37.2, 44.0]])
+        self.assertEqual(self.transport.commands, [])
+        for path in ("/api/pose", "/viewer/api/move"):
+            self.transport.commands.clear()
+            rejected = self.client.post(path, json=dict(target, z=30), headers=self.headers)
+            self.assertEqual(rejected.status_code, 400)
+            for detail in ("ELBOW_LIMIT", "-118.8°", "91.1°"):
+                self.assertIn(detail, rejected.text)
+            self.assertFalse(any(c.startswith("pose ") for c in self.transport.commands))
+            res = self.client.post(path, json=dict(target, z=41.1), headers=self.headers)
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertIn("diag", self.transport.commands)
+            sent = [c for c in self.transport.commands if c.startswith("pose ")]
+            self.assertEqual(sent, ["pose 23.1 0.0 28.1 40.0 1500"])
+
+    def test_high_manual_requires_real_path_and_is_not_a_preset(self):
+        target = dict(x=11.3, y=-3, z=43.1, pitch=14.7)
+        self.transport.arm.set_joints(0, 75, -35, 0)
+        self.transport.arm.encoder["wrist"] = None
+        for path in ("/api/pose", "/viewer/api/move"):
+            res = self.client.post(path, json=target, headers=self.headers)
+            self.assertEqual(res.status_code, 400, res.text)
+            self.assertIn("关节回读", res.text)
+        with self.assertRaises(ValueError):
+            validate_preset(dict(name="high", steps=[target]), geometry=self.panel.geometry)
+        self.assertFalse(any(c.startswith("pose ") for c in self.transport.commands))
 
     def test_radial_endpoint_rejects_inactive_and_invalid_request(self):
         for step, status in ((1,200), (2,422), (True,422)):

@@ -34,15 +34,22 @@ OK pose
 | `status()` | `status` | 解析模式、位姿、灯光、网络、L4 等 |
 | `pose(x,y,z,pitch,ms)` | `pose X Y Z PITCH T` | 输入桌面系坐标，内部减 `h` 并做安全边界检查 |
 | `joint(base,shoulder,elbow,wrist,ms)` | `joint B S E W T` | 关节角运动 |
-| `preset_focus(target, move_ms)` | `servo 2 POS T` | 聚光 0–800，数值越大越集中 |
+| `read_focus()` | `servo` | 回读 2 号舵机的原始位置 0–1000 |
+| `preset_focus(target, move_ms)` | `servo 2 POS T` | 聚光位置 0–900，数值越大越集中，运动时长 200–5000 ms |
 | `action(name)` | `action NAME` | 播放动作 |
-| `light(bri,cct)` | `light BRI CCT` | 静态亮度/色温（CCT 0 暖，100 冷） |
-| `light_mode(mode,bri)` | `lightmode MODE BRI` | 8 种场景灯效；mode ∈ white/warm/night/breath/rainbow/ocean/warning/sleep |
+| `light(brightness,cct)` | `light BRI CCT` | 静态亮度 0–200，色温 0–100（0 暖，100 冷），均为整数 |
+| `light_mode(mode,brightness)` | `lightmode MODE BRI` | 8 种场景灯效，模式为 white/warm/night/breath/rainbow/ocean/warning/sleep |
 | `mode(name)` | `mode NAME` | manual/idle/follow/alert/talk |
 | `event(kind,x,y,z)` | `event KIND X Y Z` | object/lost/hunch/posture/voice/voiceend |
 | `sync()` / `stop()` / `home()` | `sync` / `stop` / `home` | 位姿对齐 / 急停 / 回零 |
 
-`status()` 返回 `ArmState`（mode、busy、light_bri/cct、light_module、pose_known、net、l4 等）。
+`status()` 返回 `ArmState`（mode、busy、light_bri/cct、bri_max、light_module、pose_known、net、l4 等）。
+
+主面板与 3D 预设支持 0–900 的整数聚光位置。手机和语音使用 0、400、900 三档，兼容旧命令的 800。自动跟踪与既有表演沿用原来的 0、400、800。详见[手动调节光斑聚散](lamp_host/panel/README.md#手动调节光斑聚散)。
+
+亮度按整数原值传递。原命令、快捷档、预设与表演的数值不变。语音说「亮度 100」下发 100，说「百分之五十」按当前上限换算，新主控下发 100，旧主控下发 50。
+
+升级时先烧录 [ESP32-C3 灯板](../esp32c3/README.md)，再烧录 [ESP32 主控](../esp32/README.md)，最后重启上位机。新版主控 `status` 应返回 `bri_max=200`。上位机连接此前报告 255 的主控时也只允许 0–200。缺少上限字段的旧主控保留 0–100。灯板没有 UART 回执，不能从主控状态判断灯板是否已升级。满亮前检查[灯板供电](../docs/硬件与接线.md)第七节。
 
 ## 验收与扩展
 

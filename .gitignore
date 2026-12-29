@@ -2,6 +2,7 @@
 esp32/.pio/
 esp32/.vscode/
 .pio/
+esp32c3/LampSerial/build/
 
 # Python
 __pycache__/

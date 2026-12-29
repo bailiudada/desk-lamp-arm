@@ -3,7 +3,7 @@
  * @brief 补光灯驱动抽象（外购调光模块，接口协议待现场确认）
  *
  * 约定：
- *   brightness 0..100  （百分比，0 = 灭）
+ *   brightness 0..200  （UART 灯板，0 = 灭；旧 I2C 模块上限 100）
  *   colorTemp  0..100  （0 = 最暖，100 = 最冷）
  *
  * 台灯的"平滑/呼吸/闪烁"不在这里做——那是 LightController 的事。这一层只负责
@@ -15,6 +15,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "LightValue.h"
 
 namespace learm {
 
@@ -27,7 +28,8 @@ class LightDriver {
     /** 该驱动是否真的连上了硬件 */
     virtual bool present() const = 0;
 
-    virtual void setBrightness(uint8_t percent) = 0;
+    virtual uint8_t brightnessMax() const { return kLampBrightnessMax; }
+    virtual void setBrightness(uint8_t value) = 0;
     virtual void setColorTemp(uint8_t percent) = 0;
 
     /** 一次设定，减少总线往返 */
@@ -70,7 +72,9 @@ class NullLightDriver : public LightDriver {
    public:
     bool begin() override { return true; }
     bool present() const override { return false; }
-    void setBrightness(uint8_t percent) override { brightness_ = clampPercent(percent); }
+    void setBrightness(uint8_t value) override {
+        if (value <= brightnessMax()) brightness_ = value;
+    }
     void setColorTemp(uint8_t percent) override { color_temp_ = clampPercent(percent); }
 
    private:
@@ -93,8 +97,9 @@ class UartLightDriver : public LightDriver {
    public:
     bool begin() override;
     bool present() const override { return present_; }
-    void setBrightness(uint8_t percent) override;
+    void setBrightness(uint8_t value) override;
     void setColorTemp(uint8_t percent) override;
+    void apply(uint8_t brightness, uint8_t colorTemp) override;
     bool setMode(uint8_t modeId, uint8_t brightness) override;
     bool sendRaw(const uint8_t* data, uint8_t len) override;
 
@@ -112,6 +117,7 @@ class UartLightDriver : public LightDriver {
 class I2cLightDriver : public LightDriver {
    public:
     explicit I2cLightDriver(uint8_t addr = 0x2C) : addr_(addr) {}
+    uint8_t brightnessMax() const override { return 100; }
     bool begin() override;
     bool present() const override { return present_; }
     void setBrightness(uint8_t percent) override;

@@ -9,6 +9,8 @@
     POST /api/chat         一句话 -> Runtime.on_utterance（线程池，不阻塞事件循环）
     POST /api/command      原始文本命令（白名单，调试用）
     POST /api/light        亮度 / 色温，立即下发
+    GET  /api/focus        读取 ID2 聚光位置
+    POST /api/focus        调节 ID2 并回读确认
     POST /api/pose         世界坐标位姿
     POST /api/joint        四个关节角
     POST /api/action       播放命名动作
@@ -52,10 +54,12 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .draw import OverlayRenderer
-from ..aim import pose_ranges, validate_manual_pose
+from ..aim import ik_error, manual_ranges, manual_z_intervals, validate_manual_pose
 from tools.arm_viewer.kinematics import WorldPose, inverse
 from ..brain.brain import ACTION_LIST, ARM_ACTIONS, brain_status
 from ..link.device_link import DeviceLink
+from ..link.focus import FOCUS_MAX
+from ..link.light import BRIGHTNESS_MAX
 from ..world import ArmGeometry
 from .hub import PANEL_VERSION, PanelHub
 from .state import StatusCache
@@ -98,8 +102,12 @@ class CommandIn(BaseModel):
 
 
 class LightIn(BaseModel):
-    brightness: int = Field(ge=0, le=100)
-    cct: int = Field(default=50, ge=0, le=100)
+    brightness: int = Field(strict=True, ge=0, le=BRIGHTNESS_MAX)
+    cct: int = Field(default=50, strict=True, ge=0, le=100)
+
+
+class FocusIn(BaseModel):
+    target: int = Field(strict=True, ge=0, le=FOCUS_MAX)
 
 
 class PoseIn(BaseModel):
@@ -245,6 +253,7 @@ class PanelRuntime:
         self.show.mount(self.app)
         from tools.arm_viewer.server import create_app as create_viewer
         viewer = create_viewer(self, allow_motion=isinstance(self.link, DeviceLink))
+        self.arm_bridge = viewer.state.arm_bridge
         self.viewer_player = viewer.state.preset_player
         self.app.mount("/viewer", viewer)
         self.app.state.panel = self
@@ -338,7 +347,7 @@ class PanelRuntime:
             "presets": PRESET_LIST,
             "modes": MODES,
             "commands": sorted(COMMAND_WHITELIST),
-            "limits": pose_ranges((self.cfg.get("safety") or {}).get("pose_bounds") or {}, self.geometry),
+            "limits": manual_ranges((self.cfg.get("safety") or {}).get("pose_bounds") or {}, self.geometry),
         }
 
     def _world_line(self) -> str:
@@ -450,9 +459,9 @@ class PanelRuntime:
         wire = self.geometry.wire_pose(pose)
         solution = inverse(WorldPose(*wire), link_length=length)
         if not solution.ok:
-            raise ValueError(f"当前位姿无精确逆解（{solution.status}），请修改目标参数")
+            raise ValueError(ik_error(solution))
         if self.geometry.shade:
-            link.check_pose_path(wire)
+            return link.manual_pose(pose, duration_ms)
         return link.pose(*pose, duration_ms)
 
     def do_command(self, line: str) -> dict:
@@ -466,6 +475,12 @@ class PanelRuntime:
         self._require_link()
         if op == "stop" and hasattr(self.rt, "tracking"):
             self.rt.tracking.stop()
+        if op == "light":
+            args = line.split()[1:]
+            if len(args) != 2 or not all(re.fullmatch(r"[0-9]+", arg) for arg in args):
+                raise HTTPException(400, "请使用 light 亮度(0–200) 色温(0–100)")
+            result = self._call(line, self.link.light, *map(int, args))
+            return dict(result, line=line)
         self.hub.log("CMD", f"→ {line}", level="info")
         link = self.link
         try:
@@ -642,6 +657,7 @@ class PanelRuntime:
         def index() -> HTMLResponse:
             html = (static_dir / "index.html").read_text(encoding="utf-8")
             html = html.replace("__PANEL_TOKEN__", self.token)
+            html = html.replace("__PANEL_VERSION__", PANEL_VERSION)
             if self.panel_cfg.get("unified"):
                 html = html.replace('id="quit-all" hidden', 'id="quit-all"')
             return HTMLResponse(html, headers={"Cache-Control": "no-store"})
@@ -694,7 +710,40 @@ class PanelRuntime:
                 self._call, f"灯光 {body.brightness}/{body.cct}",
                 self._require_link().light, body.brightness, body.cct)
 
+        @app.get("/api/focus")
+        def read_focus() -> dict:
+            link = self._require_link()
+            if not isinstance(link, DeviceLink):
+                raise HTTPException(503, "当前连接不支持聚光回读")
+            try:
+                return {"actual": link.read_focus()}
+            except (RuntimeError, OSError) as exc:
+                raise HTTPException(503, str(exc)) from exc
+
+        @app.post("/api/focus")
+        def focus(body: FocusIn) -> dict:
+            if not isinstance(self._require_link(), DeviceLink):
+                raise HTTPException(503, "当前连接不支持聚光控制")
+            if self.viewer_player.playing:
+                raise HTTPException(409, "请先停止预设播放")
+            try:
+                result = self.arm_bridge.set_focus(body.target)
+            except (RuntimeError, OSError, ValueError) as exc:
+                self.hub.log("CMD", f"调焦至 {body.target} 未确认，{exc}", level="warn")
+                code = 503 if isinstance(exc, OSError) and not isinstance(exc, TimeoutError) else 409
+                raise HTTPException(code, str(exc)) from exc
+            state = "已到位" if result["ok"] else "未到位"
+            self.hub.log("CMD", f"ID2 调焦{state}，起点 {result['before']}，目标 {body.target}，实测 {result['actual']}",
+                         level="success" if result["ok"] else "warn", kind="command")
+            return result
+
         # ---------------- 位姿 / 关节 ----------------
+        @app.get("/api/pose/heights")
+        def pose_heights(x: float = Query(allow_inf_nan=False), y: float = Query(allow_inf_nan=False),
+                         pitch: float = Query(allow_inf_nan=False)) -> dict:
+            bounds = (self.cfg.get("safety") or {}).get("pose_bounds") or {}
+            return {"intervals": manual_z_intervals(x, y, pitch, bounds, self.geometry)}
+
         @app.post("/api/pose")
         async def pose(body: PoseIn) -> dict:
             requested = (body.x, body.y, body.z, body.pitch)

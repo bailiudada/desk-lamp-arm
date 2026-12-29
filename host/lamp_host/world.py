@@ -45,8 +45,11 @@ class ArmGeometry:
     illumination_wrist_preference_deg: tuple[float, float] | None = None
     illumination_shade_margin_cm: float = 0.
     illumination_joint_margin_deg: float = 0.
+    manual_full_height: bool = False
 
     def __post_init__(self):
+        if type(self.manual_full_height) is not bool:
+            raise ValueError("manual_full_height 必须是布尔值")
         if not all(map(math.isfinite, (self.h, self.offset_cm, self.right_cm, self.outlet_pitch_deg))):
             raise ValueError("机械臂几何参数必须是有限值")
         if self.outlet_length_cm is not None and not 0 < self.outlet_length_cm < math.inf:
@@ -102,7 +105,8 @@ class ArmGeometry:
                    float(world.get("outlet_pitch_deg", 0.0)),
                    tuple(map(float, wrist)) if wrist is not None else None,
                    float(safety.get("illumination_shade_margin_cm", 0)),
-                   float(safety.get("illumination_joint_margin_deg", 0)))
+                   float(safety.get("illumination_joint_margin_deg", 0)),
+                   safety.get("manual_full_height", False))
 
     def axis(self, x, y):
         """由光轴上的点解出沿臂方向的投影和底座朝向的单位向量。"""

@@ -43,8 +43,14 @@ jobs:
         run: pip install platformio
 
       # native 环境用系统 gcc，不需要下载 espressif32 工具链（省 200MB / 3 分钟）
-      - name: 跑 28 条核心逻辑测试
+      - name: 运行主控核心与调光测试
         run: pio test -e native
+
+      - name: 验证 C3 灯板亮度、色温和场景
+        working-directory: esp32c3
+        run: |
+          g++ -std=c++17 -Wall -Wextra -O2 -Itests tests/test_lamp.cpp -o "$RUNNER_TEMP/test-lamp-c3"
+          "$RUNNER_TEMP/test-lamp-c3"
 
   # 注意：这里故意不跑 pio run -e esp32dev。
   # 交叉编译要下 200MB 工具链、耗时 3 分钟，每次提交都跑不值。

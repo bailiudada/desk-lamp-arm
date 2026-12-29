@@ -31,6 +31,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from lamp_host.link.focus import FOCUS_MAX, valid_focus_position
+from lamp_host.link.light import check_preset_brightness, valid_light
 from .bridge import configured_geometry, pose_bounds
 from .kinematics import WorldPose, inverse
 
@@ -116,14 +118,14 @@ def validate_preset(data: Any, *, check_reach: bool = False, adjust: bool = Fals
         step["move_ms"] = int(round(move_ms))
         step["hold_ms"] = int(round(hold_ms))
         if "focus" in raw:
-            if type(raw["focus"]) is not int or not 0 <= raw["focus"] <= 800:
-                raise ValueError(f"第 {i + 1} 个落点的聚光值必须是 0–800 的整数")
+            if not valid_focus_position(raw["focus"]):
+                raise ValueError(f"第 {i + 1} 个落点的聚光值必须是 0–{FOCUS_MAX} 的整数")
             step["focus"] = raw["focus"]
         if raw.get("light") is not None:
             light = raw["light"]
             if (not isinstance(light, dict) or set(light) != {"brightness","cct"}
-                    or any(type(v) is not int or not 0 <= v <= 100 for v in light.values())):
-                raise ValueError("灯光亮度、色温必须是 0–100 的整数")
+                    or not valid_light(**light)):
+                raise ValueError("亮度应为 0–200、色温应为 0–100，均为整数")
             step["light"] = dict(light)
         steps.append(step)
 
@@ -334,6 +336,8 @@ class PresetPlayer:
         from contextlib import nullcontext
         sequence = getattr(self.bridge, "playback", None)
         try:
+            if hasattr(self.bridge, "link"):
+                check_preset_brightness(self.bridge.link, preset["steps"])
             with sequence(self._stop) if sequence else nullcontext():
                 self._run(preset, requested)
         except Exception as exc:

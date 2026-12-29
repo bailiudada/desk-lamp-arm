@@ -66,9 +66,54 @@ class ShowTests(unittest.TestCase):
         self.panel.rt.link.stop.assert_not_called()
 
     def test_reject(self):
-        for cmd,arg in [("action","raw"),("focus",401),("light",dict(brightness=101,cct=50)),("preset","../bad")]:
+        for cmd,arg in [("action","raw"),("focus",401),("focus",901),("focus",True),
+                        ("light",dict(brightness=201,cct=50)),("light",dict(brightness=200,cct=101)),
+                        ("light",dict(brightness=True,cct=50)),("preset","../bad")]:
             with self.assertRaises(HTTPException):
                 self.remote.submit(cmd,arg)
+
+    def test_mobile_brightness(self):
+        from lamp_host.link.device_link import DeviceLink
+        from tests.fake_device import MemoryTransport
+        transport = MemoryTransport()
+        self.panel.rt.link = DeviceLink(transport, cmd_timeout=.3)
+        for bri in (0, 100, 101, 200):
+            self.remote.submit("light", {"brightness": bri, "cct": 55})
+            self.wait()
+            self.assertTrue(self.remote.result["ok"],self.remote.result)
+            self.assertEqual(transport.arm.light, (bri, 55))
+
+    @patch("lamp_host.behavior.delay")
+    def test_mobile_focus(self, delay):
+        from lamp_host.link.device_link import DeviceLink
+        from tests.fake_device import MemoryTransport
+        self.assertEqual(self.remote.state()["focus_levels"], (0, 400, 900))
+        transport = MemoryTransport()
+        self.panel.rt.link = DeviceLink(transport, cmd_timeout=.3, desk_height_cm=12)
+        for target in (800, 900):
+            transport.arm.focus = 0
+            self.remote.submit("focus", target)
+            self.wait()
+            self.assertTrue(self.remote.result["ok"], self.remote.result)
+            self.assertEqual(transport.arm.focus, target)
+        self.assertEqual([c for c in transport.commands if c.startswith("servo ")],
+                         ["servo 2 800 1600", "servo 2 900 1800"])
+
+    @patch("lamp_host.behavior.delay")
+    @patch("lamp_host.panel.show.WindowsSpeaker")
+    def test_show_restores_new_focus_endpoint_only_if_in_range(self, speaker, delay):
+        link = self.welcome_link()
+        link.read_focus.side_effect = [996]
+        self.remote.submit("scene","welcome")
+        self.wait()
+        self.assertFalse(self.remote.result["ok"])
+        link.preset_focus.assert_not_called()
+        link.pose.assert_not_called()
+        link.read_focus.side_effect = [900, 400, 900]
+        self.remote.submit("scene","welcome")
+        self.wait()
+        self.assertTrue(self.remote.result["ok"], self.remote.result)
+        link.preset_focus.assert_called_with(900, 1000)
 
     @patch("lamp_host.panel.show.WindowsSpeaker")
     def test_phone(self,speaker):

@@ -116,7 +116,7 @@ def connected_bridge():
     from contextlib import nullcontext
     bridge = SharedBridge(panel_stub(online=True))
     # Here we test wire commands. The lock and emergency stop run in test_unified.
-    bridge.playback = nullcontext
+    bridge.playback = lambda *args, **kwargs: nullcontext()
     return bridge
 
 
@@ -225,13 +225,13 @@ class TestFixedLimits(unittest.TestCase):
         geometry = panel.geometry
         limits = limits_state(panel.cfg, geometry=geometry)["bounds"]
         self.assertEqual(limits, {"x": [-3, 22.6], "y": [-22.6, 22.6],
-                                  "z": [10, 34.2], "pitch": [-90, 90]})
+                                  "z": [16, 47.1], "pitch": [-90, 90]})
         home = PreviewBridge(geometry).poll()
         self.assertFalse(home["connected"])
         self.assertEqual(home["joints"], vars(JointAngles()))
         pose = geometry.desk_pose(tuple(home["pose"].values()), base_deg=home["joints"]["base"])
         self.assertEqual(tuple(round(v, 2) for v in pose), (7.78, -3, 44.10, 19.68))
-        self.assertGreater(pose[2], limits["z"][1])
+        self.assertLess(pose[2], limits["z"][1])
         wire = geometry.wire_pose((15, -3, 33, -30))
         self.assertEqual(wire, (29.7, 0, 9.1, -4.7))
         solution = inverse(WorldPose(*wire))
@@ -265,16 +265,16 @@ class TestMoveJoint(unittest.TestCase):
 
     @patch("tools.arm_viewer.bridge.time.sleep")
     def test_focus_absolute(self, sleep):
-        for target in (0, 317, 800):
+        for target in (0, 317, 800, 801, 900):
             b = self._bridge_with_get()
-            b.head_state = Mock(side_effect=[{"focus": 4}, {"focus": target}])
+            b.link.read_focus.side_effect = [4, target]
             b._query = Mock()
             self.assertEqual(b.set_focus(target)["actual"], target)
             b._query.assert_called_once_with(f"servo 2 {target} {max(500, abs(target-4)*2)}")
 
     def test_focus_limits(self):
         b = self._bridge_with_get()
-        for target in (-1, 801, 1000, True, 1.5, "500", None):
+        for target in (-1, 901, 1000, True, 1.5, "500", None):
             with self.assertRaises(ValueError):
                 b.set_focus(target)
         b.link._cmd.assert_not_called()
@@ -313,6 +313,8 @@ class TestMotionOptIn(unittest.TestCase):
         with TestClient(create_app(panel, allow_motion=True)) as c:
             config = c.get("/api/config").json()
             self.assertEqual(config["bounds"], c.get("/api/limits").json()["bounds"])
+            self.assertEqual(config["bounds"]["z"], [16, 47.1])
+            self.assertEqual(config["preset_bounds"]["z"], [10, 34.2])
             self.assertEqual(config["outlet_pitch_deg"], -25.32)
             self.assertEqual(config["outlet_length_cm"], 2.27)
             self.assertEqual(config["settle_margin_cm"], .5)
@@ -504,13 +506,13 @@ class TestReconnect(unittest.TestCase):
 class TestPresetFocus(unittest.TestCase):
     def test_round_trip(self):
         data = _sample_preset()
-        data["steps"][0]["focus"] = 0
+        data["steps"][0]["focus"] = 900
         with tempfile.TemporaryDirectory() as td, patch.dict(os.environ, {"LAMP_PRESET_DIR": td}):
             save_preset(data)
             result = load_preset(data["name"])
-        self.assertEqual(result["steps"][0]["focus"], 0)
+        self.assertEqual(result["steps"][0]["focus"], 900)
         self.assertNotIn("focus", result["steps"][1])
-        for bad in (-1, 801, None, True, 1.5, "20"):
+        for bad in (-1, 901, None, True, 1.5, "20"):
             data["steps"][1]["focus"] = bad
             with self.assertRaises(ValueError):
                 validate_preset(data)
@@ -520,6 +522,7 @@ class TestPresetFocus(unittest.TestCase):
         data = _sample_preset()
         data["steps"][0]["focus"] = 0
         data["steps"].append(dict(data["steps"][1], focus=800, move_ms=600))
+        data["steps"].append(dict(data["steps"][1], focus=900, move_ms=500))
         b = FakePresetBridge()
         b.preset_focus = Mock()
         player = PresetPlayer(b)
@@ -535,7 +538,8 @@ class TestPresetFocus(unittest.TestCase):
         with patch("lamp_host.behavior.library", return_value=rt.selected_presets):
             self.assertTrue(play(rt, "demo")[0])
         for device in (b, rt.link):
-            self.assertEqual([c.args for c in device.preset_focus.call_args_list], [(0, 400), (800, 600)])
+            self.assertEqual([c.args for c in device.preset_focus.call_args_list],
+                             [(0, 400), (800, 600), (900, 500)])
 
     def test_id2_wire_format(self):
         from lamp_host.link.device_link import DeviceLink
@@ -544,8 +548,12 @@ class TestPresetFocus(unittest.TestCase):
         b.preset_focus(0, 400)
         b._query.assert_called_once_with("servo 2 0 400")
         link = Mock()
-        DeviceLink.preset_focus(link, 800, 600)
-        link._cmd.assert_called_once_with("servo 2 800 600")
+        for bad in (-1, 901, 996, True, 900.0):
+            with self.assertRaises(ValueError):
+                DeviceLink.preset_focus(link, bad, 600)
+        link._cmd.assert_not_called()
+        DeviceLink.preset_focus(link, 900, 600)
+        link._cmd.assert_called_once_with("servo 2 900 600")
 
 
 class TestPresetPlayer(unittest.TestCase):
@@ -736,6 +744,8 @@ class TestPresetRoutes(unittest.TestCase):
 
     def test_play_routes_absent_without_allow_motion(self):
         with self._client(allow_motion=False) as c:
+            config = c.get("/api/config").json()
+            self.assertEqual(config["bounds"], config["preset_bounds"])
             paths = [getattr(r, "path", "") for r in c.app.routes]
             self.assertIn("/api/presets", paths)
             self.assertNotIn("/api/presets/play", paths)
@@ -752,6 +762,10 @@ class TestPresetRoutes(unittest.TestCase):
                        "$('psAdd').onclick=psAdd"):
             self.assertIn(needle, html)
         self.assertIn("/api/presets/play", html)
+        self.assertNotIn("x 0–37", html)
+        self.assertNotIn("z:[10,34.2]", html)
+        self.assertIn("presetHeightIssue(data.steps)", html)
+        self.assertIn("inverseReason(result)", html)
 
 
 if __name__ == "__main__":

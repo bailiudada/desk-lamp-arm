@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+from lamp_host.link.focus import FOCUS_MAX, focus_command, valid_focus_position
 from lamp_host.world import ArmGeometry
 
 _POSE_RE = re.compile(
@@ -47,24 +48,25 @@ FIRMWARE_JOINT_LIMITS: dict[str, tuple[float, float]] = {
 
 def limits_state(cfg=None, *, geometry=None) -> dict[str, Any]:
     return {
-        "bounds": {k: list(v) for k, v in pose_bounds(cfg, geometry=geometry).items()},
+        "bounds": {k: list(v) for k, v in pose_bounds(cfg, geometry=geometry, manual=True).items()},
         "joints": {k: list(v) for k, v in FIRMWARE_JOINT_LIMITS.items()},
     }
 
 
-def pose_bounds(cfg=None, *, geometry=None) -> dict[str, tuple[float, float]]:
+def pose_bounds(cfg=None, *, geometry=None, manual=False) -> dict[str, tuple[float, float]]:
     """共享面板使用其已加载的配置，独立预设工具读启动环境。"""
-    from lamp_host.aim import pose_ranges
+    from lamp_host.aim import manual_ranges, pose_ranges
+    ranges = manual_ranges if manual else pose_ranges
     if not isinstance(cfg, dict) and geometry is not None:
-        return pose_ranges({}, geometry)
+        return ranges({}, geometry)
     if not isinstance(cfg, dict):
         from lamp_host.config import settings
         try:
             cfg = settings.load()
         except OSError:
             return dict(DEFAULT_BOUNDS)
-    return pose_ranges((cfg.get("safety") or {}).get("pose_bounds") or {},
-                       geometry or ArmGeometry.from_config(cfg))
+    return ranges((cfg.get("safety") or {}).get("pose_bounds") or {},
+                  geometry or ArmGeometry.from_config(cfg))
 
 
 def configured_geometry() -> ArmGeometry:
@@ -173,7 +175,7 @@ class SharedBridge:
                     pose=None, joints=None, ik="NO_REPLY", ts=time.time())
 
     @contextmanager
-    def playback(self, cancel=None):
+    def playback(self, cancel=None, *, interrupt_breathe=True):
         """一整套预设占用一次队列。手动下发不排队，急停不等待此锁。"""
         if getattr(self._worker, "owned", False):
             self.link._check_sequence()
@@ -188,7 +190,7 @@ class SharedBridge:
             def active():
                 return not rt._stop.is_set() and not (cancel and cancel.is_set())
             with self.link.motion_sequence(timeout=0, active=active):
-                self.link.wait_idle(interrupt_breathe=True)
+                self.link.wait_idle(interrupt_breathe=interrupt_breathe)
                 ready, reason = rt._arm_bus_ready()
                 if not ready:
                     raise RuntimeError(reason or "舵机总线不可用")
@@ -245,11 +247,12 @@ class SharedBridge:
 
     def set_light(self, brightness, cct):
         with self.playback():
-            self._query(f"light {brightness} {cct}")
+            self.link.light(brightness, cct)
+            if not self.link.last_ok:
+                raise RuntimeError(self.link.last_error or "主控未确认灯光")
 
     def preset_focus(self, target, move_ms):
         with self.playback():
-            from lamp_host.link.focus import focus_command
             self._query(focus_command(target, move_ms))
 
     def stop(self):
@@ -260,13 +263,13 @@ class SharedBridge:
         return dict(cmd="stop", reply=lines, sent=True)
 
     def move_to(self, x: float, y: float, z_desk: float, pitch: float,
-                ms: int = 1500) -> dict[str, Any]:
+                ms: int = 1500, *, manual=False) -> dict[str, Any]:
         """显式下发一次 ``pose``：``z_desk`` 是桌面系 D，越界检查也在 D 系做。
 
         在桌面系做限位检查，再用 lamp_host.world 换算固件坐标。
         """
         vals = {"x": float(x), "y": float(y), "z": float(z_desk), "pitch": float(pitch)}
-        bounds = pose_bounds(getattr(self.panel, "cfg", None), geometry=self.geometry)
+        bounds = pose_bounds(getattr(self.panel, "cfg", None), geometry=self.geometry, manual=manual)
         for key, value in vals.items():
             if not (bounds[key][0] <= value <= bounds[key][1]):
                 raise ValueError(f"{key}={value} 超出安全范围 {list(bounds[key])}")
@@ -344,17 +347,25 @@ class SharedBridge:
                 "wrist": float(wrist[1]) if wrist else None}
 
     def set_focus(self, target):
-        if type(target) is not int or not 0 <= target <= 800:
-            raise ValueError("ID2 目标位置必须是 0–800 的整数")
-        with self.playback():
-            if self.poll().get("state") != "IDLE" or not self.connected:
-                raise RuntimeError("未确认机械臂空闲")
-            current = self.head_state()["focus"]
-            if current is None or not 0 <= current <= 1000:
-                raise RuntimeError("ID2 回读异常，未下发")
-            duration = max(500, abs(target - current) * 2)
-            self.preset_focus(target, duration)
-            time.sleep(duration / 1000 + 0.15)
-            actual = self.head_state()["focus"]
+        """主面板与 3D 共用。手动调焦只写 ID2，不中断四轴呼吸动作。"""
+        if not valid_focus_position(target):
+            raise ValueError(f"ID2 目标位置必须是 0–{FOCUS_MAX} 的整数")
+        with self.playback(interrupt_breathe=False):
+            current = self.link.read_focus()
+            self.link._check_sequence()
+            duration = max(500, abs(target - current) * 2) if target != current else 0
+            if duration:
+                self.preset_focus(target, duration)
+            # 主控已确认后即切手动，避免末次回读异常时跟踪又自动切档。
             self.panel.rt.tracking.manual_focus()
-            return {"target": target, "actual": actual, "before": current}
+            actual = current
+            if duration:
+                # ID2 直控不计入 arm.busy，等待时不占通信锁，避免重复写入。
+                time.sleep(duration / 1000 + 0.15)
+                self.link._check_sequence()
+                try:
+                    actual = self.link.read_focus()
+                except (OSError, RuntimeError) as exc:
+                    raise RuntimeError("聚光已下发，未能回读 ID2，请先读取当前位置") from exc
+            return {"ok": valid_focus_position(actual) and abs(actual - target) <= 5, "target": target,
+                    "actual": actual, "before": current}

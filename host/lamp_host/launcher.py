@@ -335,7 +335,11 @@ def existing_panel(cfg, no_browser=False):
     finally:
         client.close()
     url = f"http://{host}:{port}/"
-    print(f"[launch] 已有服务运行，直接复用 {url}。换模式请先点停止全部。")
+    from .panel import PANEL_VERSION
+    if f'name="panel-version" content="{PANEL_VERSION}"'.encode() not in page:
+        print(f"[launch] {url} 正在运行旧版后台。请点停止全部，等服务退出后重新启动，刷新网页不会加载新代码。")
+    else:
+        print(f"[launch] 已有服务运行，直接复用 {url}。换模式请先点停止全部。")
     if not no_browser:
         webbrowser.open(url)
     return True

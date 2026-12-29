@@ -7,6 +7,7 @@ constexpr uint8_t kExternalPin = 1;
 constexpr uint8_t kBootPin = 9;
 constexpr uint8_t kPixelPin = 3;
 constexpr uint8_t kPixelCount = 24;
+constexpr uint8_t kBrightnessMax = 200;  // 8 位原值，按灯板供电限制输出，不按比例放大。
 constexpr uint8_t kArmRxPin = 6;   // 接机械臂主控 GPIO32（UART2 TX）
 constexpr uint8_t kArmTxPin = 7;   // 接机械臂主控 GPIO33（UART2 RX，可选）
 constexpr uint32_t kArmBaud = 9600;
@@ -33,18 +34,18 @@ struct LampMode {
   bool spreadAroundRing;
 };
 
-// Keep the existing per-channel LED ceiling of 50.
-constexpr Rgb kWhite[] = {{50, 50, 50}};
-constexpr Rgb kWarm[] = {{50, 22, 6}};
-constexpr Rgb kNight[] = {{26, 7, 0}};
-constexpr Rgb kBreath[] = {{0, 0, 0}, {50, 22, 6}};
+// RGB 为配色百分比。亮度直接选取 0..200 的原始档位，100 仍输出原来的强度。
+constexpr Rgb kWhite[] = {{100, 100, 100}};
+constexpr Rgb kWarm[] = {{100, 44, 12}};
+constexpr Rgb kNight[] = {{52, 14, 0}};
+constexpr Rgb kBreath[] = {{0, 0, 0}, kWarm[0]};
 constexpr Rgb kRainbow[] = {
-    {0, 0, 0}, {50, 0, 0}, {0, 0, 0}, {50, 24, 0}, {0, 0, 0}, {5, 45, 3},
-    {0, 0, 0}, {0, 34, 50}, {0, 0, 0}, {0, 5, 50}, {0, 0, 0}, {42, 1, 50},
+    {0, 0, 0}, {100, 0, 0}, {0, 0, 0}, {100, 48, 0}, {0, 0, 0}, {10, 90, 6},
+    {0, 0, 0}, {0, 68, 100}, {0, 0, 0}, {0, 10, 100}, {0, 0, 0}, {84, 2, 100},
 };
-constexpr Rgb kOcean[] = {{0, 3, 50}, {0, 13, 42}, {0, 34, 45}};
-constexpr Rgb kWarning[] = {{18, 0, 0}, {50, 0, 0}};
-constexpr Rgb kSleep[] = {{8, 1, 26}, {21, 2, 32}, {25, 5, 16}};
+constexpr Rgb kOcean[] = {{0, 6, 100}, {0, 26, 84}, {0, 68, 90}};
+constexpr Rgb kWarning[] = {{36, 0, 0}, {100, 0, 0}};
+constexpr Rgb kSleep[] = {{16, 2, 52}, {42, 4, 64}, {50, 10, 32}};
 
 constexpr LampMode kModes[] = {
     {"white", 0, 0, kWhite, 1, 0, false},
@@ -64,7 +65,7 @@ struct LampState {
   const LampMode *mode;
 };
 
-// 原 B 方案的四档。亮度和冷暖是控制量，范围都为 0～100。
+// 本地四档保持原亮度，开机灭灯。暖度始终为 0..100。
 constexpr LampState kPresets[] = {
     {0, 0, nullptr}, {38, 0, nullptr}, {100, 0, nullptr}, {20, 100, nullptr},
 };
@@ -111,16 +112,24 @@ bool overflow = false;
 // 机械臂主控的 UART2 帧（与主控 LightDriver 的协议一致，9600 8N1）：
 //   A5 5A 04 01 BRI CCT SUM   静态亮度/色温，SUM = (0x01 + BRI + CCT) & 0xFF
 //   A5 5A 04 02 MODE BRI SUM  场景灯效 0..7 + 亮度，SUM = (0x02 + MODE + BRI) & 0xFF
+// BRI 是 0..200 的原始档位，CCT 是 0..100 的色温。
 // MODE 顺序与 kModes 一致：white/warm/night/breath/rainbow/ocean/warning/sleep
 HardwareSerial armSerial(1);
-uint8_t armStep = 0;
-uint8_t armCmd = 0;
-uint8_t armBrightness = 0;
-uint8_t armColorTemp = 0;
 
-uint8_t scaleChannel(uint8_t white, uint8_t warm) {
+uint8_t outputBrightness() {
+  // 本地按键或后续新增的场景也不能越过供电上限。
+  return state.brightness > kBrightnessMax ? kBrightnessMax : state.brightness;
+}
+
+uint8_t scaleChannel(float percent) {
+  const uint8_t brightness = outputBrightness();
+  const float value = percent * brightness / 100.0f;
+  return value >= brightness ? brightness : uint8_t(lroundf(value));
+}
+
+uint8_t staticChannel(uint8_t white, uint8_t warm) {
   const uint32_t mixed = white * (100 - state.warmth) + warm * state.warmth;
-  return (mixed * state.brightness + 5000) / 10000;
+  return (mixed * outputBrightness() + 5000) / 10000;
 }
 
 uint32_t sceneColor(uint32_t elapsed) {
@@ -138,9 +147,7 @@ uint32_t sceneColor(uint32_t elapsed) {
   const float red = from.red + (to.red - from.red) * blend;
   const float green = from.green + (to.green - from.green) * blend;
   const float blue = from.blue + (to.blue - from.blue) * blend;
-  const float level = state.brightness / 100.0f;
-  const uint32_t color = ring.Color(lroundf(red * level), lroundf(green * level),
-                                   lroundf(blue * level));
+  const uint32_t color = ring.Color(scaleChannel(red), scaleChannel(green), scaleChannel(blue));
   if (color == 0 && state.brightness > 0 && mode.fixedBrightness == 0) {
     // Keep a visible color at the lowest nonzero brightness.
     if (blue > red && blue > green) return ring.Color(0, 0, 1);
@@ -152,7 +159,8 @@ uint32_t sceneColor(uint32_t elapsed) {
 
 void showLamp(uint32_t now) {
   if (state.mode == nullptr) {
-    ring.fill(ring.Color(scaleChannel(50, 50), scaleChannel(50, 22), scaleChannel(47, 6)));
+    ring.fill(ring.Color(staticChannel(100, kWarm[0].red), staticChannel(100, kWarm[0].green),
+                         staticChannel(94, kWarm[0].blue)));
   } else {
     const uint32_t elapsed = now - sceneStartedAt;
     if (state.mode->spreadAroundRing) {
@@ -174,6 +182,10 @@ void reply(const char *kind) {
 }
 
 void handleLine() {
+  if (strcmp(line, "LIMITS") == 0) {
+    Serial.printf("LAMP LIMITS %u 100\n", unsigned(kBrightnessMax));
+    return;
+  }
   if (strcmp(line, "GET") == 0) {
     reply("STATE");
     return;
@@ -185,11 +197,11 @@ void handleLine() {
       *value++ = '\0';
       char *end = nullptr;
       const long brightness = strtol(value, &end, 10);
-      if (end != value && *end == '\0' && brightness >= 0 && brightness <= 100) {
+      if (end != value && *end == '\0' && brightness >= 0 && brightness <= kBrightnessMax) {
         for (const LampMode &mode : kModes) {
           if (strcmp(name, mode.name) != 0) continue;
-          if (mode.fixedBrightness != 0 && brightness != mode.fixedBrightness) break;
-          state = {uint8_t(brightness), mode.warmth, &mode};
+          if (brightness > 0 && mode.fixedBrightness != 0 && brightness != mode.fixedBrightness) break;
+          state = {uint8_t(brightness), mode.warmth, brightness ? &mode : nullptr};
           sceneStartedAt = millis();
           showLamp(sceneStartedAt);
           Serial.printf("LAMP MODE %s %u %u\n", mode.name, unsigned(state.brightness),
@@ -208,7 +220,7 @@ void handleLine() {
       char *warmthEnd = nullptr;
       const long warmth = strtol(warmthStart, &warmthEnd, 10);
       if (warmthEnd != warmthStart && *warmthEnd == '\0' &&
-          brightness >= 0 && brightness <= 100 && warmth >= 0 && warmth <= 100) {
+          brightness >= 0 && brightness <= kBrightnessMax && warmth >= 0 && warmth <= 100) {
         const bool fixedBrightness = state.mode != nullptr && state.mode->fixedBrightness != 0;
         if (fixedBrightness && brightness > 0) {
           Serial.println("LAMP BREATH");
@@ -227,6 +239,7 @@ void handleLine() {
 }
 
 void applyArmLight(uint8_t brightness, uint8_t colorTemp, uint32_t now) {
+  if (brightness > kBrightnessMax || colorTemp > 100) return;
   // 主控的 CCT：0 = 最暖，100 = 最冷；灯板的 warmth：0 = 白光，100 = 暖光
   const uint8_t warmth = 100 - colorTemp;
   if (state.mode == nullptr && state.brightness == brightness && state.warmth == warmth) return;
@@ -236,8 +249,13 @@ void applyArmLight(uint8_t brightness, uint8_t colorTemp, uint32_t now) {
 }
 
 void applyArmMode(uint8_t modeId, uint8_t brightness, uint32_t now) {
-  if (modeId >= kModeCount) return;
+  if (modeId >= kModeCount || brightness > kBrightnessMax) return;
   const LampMode &mode = kModes[modeId];
+  if (brightness == 0) {
+    // 关灯优先于呼吸和彩虹的固定档位，并退出场景。
+    applyArmLight(0, 100 - mode.warmth, now);
+    return;
+  }
   const uint8_t level = mode.fixedBrightness != 0 ? mode.fixedBrightness : brightness;
   if (state.mode == &mode && state.brightness == level && state.warmth == mode.warmth) return;
   state = {level, mode.warmth, &mode};
@@ -245,74 +263,26 @@ void applyArmMode(uint8_t modeId, uint8_t brightness, uint32_t now) {
   showLamp(now);
 }
 
-void resetArmFrame(uint8_t byte) {
-  armStep = byte == kLightHeader1 ? 1 : 0;
-}
-
 void pollArmLight(uint32_t now) {
+  // 亮度和校验值都可能是 0xA5/0x5A。仅在完整帧校验失败时滑动一字节找回帧头。
+  static uint8_t frame[7];
+  static size_t count = 0;
   while (armSerial.available() > 0) {
     const int raw = armSerial.read();
     if (raw < 0) break;
-    const uint8_t byte = uint8_t(raw);
-    switch (armStep) {
-      case 0:
-        if (byte == kLightHeader1) armStep = 1;
-        break;
-      case 1:
-        if (byte == kLightHeader2) armStep = 2;
-        else resetArmFrame(byte);
-        break;
-      case 2:
-        if (byte == 0x04) armStep = 3;
-        else resetArmFrame(byte);
-        break;
-      case 3:
-        if (byte == kLightCmdSet || byte == kLightCmdMode) {
-          armCmd = byte;
-          armStep = 4;
-        } else {
-          resetArmFrame(byte);
-        }
-        break;
-      case 4:
-        if (armCmd == kLightCmdMode) {
-          if (byte < kModeCount) {
-            armBrightness = byte;  // 场景帧里暂时存 modeId
-            armStep = 5;
-          } else {
-            resetArmFrame(byte);
-          }
-        } else if (byte <= 100) {
-          armBrightness = byte;
-          armStep = 5;
-        } else {
-          resetArmFrame(byte);
-        }
-        break;
-      case 5:
-        if (byte <= 100) {
-          armColorTemp = byte;  // 场景帧里存亮度
-          armStep = 6;
-        } else {
-          resetArmFrame(byte);
-        }
-        break;
-      case 6: {
-        const uint8_t sum = (armCmd + armBrightness + armColorTemp) & 0xFF;
-        const bool valid = byte == sum;
-        const uint8_t cmd = armCmd;
-        const uint8_t arg1 = armBrightness;
-        const uint8_t arg2 = armColorTemp;
-        resetArmFrame(byte);
-        if (valid) {
-          if (cmd == kLightCmdMode) applyArmMode(arg1, arg2, now);
-          else applyArmLight(arg1, arg2, now);
-        }
-        break;
-      }
-      default:
-        armStep = 0;
-        break;
+    frame[count++] = uint8_t(raw);
+    if (count < sizeof(frame)) continue;
+    const uint8_t cmd = frame[3], arg1 = frame[4], arg2 = frame[5];
+    const bool isStatic = cmd == kLightCmdSet && arg2 <= 100;
+    const bool isMode = cmd == kLightCmdMode && arg1 < kModeCount;
+    if (frame[0] == kLightHeader1 && frame[1] == kLightHeader2 && frame[2] == 0x04 &&
+        (isStatic || isMode) && frame[6] == uint8_t(cmd + arg1 + arg2)) {
+      if (isMode) applyArmMode(arg1, arg2, now);
+      else applyArmLight(arg1, arg2, now);
+      count = 0;
+    } else {
+      --count;
+      memmove(frame, frame + 1, count);
     }
   }
 }

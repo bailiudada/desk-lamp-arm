@@ -219,9 +219,22 @@ button.on { border-color: var(--accent); background: rgba(76, 194, 255, .14); co
 .field input:focus, select:focus, .cmd-row input:focus, .log-toolbar input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(76, 194, 255, .12); }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; }
 .grid4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 7px; }
-.slider-row { display: grid; grid-template-columns: 52px 1fr 42px; align-items: center; gap: 8px; margin: 8px 0; }
+.slider-row { display: grid; grid-template-columns: 52px minmax(0, 1fr) 64px; align-items: center; gap: 8px; margin: 8px 0; }
+#out-bri { width: 100%; min-width: 0; background: #0b141d; border: 1px solid var(--line-2); border-radius: 6px; padding: 5px; color: var(--text); font: 12px var(--mono); text-align: center; }
+#out-bri:invalid { border-color: #f59e0b; }
 .slider-row label { font-size: 11.5px; color: var(--muted); }
 .slider-row output { font: 12px var(--mono); text-align: right; color: var(--text); }
+#focus-actual { font: 600 13px var(--mono); color: var(--accent); }
+#focus-box .field input[type="range"] { flex: 1; min-width: 0; }
+#focus-slider:focus-visible { outline: 2px solid var(--accent); outline-offset: 6px; }
+#focus-box .field input[type="number"] { width: 68px; text-align: center; }
+#focus-box .btn-row { margin-top: 7px; }
+#btn-focus-send { flex: 1; }
+#focus-status { font-size: 12px; margin-top: 7px; overflow-wrap: anywhere; }
+#focus-box .hint { color: var(--muted); margin-top: 2px; }
+#old-panel, #pose-heights, #pose-feedback { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+#pose-heights:not(:empty), #pose-feedback:not(:empty) { margin-top: 5px; }
+#pose-heights:not(.warn-text) { color: var(--accent); }
 input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 5px; border-radius: 4px; background: #22364a; outline: none; }
 input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 15px; height: 15px; border-radius: 50%; background: var(--accent); border: 2px solid #0a141d; box-shadow: 0 0 8px rgba(76, 194, 255, .5); }
 input[type="range"]::-moz-range-thumb { width: 15px; height: 15px; border-radius: 50%; background: var(--accent); border: 2px solid #0a141d; }

@@ -55,15 +55,17 @@
   <div class="sub">目标为光源中心，桌面系 D 的 x 向前、y 向左、z 向上。<br>肩轴离桌 <span id="shoulderH">—</span> cm，固件系 W 原点离桌 <span id="h">—</span> cm。<br>腕轴到光源沿光轴 <span id="outletLength">—</span> cm，法向偏移 <span id="outletOffset">—</span> cm。<br>从后向前看，灯头右偏 <span id="outletRight">—</span> cm。<br>输入 pitch 为光轴俯仰，较固件俯仰偏 <span id="outletPitch">—</span>°。</div>
   <div class="sub" id="live" style="padding:6px 8px;border:1px solid var(--line);border-radius:7px">状态：连接中…</div>
   <div id="mode">读取运行模式…</div>
+  <div class="sub warn" id="configNotice" role="status" hidden></div>
   <div class="sub warn" id="guardNotice">直接控制关节、执行固件动作和回零时没有灯罩保护，请先检查活动空间。</div>
 
+  <div class="sub">手动光源范围 · <span id="limitsText">正在读取…</span><br>此处填写灯罩小口中心的位置。被照物品可以在这个范围之外。</div>
   <div class="row" style="margin-top:10px"><label>x</label><input id="x" value="15"><label>y</label><input id="y" value="0"></div>
   <div class="row"><label>z</label><input id="z" value="15"><label>pitch</label><input id="p" value="-30"></div>
   <div class="sub" id="shadePreview" hidden></div>
   <div class="sub" style="margin:6px 0 0">拖动粉色模型的<b>黄色末端球</b>设定目标：默认沿屏幕平面，按住 Shift 只沿桌面水平面。</div>
 
   <button id="check">校验目标</button>
-  <button id="send">生成并下发</button>
+  <button id="send" disabled>生成并下发</button>
   <button id="sync" class="ghost" disabled>对齐到主控姿态</button>
 
   <details id="wristBox" style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
@@ -80,21 +82,20 @@
     <summary style="cursor:pointer">聚光调节 / 舵机 ID2</summary>
     <div class="row">
       <label for="focusTarget">位置</label>
-      <span>0</span><input id="focusTarget" type="range" min="0" max="800" step="1" value="0" style="flex:1;min-width:60px"><span>800</span>
-      <output id="focusValue" for="focusTarget" style="min-width:3ch;text-align:right">0</output>
+      <span>0</span><input id="focusTarget" type="range" min="0" max="900" step="1" value="400" style="flex:1;min-width:60px"><span>900</span>
+      <output id="focusValue" for="focusTarget" style="min-width:3ch;text-align:right">—</output>
     </div>
     <button class="ghost" id="headRead">回读灯头</button>
-    <button id="focusSend">下发聚光</button>
+    <button id="focusSend" disabled>下发聚光</button>
     <div class="sub" id="headActual"></div>
     <div class="sub" id="focusOut">拖动预览目标值，点击下发后 ID2 才会转动。</div>
   </details>
 
   <details id="limitsBox" style="margin-top:9px;border-top:1px solid var(--line);padding-top:8px">
-    <summary style="cursor:pointer;color:var(--muted)">安全限位（固定，只读）</summary>
+    <summary style="cursor:pointer;color:var(--muted)">关节与防撞检查</summary>
     <div class="sub" style="margin:6px 0 4px">
-      桌面系边界：<span id="limitsText">x 0–37 / y ±37 / z 10–34.2 / pitch −77.3–45</span><br>
-      关节硬限位：base ±90 / shoulder 0–180 / elbow ±90 / wrist ±90。<br>
-      限位框约束光源中心。框内能否到达还取决于关节角和灯头安装位置。
+      <span id="jointLimitsText">正在读取关节硬限位…</span><br>
+      框内位姿仍需通过逆解与路径检查。
     </div>
     <div class="sub" id="shadeLimits"></div>
   </details>
@@ -105,7 +106,7 @@
 <div class="legend">
   <div><span class="sw" style="background:#60a5fa"></span>主控姿态（指令回读，蓝色）</div>
   <div><span class="sw" style="background:#f472b6"></span>目标姿态（可拖拽预览，粉色）</div>
-  <div><span class="sw" style="background:#4ade80"></span>安全限位框</div>
+  <div><span class="sw" style="background:#4ade80"></span>手动光源范围</div>
   <div><span class="sw" style="background:#fbbf24"></span>光源目标点（可拖动）</div>
   <div>蓝色和粉色细线表示各自的光轴方向</div>
   <div id="conn" style="margin-top:6px">未连接</div>
@@ -115,6 +116,7 @@
 
 <div class="ppanel" id="presetPanel">
   <h1>预设动作设置器</h1>
+  <div class="sub" id="presetLimitsText">正在读取预设范围…</div>
   <div class="sub">在左侧拖动黄色球 / 改 x y z pitch 调好一个落点，点「添加当前落点」；<br>
     点列表项可回填坐标和时长，改完点「更新选中落点」。每个落点可单独设运动时长与停留时间，按列表顺序真机播放。预设保存在 <code>host/presets/</code>。</div>
 
@@ -126,11 +128,11 @@
   <div class="row"><label><input type="checkbox" id="psAuto">允许主动使用</label>
   <label><input type="checkbox" id="psPose">恢复姿态</label><label><input type="checkbox" id="psRestore">恢复灯光</label></div>
   <div class="row"><label><input type="checkbox" id="psLit">落点灯光</label>
-  亮度<input type="number" id="psBri" value="60" min="0" max="100" style="width:54px">
+  亮度<input type="number" id="psBri" value="60" min="0" max="200" step="1" required title="亮度 0–200，旧主控最多 100" style="width:60px">
   色温<input type="number" id="psCct" value="50" min="0" max="100" style="width:54px"></div>
   <div class="row" style="gap:6px">
     <label style="width:auto"><input id="psFocusOn" type="checkbox" style="width:auto">落点聚光</label>
-    <input id="psFocus" aria-label="聚光位置" type="range" min="0" max="800" step="1" value="0" style="flex:1;min-width:68px">
+    <input id="psFocus" aria-label="聚光位置" type="range" min="0" max="900" step="1" value="0" style="flex:1;min-width:68px">
     <output id="psFocusValue" for="psFocus" style="min-width:3ch">保持</output>
     <button id="psFocusApply" class="ghost">只更新聚光</button>
   </div>
@@ -182,11 +184,10 @@ const L1=2.89,L2=10.43,L3=8.90,L4=17.70;
 const LIM={base:[-90,90],shoulder:[0,180],elbow:[-90,90],wrist:[-90,90]};
 const D2R=Math.PI/180,R2D=180/Math.PI;
 const $=id=>document.getElementById(id);
-// 默认值仅作 /api/config 返回前的占位；真实值以后端为准（固定限位）
+// 手动和预设范围都由本次上位机提供，加载前不绘制限位框。
 const CFG={allow_motion:false,h:12.0,outlet_offset_cm:0,outlet_right_cm:0,
            outlet_length_cm:null,outlet_pitch_deg:0,shade:null,settle_margin_cm:.5,
-           bounds:{x:[0,37],y:[-37,37],z:[10,34.2],pitch:[-77.3,45]},
-           joints:{base:[-90,90],shoulder:[0,180],elbow:[-90,90],wrist:[-90,90]}};
+           bounds:null,preset_bounds:null};
 
 const renderer=new THREE.WebGLRenderer({canvas:$('c'),antialias:true});
 renderer.setPixelRatio(devicePixelRatio);
@@ -210,9 +211,9 @@ axis(42,0x60a5fa,new THREE.Vector3(0,0,0));
 const firmwareAxes=axis(14,0x94a3b8,new THREE.Vector3());
 firmwareAxes.position.y=CFG.h;
 const grid=new THREE.GridHelper(100,20,0x334155,0x1f2b40); grid.position.y=0; scene.add(grid);
-const bounds=new THREE.Mesh(new THREE.BoxGeometry(30,22,50),
+const bounds=new THREE.Mesh(new THREE.BoxGeometry(1,1,1),
   new THREE.MeshBasicMaterial({color:0x4ade80,wireframe:true,transparent:true,opacity:.16}));
-bounds.position.set(20,9,0); scene.add(bounds);
+bounds.visible=false;scene.add(bounds);
 const pedestal=new THREE.Mesh(new THREE.CylinderGeometry(1,1,1,40),
   new THREE.MeshStandardMaterial({color:0x94a3b8,transparent:true,opacity:.35}));
 const riserBox=new THREE.Mesh(new THREE.BoxGeometry(1,1,1),
@@ -484,6 +485,7 @@ function setRay(e){
   ray.setFromCamera(ndc,camera);
 }
 $('c').addEventListener('pointerdown',e=>{
+  if(!CFG.bounds)return;
   setRay(e);
   const hits=ray.intersectObjects([targetSphere,...armTgt.g.children],false);
   if(!hits.length) return;                      // 没点中目标模型 -> 交给 OrbitControls 旋转
@@ -514,6 +516,20 @@ function manualInputs(){
   const [x,y,z,pitch]=values.map(Number);
   return {x,y,z,pitch};
 }
+function inverseReason(result){
+  const causes=[];
+  if(result.joints){
+    for(const [key,[lo,hi]] of Object.entries(LIM)){
+      const v=result.joints[key];
+      if(v<lo||v>hi)causes.push(JOINT_LABELS[key]+'需 '+v.toFixed(1)+'°（允许 '+lo+'° 至 '+hi+'°）');
+    }
+  }
+  const reason=causes.join('、')||({
+    OUT_OF_REACH:'腕轴超出连杆可达距离',TOO_CLOSE:'腕轴距肩轴过近',
+    INVALID_RADIUS:'光源换算后无法确定底座方位',OUT_OF_BOUNDS:'换算后的光源位置超出手动范围'
+  })[result.status];
+  return '当前位姿无精确逆解（'+result.status+'）'+(reason?'，'+reason:'');
+}
 function manualCheck(pose){
   if(!pose)return {reason:'请填写完整的有限数值'};
   const target={},outside=[];
@@ -525,11 +541,12 @@ function manualCheck(pose){
   }
   const result=outside.length?{status:'OUT_OF_BOUNDS'}:nearest(target);
   const reason=outside.length?'超出手动范围，'+outside.join('、'):
-    result.status!=='OK'?'当前位姿无精确逆解（'+result.status+'）':shadeIssue(result.joints);
+    result.status!=='OK'?inverseReason(result):shadeIssue(result.joints);
   return {target,result,reason};
 }
 let posePending=false;
 function solve(sendMode=false){
+  if(!CFG.bounds)return {ok:false};
   const inputs=manualInputs();
   if(!inputs){
     $('send').disabled=true;
@@ -603,6 +620,7 @@ for(const key of ['x','y','z','p']){
 }
 // 直接按关节正解更新粉色目标，不再反解或夹取坐标改变另外三轴。
 function previewJoints(j,updateWrist){
+  if(!CFG.bounds)return;
   const tip=fk(j)[3];
   const pose={x:tip.x,y:tip.z,z:tip.y,pitch:lightPitch(j)};
   setTarget(j,pose.x,pose.y,pose.z,updateWrist);
@@ -623,6 +641,7 @@ function previewJoints(j,updateWrist){
 $('sync').onclick=()=>previewJoints(desiredJoints,true);
 
 function wristPreview(){
+  if(!CFG.bounds)return;
   if(!$('wristNum').value.trim())return;
   const w=+$('wristNum').value;
   if(!Number.isFinite(w)){$('wristOut').innerHTML='<span class="bad">腕角必须是数字</span>';return;}
@@ -638,6 +657,12 @@ $('wristAngle').addEventListener('input',()=>{$('wristNum').value=$('wristAngle'
 $('wristNum').addEventListener('input',wristPreview);
 $('wristApply').onclick=wristPreview;
 const headButtons=[$('wristSend'),$('headRead'),$('focusSend'),$('focusTarget')];
+const focusMax=Number($('focusTarget').max);
+const validFocus=v=>Number.isInteger(v)&&v>=0&&v<=focusMax;
+let focusEdited=false,headOnline=false;
+function focusReady(){
+  $('focusSend').disabled=!CFG.allow_motion||CFG.focus_max!==focusMax||!focusEdited||$('focusTarget').disabled;
+}
 async function headRequest(path,body){
   if(body&&!CFG.allow_motion)throw Error('未开启真机控制');
   const r=await viewerFetch('/api/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
@@ -648,9 +673,10 @@ async function headRequest(path,body){
 async function readHead(){
   const h=await headRequest('head');
   $('headActual').textContent='ID2 '+(h.focus??'无回包')+' · ID3 '+(h.wrist==null?'无回包':h.wrist+'°');
-  if(!focusEdited&&Number.isInteger(h.focus)){
-    $('focusTarget').value=h.focus;
-    $('focusValue').textContent=$('focusTarget').value;
+  if(!focusEdited){
+    if(validFocus(h.focus))$('focusTarget').value=h.focus;
+    $('focusValue').textContent=validFocus(h.focus)?String(h.focus):'—';
+    if(!validFocus(h.focus))$('focusOut').textContent=focusWarning(h.focus);
   }
   return h;
 }
@@ -660,12 +686,18 @@ async function headAction(id,fn){
   out.textContent='正在等待主控回读…';
   try{out.textContent=await fn();}
   catch(e){out.textContent=e.message;}
-  finally{headButtons.forEach(b=>b.disabled=false);}
+  finally{headButtons.forEach(b=>b.disabled=false);focusReady();}
 }
-$('headRead').onclick=()=>headAction('focusOut',async()=>{await readHead();return '已更新实测值';});
-let focusEdited=false,headOnline=false;
+function focusWarning(v){
+  return v==null?'ID2 无回包，请重新读取':'实测超出 0–'+focusMax+'，请检查灯罩行程';
+}
+$('headRead').onclick=()=>headAction('focusOut',async()=>{
+  const h=await readHead();
+  return validFocus(h.focus)?'已更新实测值':focusWarning(h.focus);
+});
 $('focusTarget').oninput=()=>{
   focusEdited=true;
+  focusReady();
   $('focusValue').textContent=$('focusTarget').value;
   $('focusOut').textContent='目标已调整，尚未下发';
 };
@@ -673,8 +705,12 @@ $('focusSend').onclick=()=>headAction('focusOut',async()=>{
   const d=await headRequest('focus',{target:Number($('focusTarget').value)});
   $('headActual').textContent='ID2 '+(d.actual??'无回包');
   focusEdited=false;
+  if(!validFocus(d.actual)){
+    $('focusValue').textContent='—';
+    return focusWarning(d.actual);
+  }
   return '起点 '+d.before+' · 目标 '+d.target+' · 实测 '+(d.actual??'未知')+
-    (d.actual==null||Math.abs(d.target-d.actual)>5?'，未确认到位，请检查机构':'，已到位');
+    ((d.ok??(Number.isInteger(d.actual)&&Math.abs(d.target-d.actual)<=5))?'，已到位':'，未确认到位，请检查机构');
 });
 $('wristSend').onclick=()=>headAction('wristOut',async()=>{
   const w=Number($('wristNum').value);
@@ -693,20 +729,29 @@ $('wristSend').onclick=()=>headAction('wristOut',async()=>{
   return '主控已接收，未确认到位，请回读灯头';
 });
 
-// ---------- 安全限位（固定只读） ----------
-const LIM_AXES=['base','shoulder','elbow','wrist'];
+// ---------- 手动、预设及关节限位 ----------
+const JOINT_LABELS={base:'底座',shoulder:'肩轴',elbow:'肘轴',wrist:'腕轴'};
+const LIM_AXES=Object.keys(JOINT_LABELS);
+const POSE_AXES=['x','y','z','pitch'];
+function rangesValid(ranges,keys){
+  return keys.every(k=>{
+    const pair=ranges?.[k];
+    return Array.isArray(pair)&&pair.length===2&&pair.every(Number.isFinite)&&pair[0]<=pair[1];
+  });
+}
 function drawLimitsText(){
-  const b=CFG.bounds;
-  const fmt=v=>String(+v.toFixed(1));
-  $('limitsText').textContent='x '+fmt(b.x[0])+'–'+fmt(b.x[1])+
-    ' / y '+fmt(b.y[0])+'–'+fmt(b.y[1])+
-    ' / z '+fmt(b.z[0])+'–'+fmt(b.z[1])+
-    ' / pitch '+fmt(b.pitch[0])+'–'+fmt(b.pitch[1]);
+  const labels={x:'X',y:'Y',z:'Z',pitch:'俯仰'};
+  const fmt=b=>POSE_AXES.map(k=>labels[k]+' '+b[k].join(' 至 ')+(k==='pitch'?'°':' cm')).join('，');
+  $('limitsText').textContent=fmt(CFG.bounds);
+  $('jointLimitsText').textContent=LIM_AXES.map(k=>JOINT_LABELS[k]+' '+LIM[k].join(' 至 ')+'°').join('，');
+  $('presetLimitsText').textContent=CFG.preset_bounds?'预设光源范围 · '+fmt(CFG.preset_bounds):
+    '未取得预设范围，请重启上位机。';
 }
 function redrawBoundsBox(){
   const b=CFG.bounds;
   const sx=b.x[1]-b.x[0],sy=b.z[1]-b.z[0],sz=b.y[1]-b.y[0];
-  bounds.scale.set(sx/30,sy/22,sz/50);
+  bounds.scale.set(sx,sy,sz);
+  bounds.visible=true;
   bounds.position.set((b.x[0]+b.x[1])/2,(b.z[0]+b.z[1])/2,(b.y[0]+b.y[1])/2);
 }
 
@@ -759,7 +804,12 @@ function connect(){
   ws.onclose=()=>{$('sync').disabled=true;$('conn').innerHTML='<span class="bad">断开，2s 后重连</span>';setTimeout(connect,2000);};
   ws.onerror=()=>ws.close();
 }
-viewerFetch('/api/config').then(r=>r.json()).then(c=>{
+viewerFetch('/api/config',{cache:'no-store'}).then(r=>{
+  if(!r.ok)throw Error('无法读取上位机配置');
+  return r.json();
+}).then(c=>{
+  if(!rangesValid(c.bounds,POSE_AXES)||!rangesValid(c.joints,LIM_AXES)||
+     (c.preset_bounds!=null&&!rangesValid(c.preset_bounds,POSE_AXES)))throw Error('限位配置无效');
   const length=c.outlet_length_cm??L4,bias=c.outlet_pitch_deg??0;
   if(![c.h,c.outlet_offset_cm??0,c.outlet_right_cm??0,length,bias,c.settle_margin_cm??.5].every(Number.isFinite)
       ||length<=0||(c.settle_margin_cm??.5)<0)
@@ -769,8 +819,20 @@ viewerFetch('/api/config').then(r=>r.json()).then(c=>{
       .some(k=>!Number.isFinite(shade[k])||shade[k]<0||(!['clearance_cm','back_cm'].includes(k)&&shade[k]===0)))
     throw Error('灯罩或底座几何参数无效');
   configurePedestal(shade);
-  Object.assign(CFG,c,{shade,outlet_offset_cm:c.outlet_offset_cm??0,outlet_right_cm:c.outlet_right_cm??0,
+  if(c.focus_max!==focusMax){
+    $('configNotice').hidden=false;
+    $('configNotice').textContent='聚光范围与后台不一致，请重启上位机后再刷新。';
+    $('focusTarget').disabled=$('psFocus').disabled=$('psFocusOn').disabled=true;
+  }
+  if(c.preset_bounds==null){
+    $('configNotice').hidden=false;
+    $('configNotice').textContent='当前上位机未提供独立的预设范围。请点主面板「停止全部」，重新启动上位机后再刷新。';
+  }
+  // 旧通用机的编辑器和手动位姿共用范围。改装机不可用手动高位替代预设范围。
+  const preset_bounds=c.preset_bounds??(shade?null:c.bounds);
+  Object.assign(CFG,c,{shade,preset_bounds,outlet_offset_cm:c.outlet_offset_cm??0,outlet_right_cm:c.outlet_right_cm??0,
                        outlet_length_cm:c.outlet_length_cm??null,outlet_pitch_deg:bias});
+  for(const k of LIM_AXES)LIM[k]=c.joints[k].slice();
   $('h').textContent=CFG.h.toFixed(2);
   $('shoulderH').textContent=(CFG.h+L1).toFixed(2);
   $('outletOffset').textContent=CFG.outlet_offset_cm.toFixed(2);
@@ -801,7 +863,6 @@ viewerFetch('/api/config').then(r=>r.json()).then(c=>{
   }
   firmwareAxes.position.y=CFG.h;
   armCur.update(curJoints);armTgt.update(lastTarget);
-  if(c.joints) for(const k of LIM_AXES) LIM[k]=c.joints[k].slice();
   redrawBoundsBox();drawLimitsText();
   $('mode').innerHTML=CFG.allow_motion
     ?'<span class="warn">运动模式</span>：「生成并下发」或「下发腕俯仰」都会让真机运动'
@@ -810,12 +871,15 @@ viewerFetch('/api/config').then(r=>r.json()).then(c=>{
   psInit();
 }).catch(()=>{
   CFG.allow_motion=false;
-  $('mode').textContent='几何配置加载失败，当前模型仅供预览。请刷新重试。';
-  solve(false);psInit();
+  CFG.bounds=CFG.preset_bounds=null;
+  bounds.visible=false;
+  $('send').disabled=true;
+  $('limitsText').textContent=$('presetLimitsText').textContent='未取得有效的限位配置';
+  $('mode').textContent='几何配置加载失败，请重启上位机并刷新页面。';
 }).finally(connect);
 
 function resize(){camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight,false);}
-addEventListener('resize',resize);resize();redrawBoundsBox();drawLimitsText();solve(false);
+addEventListener('resize',resize);resize();
 function animate(){
   requestAnimationFrame(animate);controls.update();
   let moved=false;
@@ -845,19 +909,36 @@ function psNum(id,label,lo,hi){
   if(lo!==undefined && (v<lo||v>hi)) throw new Error(label+' 需在 '+lo+'~'+hi+' 之间');
   return v;
 }
-function psReadPoint(){
-  if(CFG.shade){
-    const {target,reason}=manualCheck(manualInputs());
-    if(reason)throw Error(reason);
-    return target;
+// 改装机手动高位不写入预设。通用机型仍按原流程在保存时校正历史落点。
+function presetHeightIssue(steps){
+  if(!CFG.preset_bounds)return '未取得预设范围，请重启上位机后再编辑。';
+  const [lo,hi]=CFG.preset_bounds.z;
+  if(CFG.bounds.z[1]<=hi)return '';
+  for(const [i,p] of steps.entries()){
+    const z=Number(p.z);
+    if(!Number.isFinite(z)||z<lo||z>hi||tenth(z)<lo||tenth(z)>hi)
+      return '落点 #'+(i+1)+' 的 Z='+z+' cm 超出预设范围 '+lo+' 至 '+hi+' cm。手动高位不能加入预设。';
   }
-  if(['x','y','z','p'].some(k=>!$(k).value.trim()))throw Error('请填完整的目标坐标和俯仰角');
-  return {
-    x:psNum('x','x'),
-    y:psNum('y','y'),
-    z:psNum('z','z'),
-    pitch:psNum('p','pitch')
-  };
+  return '';
+}
+function psReadPoint(){
+  const point=manualInputs();
+  if(!point)throw Error('请填完整的目标坐标和俯仰角');
+  const issue=presetHeightIssue([point]);
+  if(issue)throw Error(issue);
+  if(!CFG.shade)return point;
+  const {target,result,reason}=manualCheck(point);
+  if(reason)throw Error(reason);
+  const actualZ=tenth(outletPose(result.wire).z);
+  if(actualZ>CFG.preset_bounds.z[1])throw Error('协议换算后的光源高度超出预设范围，请降低 Z。');
+  return target;
+}
+function psLightFields(){
+  if(!$('psLit').checked)return {};
+  const brightness=$('psBri').valueAsNumber,cct=$('psCct').valueAsNumber;
+  if(!Number.isInteger(brightness)||brightness<0||brightness>200||!Number.isInteger(cct)||cct<0||cct>100)
+    throw Error('亮度应为 0–200、色温应为 0–100，均为整数');
+  return {light:{brightness,cct}};
 }
 function psFocusFields(){
   return $('psFocusOn').checked?{focus:Number($('psFocus').value)}:{};
@@ -878,7 +959,7 @@ $('psFocusApply').onclick=()=>{
 function psReadTimes(){
   return {
     ...psFocusFields(),
-    ...($('psLit').checked?{light:{brightness:psNum('psBri','亮度',0,100),cct:psNum('psCct','色温',0,100)}}:{}),move_ms:Math.round(psNum('psMove','运动时长',200,5000)),
+    ...psLightFields(),move_ms:Math.round(psNum('psMove','运动时长',200,5000)),
     hold_ms:Math.round(psNum('psHold','停留时间',0,10000))
   };
 }
@@ -1012,6 +1093,8 @@ async function psSave(){
   const body=psBody();
   if(!body.name) throw new Error('先填预设名称');
   if(!body.steps.length) throw new Error('至少需要一个落点');
+  const issue=presetHeightIssue(body.steps);
+  if(issue)throw Error(issue);
   const r=await viewerFetch('/api/presets',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify(body)});
   const d=await r.json().catch(()=>({}));
@@ -1054,11 +1137,13 @@ async function psImportFile(file){
   try{data=JSON.parse(await file.text());}
   catch(e){psMsg('导入失败：不是合法的 JSON 文件','bad');return;}
   if(!data||!Array.isArray(data.steps)||!data.steps.length){psMsg('导入失败：文件里没有 steps 落点列表','bad');return;}
-  if(data.steps.some(s=>!s||typeof s!=='object'||('focus' in s&&(!Number.isInteger(s.focus)||s.focus<0||s.focus>800)))){
-    psMsg('导入失败：请检查落点，聚光值应为 0–800 的整数','bad');return;
+  if(data.steps.some(s=>!s||typeof s!=='object'||('focus' in s&&!validFocus(s.focus)))){
+    psMsg('导入失败：请检查落点，聚光值应为 0–'+focusMax+' 的整数','bad');return;
   }
   const nums=s=>[s.x,s.y,s.z,s.pitch].map(Number);
   if(data.steps.some(s=>nums(s).some(v=>!Number.isFinite(v)))){psMsg('导入失败：落点坐标不是数字','bad');return;}
+  const issue=presetHeightIssue(data.steps);
+  if(issue){psMsg('导入失败，'+issue,'bad');return;}
   $('psName').value=String(data.name||file.name.replace(/\.json$/i,''));
   $('psLabel').value=String(data.label||$('psName').value);
   $('psLoop').checked=!!data.loop;
@@ -1122,6 +1207,8 @@ async function psPlay(){
   const body=psBody();
   if(!body.name){psMsg('先填预设名称','warn');return;}
   if(!body.steps.length){psMsg('还没有落点，先添加落点','warn');return;}
+  const issue=presetHeightIssue(body.steps);
+  if(issue){psMsg(issue,'bad');return;}
   try{
     const r=await viewerFetch('/api/presets/play',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify(body)});

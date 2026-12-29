@@ -6,8 +6,9 @@
 <title>小灯 · 上位机调试面板</title>
 <!-- 本次会话的随机令牌，由服务端替换 __PANEL_TOKEN__；JS 从这里读取 -->
 <meta id="panel-token" name="panel-token" content="__PANEL_TOKEN__">
+<meta id="panel-version" name="panel-version" content="__PANEL_VERSION__">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234cc2ff'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23081019'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%237ee787'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=tracking-3">
+<link rel="stylesheet" href="/static/style.css?v=__PANEL_VERSION__">
 </head>
 <body>
 
@@ -83,6 +84,9 @@
           <button id="btn-home">回零</button>
           <button id="btn-sync">回读同步</button>
         </div>
+        <div class="subcard warn-text" id="old-panel" role="alert" hidden>
+          当前后台仍是旧版本，手动限位和聚散接口未更新。请先点「停止全部」，等服务退出后重新打开「启动台灯.cmd」。只刷新网页不会重启后台。
+        </div>
         <div class="subcard" id="tracking-box" hidden>
           <div class="tracking-head">
             <h3>持续跟踪</h3>
@@ -114,11 +118,11 @@
         </div>
 
         <div class="subcard">
-          <h3>灯光 <span class="mini">松开即下发</span></h3>
+          <h3>灯光 <span class="mini" id="light-range">等待读取主控范围</span></h3>
           <div class="slider-row">
             <label for="light-bri">亮度</label>
-            <input type="range" id="light-bri" min="0" max="100" step="1" value="60">
-            <output id="out-bri">60</output>
+            <input type="range" id="light-bri" min="0" max="200" step="1" value="60" disabled>
+            <input type="number" id="out-bri" aria-label="亮度数值" min="0" max="200" step="1" value="60" required disabled>
           </div>
           <div class="slider-row">
             <label for="light-cct">色温</label>
@@ -133,7 +137,29 @@
             <button data-preset="alert">提醒</button>
             <button data-preset="off">关灯</button>
           </div>
-          <div class="hint">0 最暖、100 最冷。预设值来自 host 的 <code>_apply_preset</code>，与固件动作库一致。</div>
+          <div class="hint">亮度 0 关灯。滑条松开或输入整数后按回车下发。色温 0 最暖、100 最冷。</div>
+          <div class="hint" id="light-hint"></div>
+        </div>
+
+        <div class="subcard" id="focus-box">
+          <h3>光斑聚散 <span class="mini">2 号舵机 · 上次实测 <output id="focus-actual">—</output></span></h3>
+          <div class="field">
+            <label for="focus-target">目标位置</label>
+            <input type="range" id="focus-slider" aria-label="聚散位置" min="0" max="900" step="1" value="400" disabled>
+            <input type="number" id="focus-target" min="0" max="900" step="1" inputmode="numeric" required placeholder="—" disabled>
+          </div>
+          <div class="btn-grid" role="group" aria-label="选择聚散位置">
+            <button data-focus="0" disabled>发散 0</button>
+            <button data-focus="400" disabled>适中 400</button>
+            <button data-focus="900" disabled>聚焦 900</button>
+          </div>
+          <div class="btn-row">
+            <button class="primary" id="btn-focus-send" disabled>下发聚散位置</button>
+            <button id="btn-focus-read" disabled>取当前</button>
+          </div>
+          <div id="focus-status" role="status">等待设备连接…</div>
+          <div class="hint">位置 0–900，约 0.24°/格。拖动或选档只预览，下发后本次跟踪改为手动聚散。</div>
+          <div class="hint">手指请远离活动罩片。四轴急停无法中止已发出的调焦动作。</div>
         </div>
 
         <div class="subcard">
@@ -171,7 +197,9 @@
               <option value="5">5 cm / 10°</option>
             </select>
           </div>
-          <div class="hint">填写光源中心的桌面坐标。<span id="pose-limits">正在读取手动范围。</span>下发前检查安全范围和逆解。</div>
+          <div class="hint">填写光源中心坐标，物品可以在此范围之外。<span id="pose-limits">正在读取手动范围。</span></div>
+          <div id="pose-heights" role="status"></div>
+          <div id="pose-feedback" class="warn-text" role="status"></div>
         </div>
 
         <div class="subcard">
@@ -341,12 +369,13 @@
       <tr><td>POST</td><td>/api/chat</td><td>一句话 → on_utterance</td></tr>
       <tr><td>POST</td><td>/api/command</td><td>原始文本命令（白名单）</td></tr>
       <tr><td>POST</td><td>/api/light · /pose · /joint · /action · /mode · /stop</td><td>控制</td></tr>
+      <tr><td>GET / POST</td><td>/api/focus</td><td>回读 2 号舵机，目标位置 0–900</td></tr>
       <tr><td>GET</td><td>/stream.mjpg · /snapshot.jpg</td><td>带叠加的 MJPEG / 当前帧</td></tr>
       <tr><td>WS</td><td>/ws</td><td>状态 2Hz + 事件</td></tr>
     </table>
   </div>
 </dialog>
 
-<script src="/static/app.js?v=outlet-calibration-1"></script>
+<script src="/static/app.js?v=__PANEL_VERSION__"></script>
 </body>
 </html>

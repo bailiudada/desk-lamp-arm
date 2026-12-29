@@ -12,6 +12,18 @@ from lamp_host.launcher import Device, build_runtime_cmd, build_vision_cmd, clas
 
 
 class TestProfiles(unittest.TestCase):
+    def test_existing_panel_notices_old_runtime_even_with_current_html(self):
+        from lamp_host.panel import PANEL_VERSION
+        with patch.object(launcher, "_port_open", return_value=True), \
+                patch.object(launcher.http.client, "HTTPConnection") as conn, patch("builtins.print") as output:
+            response = conn.return_value.getresponse.return_value
+            for version, message in [("__PANEL_VERSION__", "旧版后台"), (PANEL_VERSION, "直接复用")]:
+                response.read.return_value = (
+                    f'<meta id="panel-token"><meta name="panel-version" content="{version}">'
+                    '<a href="/viewer/">3D</a>').encode()
+                self.assertTrue(launcher.existing_panel({}, no_browser=True))
+                self.assertIn(message, output.call_args.args[0])
+
     def test_hotspot_overrides_host_only(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder) / "settings.yaml"

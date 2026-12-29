@@ -22,7 +22,8 @@
     servo                            回读 2..6 五个舵机位置
     servo ID POS [TIME_MS]           单舵机直控（0..1000）
     roll DEG                         灯头自转（2 号舵机）
-    light BRIGHT CCT                 亮度 0-100 / 色温 0-100
+    light BRIGHT CCT                 亮度 0-200 / 色温 0-100，均为整数
+    lightmode NAME BRIGHT            场景亮度 0-200，0 关灯，呼吸/彩虹开启后固定 35/60
     home [TIME_MS]                   回机械零点
     actions                          动作表
     action NAME                      播放动作（nod / shake / alert / breathe ...）
@@ -54,6 +55,7 @@ except ImportError:
     sys.exit(1)
 
 HEADER = 0x55
+BRIGHTNESS_MAX = 200
 
 
 def build_frame(cmd: int, payload: bytes = b"") -> bytes:
@@ -76,8 +78,15 @@ def cmd_joints(b, s, e, w, t_ms=0):
                                          int(t_ms)))
 
 
+def light_value(value, limit):
+    raw = str(value)
+    if not raw.isascii() or not raw.isdecimal() or int(raw) > limit:
+        raise ValueError(f"灯光参数必须是 0–{limit} 的整数")
+    return int(raw)
+
+
 def cmd_light(bright, cct):
-    return build_frame(0x23, bytes([int(bright), int(cct)]))
+    return build_frame(0x23, bytes([light_value(bright, BRIGHTNESS_MAX), light_value(cct, 100)]))
 
 
 def cmd_servo_move(moves, t_ms=500):
@@ -250,7 +259,15 @@ def handle_line(link: Link, line: str):
             print(__doc__)
             return True
         elif op == "light":
+            if len(args) != 2:
+                raise ValueError()
             link.send(cmd_light(args[0], args[1]))
+        elif op == "lightmode":
+            if len(args) != 2:
+                raise ValueError()
+            link.send(f"lightmode {args[0]} {light_value(args[1], BRIGHTNESS_MAX)}\n".encode())
+            link.read_text()
+            return True
         elif op == "stop":
             link.send(build_frame(0x24))
         elif op == "sync":

@@ -5,6 +5,8 @@ import time
 from .aim import plan_pose
 from .brain.agent import library
 from .brain.brain import Plan, ToolCall
+from .link.focus import FOCUS_COMMANDS, FOCUS_LEVELS, FOCUS_MAX, valid_focus_position
+from .link.light import check_preset_brightness
 from .panel.state import parse_pose_text
 
 
@@ -25,25 +27,26 @@ def confirmed(link):
 
 def set_focus(link, value):
     """ID2 独立运动不体现在 arm.busy 中，等待后用实测位置确认。"""
-    levels = (0, 400, 800)
     tolerance = 8
-    if not ((type(value) is int and value in levels) or value in ("up", "down")):
-        raise ValueError("聚光仅支持 0、400、800 或上下调一档")
+    if not ((type(value) is int and value in FOCUS_COMMANDS) or value in ("up", "down")):
+        raise ValueError(f"聚光仅支持 0、400、{FOCUS_MAX}、旧档 800 或上下调一档")
     current = link.read_focus()
+    if value in ("up", "down") and not valid_focus_position(current):
+        return False, f"聚光实测 {current} 超出 0–{FOCUS_MAX}，请先检查灯罩行程"
     if value == "up":
-        target = next((v for v in levels if v > current + tolerance), 800)
+        target = next((v for v in FOCUS_LEVELS if v > current + tolerance), FOCUS_MAX)
     elif value == "down":
-        target = next((v for v in reversed(levels) if v < current - tolerance), 0)
+        target = next((v for v in reversed(FOCUS_LEVELS) if v < current - tolerance), 0)
     else:
         target = value
-    if abs(current - target) <= tolerance:
+    if valid_focus_position(current) and abs(current - target) <= tolerance:
         return True, f"聚光已在 {target} 档，实测 {current}"
     ms = max(500, 2 * abs(current - target))
     link.preset_focus(target, ms)
     confirmed(link)
     delay(link, ms / 1000 + 0.15)
     actual = link.read_focus()
-    if abs(actual - target) > tolerance:
+    if not valid_focus_position(actual) or abs(actual - target) > tolerance:
         return False, f"聚光未到位，目标 {target}，实测 {actual}"
     return True, f"聚光已调至 {target} 档，实测 {actual}"
 
@@ -140,6 +143,7 @@ def play(rt, key):
         raise RuntimeError(detail or "舵机总线不可用")
     meta = preset.get("metadata", {})
     link = rt.link
+    check_preset_brightness(link, preset["steps"])
     saved = (
         snapshot(link)
         if meta.get("restore_pose") or meta.get("restore_light")

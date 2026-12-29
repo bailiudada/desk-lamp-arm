@@ -533,6 +533,8 @@ class TestOfflinePanel(unittest.TestCase):
                                              json={"text": "点个头"}).status_code, 200)
                 self.assertEqual(client.post("/api/light",
                                              json={"brightness": 1}).status_code, 503)
+                self.assertEqual(client.get("/api/focus").status_code, 503)
+                self.assertEqual(client.post("/api/focus", json={"target": 400}).status_code, 503)
                 self.assertEqual(client.get("/snapshot.jpg").status_code, 200)
         finally:
             panel.stop()

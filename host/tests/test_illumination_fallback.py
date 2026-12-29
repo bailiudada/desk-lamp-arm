@@ -77,12 +77,17 @@ class IlluminationFallbackTests(unittest.TestCase):
         wire = self.g.wire_pose(aim.pose)
         self.assertTrue(inverse(WorldPose(*wire)).ok)
 
-    def test_no_extension_for_manual_or_unconfigured_link(self):
+    def test_manual_extension_requires_opt_in_and_is_not_used_by_ordinary_pose(self):
         aim = plan_pose(30, 0, 40, -40, geometry=self.g, bounds=self.bounds)
         self.assertTrue(aim.height_fallback)
         self.assertLessEqual(self.g.desk_pose(self.g.wire_pose(aim.pose))[2], 42)
+        self.assertEqual(validate_manual_pose(aim.pose, self.bounds, self.g), aim.pose)
         with self.assertRaises(ValueError):
-            validate_manual_pose(aim.pose, self.bounds, self.g)
+            validate_manual_pose(aim.pose, self.bounds, replace(self.g, manual_full_height=False))
+        with self.assertRaises(ValueError):
+            validate_manual_pose(aim.pose, dict(self.bounds, z=[10, 32]), self.g)
+        with self.assertRaises(RuntimeError):
+            self.link.manual_pose(aim.pose)
         with self.assertRaises(ValueError):
             self.link.pose(*aim.pose)
         with self.assertRaises(ValueError):

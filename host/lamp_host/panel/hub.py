@@ -26,9 +26,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..brain.brain import ARM_ACTIONS
+from ..link.focus import FOCUS_MAX
 from ..world import ArmGeometry
 
-PANEL_VERSION = "1.0.0"
+PANEL_VERSION = "1.3.1"
 
 # 设备事件 -> 人话。面板不是日志查看器，看到 EVT 还得查文档就失去意义了。
 _EVENT_TEXT = {
@@ -446,6 +447,7 @@ class PanelHub:
         with self._lock:
             return {
                 "version": PANEL_VERSION,
+                "focus_max": FOCUS_MAX,
                 "uptime_s": round(time.time() - self.started_at, 1),
                 "clients": len(self._subs),
                 "events": self._seq,

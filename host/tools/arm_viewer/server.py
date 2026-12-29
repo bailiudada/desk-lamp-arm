@@ -12,8 +12,9 @@ except ImportError:  # pragma: no cover
 
 from .bridge import PreviewBridge, SharedBridge, configured_geometry, limits_state, pose_bounds
 from lamp_host.shade import SETTLE_MARGIN_CM
+from lamp_host.link.focus import FOCUS_MAX
 from lamp_host.world import ArmGeometry
-from lamp_host.aim import plan_pose, validate_manual_pose
+from lamp_host.aim import ik_error, plan_pose, validate_manual_pose
 from .kinematics import WorldPose, inverse
 from .presets import PresetPlayer, list_presets, save_preset, validate_preset
 
@@ -88,6 +89,7 @@ def create_app(panel, *, allow_motion: bool = False):
         st = limits_state(cfg, geometry=geometry)
         return JSONResponse({
             "allow_motion": bool(allow_motion),
+            "focus_max": FOCUS_MAX,
             "h": geometry.h,
             "outlet_offset_cm": geometry.offset_cm,
             "outlet_right_cm": geometry.right_cm,
@@ -96,6 +98,7 @@ def create_app(panel, *, allow_motion: bool = False):
             "shade": asdict(geometry.shade) if geometry.shade else None,
             "settle_margin_cm": SETTLE_MARGIN_CM,
             "bounds": st["bounds"],
+            "preset_bounds": preset_bounds,
             "joints": st["joints"],
             "transport": "shared" if allow_motion else "demo",
         })
@@ -183,7 +186,7 @@ def create_app(panel, *, allow_motion: bool = False):
                     wire = geometry.wire_pose(target)
                     solution = inverse(WorldPose(*wire))
                     if not solution.ok:
-                        raise ValueError(f"当前位姿无精确逆解（{solution.status}），请修改目标参数")
+                        raise ValueError(ik_error(solution))
                     if not geometry.shade.destination_clear(solution.joints, geometry):
                         raise ValueError("目标位姿的灯罩离桌面或底座过近，未下发")
                     adjusted = False
@@ -192,7 +195,7 @@ def create_app(panel, *, allow_motion: bool = False):
                                                  bounds=bounds, illuminate=False)
                     target = aim.pose
                     adjusted = requested != target
-                result = await asyncio.to_thread(bridge.move_to, *target, int(body.get("ms", 1500)))
+                result = await asyncio.to_thread(bridge.move_to, *target, int(body.get("ms", 1500)), manual=True)
                 result.update(adjusted=adjusted, pose=target)
                 if not result["sent"] or "OK pose" not in result["reply"]:
                     return JSONResponse(result, status_code=409)
