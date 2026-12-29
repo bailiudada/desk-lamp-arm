@@ -52,10 +52,11 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from .draw import OverlayRenderer
-from ..aim import plan_pose
+from ..aim import pose_ranges, validate_manual_pose
+from tools.arm_viewer.kinematics import WorldPose, inverse
 from ..brain.brain import ACTION_LIST, ARM_ACTIONS, brain_status
 from ..link.device_link import DeviceLink
-from ..world import desk_height_cm
+from ..world import ArmGeometry
 from .hub import PANEL_VERSION, PanelHub
 from .state import StatusCache
 from .video import FrameEncoder, VisionStateOverlay
@@ -107,6 +108,11 @@ class PoseIn(BaseModel):
     z: float
     pitch: float
     ms: int = Field(default=1500, ge=100, le=15000)
+
+
+class RadialIn(BaseModel):
+    object_id: str = Field(min_length=1, max_length=100)
+    step_cm: int = Field(strict=True, ge=-1, le=1)
 
 
 class JointIn(BaseModel):
@@ -189,9 +195,12 @@ class PanelRuntime:
         self._thread: threading.Thread | None = None
         self._chat_lock = threading.Lock()
 
-        self.hub = PanelHub(event_limit=int(pc.get("event_limit", 800)),
-                            overlay_ttl_s=float(pc.get("overlay_ttl_s", 3.0)))
         self.link = getattr(rt, "link", None)
+        self.geometry = (self.link.geometry if isinstance(self.link, DeviceLink)
+                         else ArmGeometry.from_config(self.cfg))
+        self.desk_h = self.geometry.h
+        self.hub = PanelHub(event_limit=int(pc.get("event_limit", 800)),
+                            overlay_ttl_s=float(pc.get("overlay_ttl_s", 3.0)), geometry=self.geometry)
         if self.link is not None and hasattr(self.link, "subscribe"):
             self.link.subscribe(self.hub.on_device_event)
         # 语音轮次也通过 runtime 的 turn 回调投影到面板对话与日志，
@@ -287,6 +296,17 @@ class PanelRuntime:
         dev_cfg = self.cfg.get("device") or {}
         snap["host"] = str(dev_cfg.get("host", ""))
         snap["port"] = int(dev_cfg.get("port", 8266) or 8266)
+        snap["shoulder_height_cm"] = self.geometry.shoulder_height_cm
+        snap["outlet_offset_cm"] = self.geometry.offset_cm
+        snap["outlet_length_cm"] = self.geometry.light_length
+        snap["outlet_pitch_deg"] = self.geometry.outlet_pitch_deg
+        snap["outlet_right_cm"] = self.geometry.right_cm
+        snap["min_light_z_cm"] = self.geometry.shade.min_height_cm if self.geometry.shade else None
+        pose = snap.get("pose")
+        if self.geometry.shade and pose and "z" in pose and "pitch" in pose:
+            guard = self.geometry.shade
+            snap["shade_lowest_z_cm"] = round(guard.lowest_z(pose["z"], pose["pitch"]), 1)
+            snap["shade_clearance_cm"] = guard.clearance_cm
         if compact:
             # 保留 status.raw：前端「固件 status 原文」直接读它，
             # 之前这里把 raw 删掉，WebSocket 每 0.5s 一推就把原文面板清空。
@@ -318,7 +338,7 @@ class PanelRuntime:
             "presets": PRESET_LIST,
             "modes": MODES,
             "commands": sorted(COMMAND_WHITELIST),
-            "limits": (self.cfg.get("safety") or {}).get("pose_bounds") or {},
+            "limits": pose_ranges((self.cfg.get("safety") or {}).get("pose_bounds") or {}, self.geometry),
         }
 
     def _world_line(self) -> str:
@@ -420,6 +440,20 @@ class PanelRuntime:
         except (RuntimeError, TimeoutError) as exc:
             self.hub.log("CMD", f"{label} 未执行：{exc}", level="warn")
             raise HTTPException(409, str(exc)) from exc
+
+    def _send_manual_pose(self, pose, duration_ms):
+        link = self._require_link()
+        st = link.status()
+        length = float(st.l4 or 0.0)
+        if not link.last_ok or not 1 < length < 60:
+            raise ValueError("未能确认主控的 L4，无法校验精确位姿")
+        wire = self.geometry.wire_pose(pose)
+        solution = inverse(WorldPose(*wire), link_length=length)
+        if not solution.ok:
+            raise ValueError(f"当前位姿无精确逆解（{solution.status}），请修改目标参数")
+        if self.geometry.shade:
+            link.check_pose_path(wire)
+        return link.pose(*pose, duration_ms)
 
     def do_command(self, line: str) -> dict:
         line = (line or "").strip()
@@ -666,14 +700,14 @@ class PanelRuntime:
             requested = (body.x, body.y, body.z, body.pitch)
             bounds = (self.cfg.get("safety") or {}).get("pose_bounds") or {}
             try:
-                aim = await run_in_threadpool(plan_pose, *requested, bounds=bounds,
-                                              height=desk_height_cm(self.cfg), illuminate=False)
+                target = validate_manual_pose(requested, bounds, self.geometry)
             except ValueError as exc:
+                self.hub.log("CMD", f"手动位姿 {requested} 被拒绝：{exc}", level="warn")
                 raise HTTPException(400, str(exc)) from exc
+            label = "桌面系位姿 (%.1f, %.1f, %.1f) pitch=%.1f" % target
             result = await run_in_threadpool(
-                self._queued_motion, ("已调整为可达位姿" if requested != aim.pose else "位姿") + " (%.1f, %.1f, %.1f) pitch=%.0f"
-                % aim.pose, self._require_link().pose, *aim.pose, body.ms)
-            return {**result, "adjusted": requested != aim.pose, "pose": aim.pose}
+                self._queued_motion, label, self._send_manual_pose, target, body.ms)
+            return {**result, "adjusted": False, "pose": target}
 
         @app.post("/api/joint")
         async def joint(body: JointIn) -> dict:
@@ -722,6 +756,13 @@ class PanelRuntime:
             return await run_in_threadpool(
                 self._call, "回读舵机 sync",
                 self._require_link().sync)
+
+        @app.post("/api/tracking/radial")
+        async def adjust_radial(body: RadialIn) -> dict:
+            self._require_link()
+            ok, detail = await run_in_threadpool(
+                self.rt.tracking.adjust_radial, body.object_id, body.step_cm)
+            return {"ok": ok, "detail": detail}
 
         @app.post("/api/tracking/stop")
         async def stop_tracking() -> dict:

@@ -26,12 +26,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..brain.brain import ARM_ACTIONS
+from ..world import ArmGeometry
 
 PANEL_VERSION = "1.0.0"
 
 # 设备事件 -> 人话。面板不是日志查看器，看到 EVT 还得查文档就失去意义了。
 _EVENT_TEXT = {
     "arm.arrived": "机械臂到位",
+    "arm.synced": "机械臂已同步",
     "arm.done": "动作完成",
     "arm.breathe_stopped": "已停止呼吸循环，准备执行新动作",
     "hunch": "驼背提醒",
@@ -73,13 +75,18 @@ class PanelEvent:
         }
 
 
-def describe_device_event(name: str, args: list[str]) -> str:
+def describe_device_event(name: str, args: list[str], *, desk_h: float = 0,
+                          geometry: ArmGeometry | None = None) -> str:
     """把 ``EVT`` 行翻译成一句中文。参数怎么读写在协议文档里，这里只做展示。"""
     label = _EVENT_TEXT.get(name, name)
     a = [str(x) for x in (args or [])]
 
-    if name == "arm.arrived" and len(a) >= 4:
-        return f"{label} (x={a[0]}, y={a[1]}, z={a[2]}) pitch={a[3]}"
+    if name in ("arm.arrived", "arm.synced") and len(a) >= 4:
+        try:
+            x, y, z, pitch = (geometry or ArmGeometry(desk_h)).event_pose(a)
+        except ValueError:
+            return f"{label}（固件系 Z={a[2]}）"
+        return f"{label}（桌面系 x={x}, y={y}, z={z}）pitch={pitch}"
     if name == "arm.done":
         if not a:
             return label
@@ -218,6 +225,13 @@ def normalize_overlay(payload: dict) -> dict:
                 "angle": round(angle, 1),
                 "status": str(pose.get("status") or "")[:16],
             }
+            face, pixel = pose.get("face_desk"), pose.get("face_px")
+            if isinstance(face, dict) and isinstance(pixel, (list, tuple)) and len(pixel) == 2:
+                try:
+                    out["pose"].update(face_px=[float(value) for value in pixel],
+                                       face_desk={axis: float(face[axis]) for axis in "xyz"})
+                except (KeyError, TypeError, ValueError):
+                    pass
 
     return out
 
@@ -260,7 +274,9 @@ class PanelHub:
     ``publish()`` 可以从任意线程调用；订阅者只拿到自己的队列。
     """
 
-    def __init__(self, event_limit: int = 800, overlay_ttl_s: float = 3.0):
+    def __init__(self, event_limit: int = 800, overlay_ttl_s: float = 3.0, desk_h: float = 0,
+                 geometry: ArmGeometry | None = None):
+        self.geometry = geometry or ArmGeometry(desk_h)
         self.event_limit = max(100, int(event_limit))
         self.overlay_ttl_s = float(overlay_ttl_s)
         self.started_at = time.time()
@@ -335,7 +351,7 @@ class PanelHub:
         name = getattr(ev, "name", "unknown")
         args = list(getattr(ev, "args", []) or [])
         level = "warn" if name in ("fault", "hunch") else "info"
-        self.publish("event", level, "EVT", describe_device_event(name, args),
+        self.publish("event", level, "EVT", describe_device_event(name, args, geometry=self.geometry),
                      name=name, data={"args": args})
 
     def recent(self, after: int = 0, limit: int = 200) -> list[dict]:

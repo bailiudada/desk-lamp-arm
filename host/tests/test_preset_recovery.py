@@ -3,8 +3,11 @@ from unittest.mock import Mock, patch
 
 from lamp_host.aim import plan_pose
 from lamp_host.behavior import _step
+from lamp_host.config import settings
 from lamp_host.link.device_link import DeviceLink
-from tools.arm_viewer.kinematics import WorldPose, inverse
+from lamp_host.world import ArmGeometry
+from tools.arm_viewer.kinematics import JointAngles, WorldPose, inverse
+from tools.arm_viewer.presets import validate_preset
 
 
 class PresetRecovery(unittest.TestCase):
@@ -12,7 +15,7 @@ class PresetRecovery(unittest.TestCase):
         self.transport = Mock(connected=True)
         self.link = DeviceLink(self.transport, desk_height_cm=12, cmd_timeout=.3)
         self.link.wait_idle = Mock()
-        self.rt = Mock(link=self.link, pose_bounds={}, desk_h=12)
+        self.rt = Mock(link=self.link, pose_bounds={}, geometry=self.link.geometry)
         self.step = dict(move_ms=800, hold_ms=0)
         self.request = (15.8, 18.3, 31.3, -7.2)
 
@@ -31,6 +34,27 @@ class PresetRecovery(unittest.TestCase):
         log = str(self.rt.panel.hub.log.call_args_list)
         for s in ("落点 1/2", "自动调整", "OK pose", "耗时", "-7.2"):
             self.assertIn(s, log)
+
+    def test_short_head_playback_matches_viewer_projection(self):
+        cfg = settings.load(settings.DEFAULT_PATH.with_name("settings.hotspot.yaml"))
+        geometry = ArmGeometry.from_config(cfg)
+        bounds = cfg["safety"]["pose_bounds"]
+        self.link = DeviceLink(self.transport, bounds=bounds, geometry=geometry)
+        self.link.wait_idle = Mock()
+        self.link.illumination_start = Mock(return_value=(JointAngles(), JointAngles()))
+        self.rt = Mock(link=self.link, pose_bounds=bounds, geometry=geometry)
+        keys = ("x", "y", "z", "pitch")
+        preset = dict(name="test", steps=[dict(zip(keys, self.request)) | self.step])
+        projected = validate_preset(preset, geometry=geometry, bounds=bounds,
+                                    adjust=True, check_reach=True)["steps"][0]
+        pose = tuple(projected[k] for k in keys)
+        self.assertNotEqual(self.request, pose)
+        self.assertTrue(self.play(["pose ACCEPTED ik=OK", "OK pose"]))
+        self.transport.send_line.assert_called_once()
+        cmd = self.transport.send_line.call_args.args[0].split()
+        self.assertEqual(cmd[0], "pose")
+        self.assertEqual(tuple(map(float, cmd[1:5])), geometry.wire_pose(pose))
+        self.link.illumination_start.assert_called_once()
 
     def test_explicit_rejection_uses_different_legal_pose(self):
         self.play(["EVT fault 4 OUT_OF_REACH", "pose OUT_OF_REACH ik=OUT_OF_REACH",

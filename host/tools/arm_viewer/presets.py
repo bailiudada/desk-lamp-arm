@@ -31,8 +31,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .bridge import desk_height, pose_bounds
-from .kinematics import WorldPose, inverse_nearest_pitch
+from .bridge import configured_geometry, pose_bounds
+from .kinematics import WorldPose, inverse
 
 VERSION = 1
 MAX_STEPS = 64
@@ -59,7 +59,16 @@ def _num(value: Any, field: str, index: int) -> float:
     return v
 
 
-def validate_preset(data: Any, *, check_reach: bool = False, adjust: bool = False) -> dict[str, Any]:
+def _preset_bounds(geometry, bounds):
+    """面板传入实际配置的限位。仅独立工具在未指定机型时读取启动环境。"""
+    if geometry is None:
+        return bounds if bounds is not None else pose_bounds()
+    from lamp_host.aim import pose_ranges
+    return pose_ranges(bounds or {}, geometry)
+
+
+def validate_preset(data: Any, *, check_reach: bool = False, adjust: bool = False,
+                    geometry=None, bounds=None) -> dict[str, Any]:
     """校验并规范化预设；非法时抛 ``ValueError``（消息可直接给页面看）。"""
     if not isinstance(data, dict):
         raise ValueError("预设必须是 JSON 对象")
@@ -73,8 +82,9 @@ def validate_preset(data: Any, *, check_reach: bool = False, adjust: bool = Fals
     if len(raw_steps) > MAX_STEPS:
         raise ValueError(f"预设最多 {MAX_STEPS} 个落点")
 
-    bounds = pose_bounds()
-    height = desk_height() if adjust else None
+    bounds = _preset_bounds(geometry, bounds)
+    if adjust or check_reach:
+        geometry = geometry or configured_geometry()
     steps: list[dict[str, Any]] = []
     for i, raw in enumerate(raw_steps):
         if not isinstance(raw, dict):
@@ -93,7 +103,7 @@ def validate_preset(data: Any, *, check_reach: bool = False, adjust: bool = Fals
             from lamp_host.aim import plan_pose
             axes = ("x","y","z","pitch")
             target = plan_pose(*(step[k] for k in axes), bounds=bounds,
-                               height=height, illuminate=False)
+                               geometry=geometry, illuminate=False)
             step.update(zip(axes, target.pose))
         move_ms = _num(raw.get("move_ms", 800), "move_ms", i)
         hold_ms = _num(raw.get("hold_ms", 300), "hold_ms", i)
@@ -138,13 +148,28 @@ def validate_preset(data: Any, *, check_reach: bool = False, adjust: bool = Fals
                 raise ValueError(f"{k} 必须是布尔值")
             preset["metadata"][k] = v
     if check_reach:
-        h = desk_height()
+        guard = geometry.shade
+        joints = []
         for i, step in enumerate(steps):
-            # 与固件 pose 相同的策略：目标 pitch 不可解时逐度退让找最近可行俯仰
-            r = inverse_nearest_pitch(
-                WorldPose(step["x"], step["y"], step["z"] - h, step["pitch"]))
+            wire = geometry.wire_pose(tuple(step[k] for k in ("x","y","z","pitch")))
+            if geometry.eccentric:
+                for axis, value in zip(("x", "y", "z", "pitch"), geometry.desk_pose(wire)):
+                    lo, hi = bounds[axis]
+                    if not lo <= round(value, 1) <= hi:
+                        raise ValueError(f"第 {i + 1} 个落点的 {axis} 换算后超出安全范围")
+            r = inverse(WorldPose(*wire))
             if not r.ok:
                 raise ValueError(f"第 {i + 1} 个落点逆解失败（{r.status}）")
+            if guard and not guard.destination_clear(r.joints, geometry):
+                raise ValueError(f"第 {i + 1} 个落点的灯罩间隙不足")
+            joints.append(r.joints)
+        if guard:
+            # 整组提前检查，防止播放到一半才发现旧预设会碰到新底座。
+            if preset["loop"]:
+                joints.append(joints[0])
+            for i, (a, b) in enumerate(zip(joints, joints[1:])):
+                if not guard.safe_path(a, b, geometry):
+                    raise ValueError(f"第 {i+1} 个落点到下一落点的灯罩路径间隙不足")
     return preset
 
 
@@ -152,7 +177,7 @@ def _path_for(name: str) -> Path:
     return preset_dir() / f"{name}.json"
 
 
-def list_presets(*, include_requested=False) -> list[dict[str, Any]]:
+def list_presets(*, include_requested=False, geometry=None, bounds=None) -> list[dict[str, Any]]:
     """读出预设库（按名称排序）；坏文件跳过，不让一个坏文件拖垮整个面板。"""
     directory = preset_dir()
     if not directory.is_dir():
@@ -161,7 +186,7 @@ def list_presets(*, include_requested=False) -> list[dict[str, Any]]:
     for path in sorted(directory.glob("*.json")):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-            preset = validate_preset(raw, adjust=True)
+            preset = validate_preset(raw, adjust=True, geometry=geometry, bounds=bounds)
             if include_requested:
                 preset["_requested"] = [tuple(float(s[k]) for k in ("x", "y", "z", "pitch"))
                                         for s in raw["steps"]]
@@ -171,9 +196,9 @@ def list_presets(*, include_requested=False) -> list[dict[str, Any]]:
     return out
 
 
-def save_preset(data: Any) -> dict[str, Any]:
+def save_preset(data: Any, *, bounds=None) -> dict[str, Any]:
     """校验后写入 ``presets/<name>.json``（同名覆盖）。"""
-    preset = validate_preset(data)
+    preset = validate_preset(data, bounds=bounds)
     directory = preset_dir()
     directory.mkdir(parents=True, exist_ok=True)
     _path_for(preset["name"]).write_text(
@@ -181,24 +206,26 @@ def save_preset(data: Any) -> dict[str, Any]:
     return preset
 
 
-def load_preset(name: str) -> dict[str, Any]:
+def load_preset(name: str, *, bounds=None) -> dict[str, Any]:
     if not _NAME_RE.match(str(name or "")):
         raise ValueError("非法预设名称")
     path = _path_for(name)
     if not path.is_file():
         raise ValueError(f"预设 {name} 不存在")
-    return validate_preset(json.loads(path.read_text(encoding="utf-8")))
+    return validate_preset(json.loads(path.read_text(encoding="utf-8")), bounds=bounds)
 
 
 class PresetPlayer:
     """按落点顺序逐条下发 ``pose``，每条之间按 move_ms/hold_ms 停顿。
 
-    播放跑在后台线程里，不阻塞 WebSocket 轮询（蓝色实际模型照常 10Hz 刷新）。
+    播放跑在后台线程里，不阻塞 WebSocket 对主控指令角的轮询。
     停止时置位事件并给主控发 ``stop``，机械臂会立即停在当前位置。
     """
 
-    def __init__(self, bridge):
+    def __init__(self, bridge, *, geometry=None, bounds=None):
         self.bridge = bridge
+        self.bounds = _preset_bounds(geometry, bounds)
+        self.geometry = geometry or configured_geometry()
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -217,7 +244,8 @@ class PresetPlayer:
         return bool(t is not None and t.is_alive())
 
     def play(self, data: Any) -> dict[str, Any]:
-        preset = validate_preset(data, check_reach=True, adjust=True)
+        preset = validate_preset(data, check_reach=True, adjust=True, geometry=self.geometry,
+                                 bounds=self.bounds)
         if not getattr(self.bridge, "connected", False):
             raise ValueError("未连接机械臂设备")
         with self._lock:
@@ -291,7 +319,7 @@ class PresetPlayer:
                         for ln in reply) and not any("ABORTED" in ln for ln in reply)):
                 from lamp_host.aim import plan_pose
                 rejected.append(tuple(step[k] for k in axes))
-                aim = plan_pose(*goal, height=desk_height(), bounds=pose_bounds(),
+                aim = plan_pose(*goal, geometry=self.geometry, bounds=self.bounds,
                                 illuminate=False, excluded=rejected)
                 step = dict(step, **dict(zip(axes, aim.pose)))
                 continue
@@ -331,10 +359,10 @@ class PresetPlayer:
                         self.bridge.set_light(**step["light"])
                     elapsed = time.monotonic() - t0
                     total = (step["move_ms"] + step["hold_ms"]) / 1000.0
-                    # 留 30ms 余量，保证下一条 pose 到达时上一条已经走完，不触发 BUSY
+                    # 旧机型按时长计时并留 30ms 余量。带灯罩的机型需等待主控确认空闲。
                     remaining = max(0.0, total - elapsed) + 0.03
                     if hasattr(self.bridge, "wait_for_step"):
-                        self.bridge.wait_for_step(self._stop, remaining)
+                        self.bridge.wait_for_step(self._stop, remaining, hold_s=step["hold_ms"]/1000)
                     else:
                         self._stop.wait(remaining)
                     if self._stop.is_set():

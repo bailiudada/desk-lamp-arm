@@ -7,7 +7,7 @@
 <!-- 本次会话的随机令牌，由服务端替换 __PANEL_TOKEN__；JS 从这里读取 -->
 <meta id="panel-token" name="panel-token" content="__PANEL_TOKEN__">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%234cc2ff'/%3E%3Ccircle cx='16' cy='16' r='7' fill='%23081019'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%237ee787'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=unified-1">
+<link rel="stylesheet" href="/static/style.css?v=tracking-3">
 </head>
 <body>
 
@@ -84,9 +84,33 @@
           <button id="btn-sync">回读同步</button>
         </div>
         <div class="subcard" id="tracking-box" hidden>
-          <h3>持续跟踪</h3>
-          <p id="tracking-status" role="status"></p>
-          <button id="btn-unfollow">停止跟踪</button>
+          <div class="tracking-head">
+            <h3>持续跟踪</h3>
+            <button class="small" id="btn-unfollow">停止跟踪</button>
+          </div>
+          <div id="tracking-status" role="status"></div>
+          <div id="tracking-details" hidden>
+            <dl class="tracking-values">
+              <div><dt>观测 Z</dt><dd id="tracking-observed">—</dd></div>
+              <div><dt id="tracking-goal-label">本步目标 Z</dt><dd id="tracking-goal">—</dd></div>
+              <div><dt id="tracking-source-label">光源指令 Z</dt><dd id="tracking-source">—</dd></div>
+              <div><dt id="tracking-pitch-label">指令俯仰</dt><dd id="tracking-pitch">—</dd></div>
+            </dl>
+            <div id="tracking-gap"></div>
+            <div id="tracking-feedback"></div>
+          </div>
+          <div id="tracking-radial" hidden>
+            <div class="tracking-head">
+              <strong>桌面光斑</strong>
+              <span id="tracking-radial-state" role="status"></span>
+            </div>
+            <div class="btn-grid" role="group" aria-label="桌面光斑径向微调">
+              <button data-radial="1" disabled>向外 1 cm</button>
+              <button data-radial="-1" disabled>向内 1 cm</button>
+              <button data-radial="0" disabled>修正归零</button>
+            </div>
+            <div>手机或书本平放、跟踪稳定后可调。向外即远离底座。仅本次有效，确认抬起后自动清除。</div>
+          </div>
         </div>
 
         <div class="subcard">
@@ -115,10 +139,10 @@
         <div class="subcard">
           <h3>灯头位姿 <span class="mini">cm / 度</span></h3>
           <div class="grid2">
-            <div class="field"><label for="pose-x">X</label><input id="pose-x" type="number" step="0.5" value="15"></div>
-            <div class="field"><label for="pose-y">Y</label><input id="pose-y" type="number" step="0.5" value="0"></div>
-            <div class="field"><label for="pose-z">Z</label><input id="pose-z" type="number" step="0.5" value="15"></div>
-            <div class="field"><label for="pose-pitch">俯仰</label><input id="pose-pitch" type="number" step="1" value="-30"></div>
+            <div class="field"><label for="pose-x">X</label><input id="pose-x" type="number" step="0.1" value="15"></div>
+            <div class="field"><label for="pose-y">Y</label><input id="pose-y" type="number" step="0.1" value="0"></div>
+            <div class="field"><label for="pose-z">Z</label><input id="pose-z" type="number" step="0.1" value="15"></div>
+            <div class="field"><label for="pose-pitch">俯仰</label><input id="pose-pitch" type="number" step="0.1" value="-30"></div>
           </div>
           <div class="btn-row" style="margin:8px 0 4px">
             <button class="primary" id="btn-pose-send" style="flex:1">下发位姿</button>
@@ -147,7 +171,7 @@
               <option value="5">5 cm / 10°</option>
             </select>
           </div>
-          <div class="hint">下发前由 <code>DeviceLink.pose()</code> 按 <code>safety.pose_bounds</code> 校验，越界直接拒绝。X 0–37、Y ±37、Z 10–34.2、俯仰 −77.3–0（固定限位）。</div>
+          <div class="hint">填写光源中心的桌面坐标。<span id="pose-limits">正在读取手动范围。</span>下发前检查安全范围和逆解。</div>
         </div>
 
         <div class="subcard">
@@ -216,7 +240,7 @@
             <button class="small ghost" data-cmd="ver">ver</button>
           </div>
           <pre class="raw" id="cmd-output">等待命令…</pre>
-          <div class="hint">只允许 status/get/pose/joint/roll/action/light/mode/stop/sync/home/event/cfg 等。servo、scan 会直接驱动舵机或长时间占用总线，网页不开放。</div>
+          <div class="hint">原始命令直接使用主控协议。get、diag、pose 中的坐标是固件参考点 W。要按实际出光口定位，请用上方的灯头位姿。</div>
         </div>
       </div>
 
@@ -323,6 +347,6 @@
   </div>
 </dialog>
 
-<script src="/static/app.js?v=spot-1"></script>
+<script src="/static/app.js?v=outlet-calibration-1"></script>
 </body>
 </html>

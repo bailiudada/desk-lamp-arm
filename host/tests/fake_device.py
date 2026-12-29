@@ -15,6 +15,7 @@ class FakeArm:
         self.lock = threading.RLock()
         self.x, self.y, self.z, self.pitch = 15.0, 0.0, 15.0, -30.0
         self.joints = {"base": 0.0, "shoulder": 90.0, "elbow": -45.0, "wrist": 0.0}
+        self.encoder = {}  # 默认跟随软位姿，可独立模拟偏差或掉线
         self.mode = "idle"
         self.busy = False
         self.action = ""
@@ -176,8 +177,15 @@ class MemoryTransport:
         elif op == "roll":
             self._send([f"roll {num(0):.1f} deg -> servo 2", "OK roll"])
         elif op == "diag":
-            self._send(["---- 自检 ----", "state=IDLE  pose_known=yes  L4=17.70cm",
-                              "OK diag"])
+            state = "MOVING" if arm.busy else "IDLE"
+            lines = ["---- 自检 ----", f"state={state}  pose_known=yes  L4={arm.l4:.2f}cm"]
+            for key, value in arm.joints.items():
+                measured = arm.encoder.get(key, value)
+                if measured is None:
+                    lines.append("舵机无回包，停止比对")
+                    break
+                lines.append(f"  {key:8s} {value:8.1f} {measured:8.1f} {value-measured:8.1f}")
+            self._send(lines + ["OK diag"])
         elif op == "cfg":
             self._send(["cfg: L4=17.70cm  trim 0/0/0/0", "OK cfg"])
         else:

@@ -44,6 +44,7 @@ class FakeLink:
         self._lock = threading.RLock()
         self._t = SimpleNamespace(connected=True)
         self.last_ok = True
+        self.desk_height_cm = 12.0
         self.calls: list[tuple] = []
         self.subs = []
         self.status_value = ArmState(
@@ -288,7 +289,8 @@ class TestParsePose(unittest.TestCase):
         self.assertTrue(snap.online)
         self.assertEqual(snap.status["mode"], "manual")
         self.assertEqual(snap.joints["shoulder"], 90.0)
-        self.assertEqual(snap.pose["x"], 15.0)
+        self.assertEqual(snap.pose, {"x": 15.0, "y": 0.0, "z": 27.0, "pitch": -30.0})
+        self.assertEqual(snap.status["pose"], snap.pose)
         self.assertEqual(snap.ik, "OK")
 
     def test_status_cache_offline(self):
@@ -368,21 +370,32 @@ class PanelCase(unittest.TestCase):
         self.assertTrue(r.json()["ok"])
         self.assertIn(("light", 42, 30), self.panel.rt.link.calls)
 
-    def test_pose_projects_out_of_bounds(self):
-        r = self.client.post("/api/pose", json={"x": 99, "y": 0, "z": 10,
-                                                "pitch": -30})
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.json()["adjusted"])
-        self.assertLessEqual(r.json()["pose"][0], 37)
+    def test_pose_rejects_logged_pitch_jump_without_moving(self):
+        r = self.client.post("/api/pose", json={"x": 18.5, "y": 0, "z": 32.1,
+                                                "pitch": 45})
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("俯仰=45", r.json()["detail"])
+        self.assertFalse(any(call[0] == "pose" for call in self.panel.rt.link.calls))
 
-    def test_pose_inside_bounds_but_unreachable(self):
-        from tools.arm_viewer.kinematics import WorldPose, inverse
+    def test_pose_inside_bounds_but_unreachable_does_not_move(self):
         r = self.client.post("/api/pose", json={"x": 35, "y": 25, "z": 10,
                                                 "pitch": -40})
-        self.assertEqual(r.status_code, 200)
-        self.assertTrue(r.json()["adjusted"])
-        x, y, z, pitch = r.json()["pose"]
-        self.assertTrue(inverse(WorldPose(x, y, round(z-12, 1), pitch)).ok)
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("无精确逆解", r.json()["detail"])
+        self.assertFalse(any(call[0] == "pose" for call in self.panel.rt.link.calls))
+
+    def test_reachable_pose_uses_request_without_substitution(self):
+        target = {"x": 18.5, "y": 0, "z": 26.0, "pitch": -24.4}
+        r = self.client.post("/api/pose", json=target)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["pose"], list(target.values()))
+        self.assertFalse(r.json()["adjusted"])
+        self.assertIn(("pose", *target.values(), 1500), self.panel.rt.link.calls)
+
+    def test_arrival_log_uses_desk_z(self):
+        self.panel.rt.link.emit("arm.arrived", ["18.5", "0.0", "20.1", "0.0"])
+        entry = self.panel.hub.recent()[-1]
+        self.assertIn("桌面系 x=18.5, y=0.0, z=32.1", entry["text"])
 
     def test_action_whitelist(self):
         r = self.client.post("/api/action", json={"name": "fly"})

@@ -395,6 +395,29 @@ class TestCalib(unittest.TestCase):
         self.assertEqual(out["z"], 88.0)            # 1000mm*0.1 - 12
         self.assertLess(out["x"], 0.0)              # 中心在 cx=320 左侧
 
+    def test_top_aim_uses_same_points_for_xy_and_height(self):
+        matrix = [[.1, 0, 0, 0], [0, 0, .1, 0],
+                  [0, -.1, 0, 0], [0, 0, 0, 1]]
+        calib = Calib(matrix, desk_height_cm=0)
+        depth = np.zeros((100, 100), np.uint16)
+        depth[12:28, 53:63] = 1000
+        depth[36:80, 32:53] = 1000
+        depth[10:38, 65:72] = 1500
+        box = (25, 8, 74, 86)
+        intr = Intrinsics(100, 100, 50, 50)
+        body = calib.measure_box(depth, box, intr=intr)
+        top = calib.measure_box(depth, box, intr=intr, aim_top=True)
+        self.assertTrue(top["valid"])
+        self.assertLess(body["x"], 0)
+        self.assertGreater(top["x"], 0)
+        self.assertGreater(top["z"], 34)
+        self.assertEqual(top["y"], 100.0)
+
+        depth[:28, :65] = 0
+        missing = calib.measure_box(depth, box, intr=intr, aim_top=True)
+        self.assertFalse(missing["valid"])
+        self.assertEqual(missing["reason"], "top_sparse")
+
     def test_measure_box_sparse(self):
         z = np.full((480, 640), 1000, dtype=np.uint16)
         out = self._calib().measure_box(z, (10, 10, 18, 18), intr=_intr())
@@ -402,6 +425,17 @@ class TestCalib(unittest.TestCase):
         self.assertEqual(out["reason"], "sparse")
         self.assertIsNone(out["x"])
         self.assertIsNone(out["z"])
+
+    def test_measure_box_reports_depth_beyond_limit(self):
+        depth = np.full((20, 20), 1500, dtype=np.uint16)
+        intr = Intrinsics(550, 550, 10, 10)
+        calib = Calib(np.eye(4))
+        box = (0, 0, 20, 20)
+        near_limit = calib.measure_box(depth, box, intr=intr, max_mm=1200)
+        self.assertEqual(near_limit["reason"], "out_of_range")
+        self.assertFalse(near_limit["valid"])
+        extended = calib.measure_box(depth, box, intr=intr, max_mm=1800)
+        self.assertTrue(extended["valid"])
 
     def test_measure_box_no_depth(self):
         out = self._calib().measure_box(np.zeros((480, 640), np.uint16),
@@ -508,11 +542,14 @@ class TestEngineDepth(unittest.TestCase):
         self.assertGreaterEqual(d["n_points"], 30)
 
     def test_pose_gets_desk_point(self):
-        p = self._engine(Calib(_scale_T(), 12.0)).process(
-            self._Frame(), now=0.0, depth=self._depth())
+        engine = self._engine(Calib(_scale_T(), 12.0))
+        engine.color_intrinsics = {"fx": 600.0, "fy": 600.0, "cx": 320.0, "cy": 240.0}
+        p = engine.process(self._Frame(), now=0.0, depth=self._depth())
         self.assertEqual(p["pose"]["depth_mm"], 1000.0)
         self.assertEqual(p["pose"]["desk"]["frame"], "desk")
         self.assertAlmostEqual(p["pose"]["desk"]["z"], 88.0, places=1)
+        self.assertEqual(p["pose"]["face_px"], [100.0, 100.0])
+        self.assertEqual(p["pose"]["face_desk"], p["pose"]["desk"])
 
     def test_depth_without_calib_is_null(self):
         p = self._engine().process(self._Frame(), now=0.0, depth=self._depth())

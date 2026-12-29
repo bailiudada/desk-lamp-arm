@@ -5,7 +5,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from lamp_host.aim import spot_on_plane
+from lamp_host.aim import plan_pose, spot_on_plane
 from lamp_host.brain.agent import Decision, compile_calls
 from lamp_host.link.device_link import DeviceLink
 from tests.fake_device import MemoryTransport
@@ -53,6 +53,20 @@ class TestSpot(unittest.TestCase):
             self.tr.target.next_check = 0
             self.tr.tick()
 
+    def test_illumination_prefers_a_higher_pose_when_it_can_hit(self):
+        target = (29.9, -38.4, 7.3)
+        aim = plan_pose(*target, -40, height=12, bounds={})
+        self.assertGreaterEqual(aim.pose[2], 24.0)
+        self.assertLessEqual(aim.miss, 0.2)
+        self.assertLess(math.dist(spot_on_plane(aim.pose, target[2]), target), 0.2)
+
+    def test_illumination_can_aim_above_the_lamp(self):
+        target = (38.0, 12.0, 42.0)
+        aim = plan_pose(*target, -40, height=12, bounds={})
+        self.assertGreater(aim.pose[3], 0.0)
+        self.assertLessEqual(aim.pose[3], 45.0)
+        self.assertLess(math.dist(spot_on_plane(aim.pose, target[2]), target), 0.2)
+
     def test_four_directions_compose_from_actual_light_spot(self):
         self.assertEqual(self.spot(),(35,0,0))
         for text, action, expected in [
@@ -74,7 +88,8 @@ class TestSpot(unittest.TestCase):
         self.assertEqual(self.tr.snapshot()["offset_cm"],[0,4])
         self.tick(dict(self.item,status="missing"))
         other = dict(self.item,x=39,y=-2)
-        self.tick(other)
+        for _ in range(3):
+            self.tick(other)
         self.assertEqual(self.tr.target.xyz,(39,-2,2))
         self.assertLess(math.dist(self.spot(2),(39,2,2)),.2)
         self.assertTrue(self.say("光斑回到书中心",dict(tool="center_spot")).ok)

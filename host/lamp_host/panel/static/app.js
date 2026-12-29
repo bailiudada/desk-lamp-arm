@@ -31,6 +31,7 @@
     lastAssistantSeq: 0,
     poseDirty: false,
     jointDirty: false,
+    radialBusy: false,
     lightTimer: 0,
     failCount: 0,
     activeTab: 'control',
@@ -119,6 +120,7 @@
       +(h.calibrating?' · 坐姿标定中':h.calibrated?.length?' · 已标定':' · 默认基准'),
       ...Object.values(h.behaviors||{}).map(v=>v.label+'   '+(v.active==null?'无法判断':v.active?v.seconds+' / '+v.threshold+' 秒':'未触发'))].join('\n');
     app.failCount = 0;
+    renderTracking(s.tracking || {});
     renderBadges(s);
     renderReadouts(s);
     renderVideo(s);
@@ -127,15 +129,96 @@
     renderChatStatus(s);
   }
 
-  function renderBadges(s) {
-    const follow = s.tracking || {};
+  function renderTracking(follow) {
     $('tracking-box').hidden = !follow.active;
-    if (follow.active) {
-      const focus = follow.auto_focus ? '自动聚光 ' + (follow.focus ?? '待确认') : '手动聚光';
-      const [dx,dy] = follow.offset_cm || [0,0];
-      const shift = dx||dy ? '偏移 '+(dx<0?'后':'前')+Math.abs(dx)+' / '+(dy<0?'右':'左')+Math.abs(dy)+' cm' : '';
-      $('tracking-status').textContent = [follow.name, follow.state, focus,shift].filter(Boolean).join(' · ');
+    renderRadial(follow);
+    if (!follow.active) return;
+    const focus = follow.auto_focus ? '自动聚光 ' + (follow.focus ?? '待确认') : '手动聚光';
+    const [dx, dy] = follow.offset_cm || [0, 0];
+    const shift = [dx && (dx < 0 ? '后' : '前') + Math.abs(dx),
+                   dy && (dy < 0 ? '右' : '左') + Math.abs(dy)].filter(Boolean).join(' / ');
+    const status = $('tracking-status');
+    status.textContent = [follow.name, follow.state, focus, shift && '偏移 ' + shift + ' cm'].filter(Boolean).join(' · ');
+    const details = $('tracking-details');
+    details.hidden = !('observed_xyz' in follow || follow.goal_xyz || follow.pose);
+    const seen = Number.isFinite(follow.observed_xyz?.[2]);
+    const holding = follow.state !== '跟踪中' || (!details.hidden && !seen);
+    status.classList.toggle('warn-text', holding);
+    if (details.hidden) return;
+
+    // 空值表示没有有效观测，不能转成 0 cm。无解或等待时显示最近一次下发的指令。
+    const value = (v, unit = ' cm') => Number.isFinite(v) ? num(v) + unit : '—';
+    $('tracking-observed').textContent = value(follow.observed_xyz?.[2]);
+    $('tracking-goal-label').textContent = holding ? '上次目标 Z' : '本步目标 Z';
+    $('tracking-goal').textContent = value(follow.goal_xyz?.[2]);
+    $('tracking-source-label').textContent = holding ? '上次光源 Z' : '光源指令 Z';
+    $('tracking-source').textContent = value(follow.pose?.[2]);
+    $('tracking-pitch-label').textContent = holding ? '上次俯仰' : '指令俯仰';
+    $('tracking-pitch').textContent = value(follow.pose?.[3], '°');
+    const gap = $('tracking-gap');
+    gap.textContent = !seen ? '暂无有效观测，保留上次指令' :
+      (holding ? '上次目标' : '本步目标') + '距当前所需照射点 ' + value(follow.remaining_cm) +
+      '（含偏移及桌面修正）';
+    gap.classList.toggle('warn-text', holding || follow.remaining_cm >= 1.2);
+
+    const fb = follow.feedback;
+    const feedback = $('tracking-feedback');
+    if (!fb) {
+      feedback.textContent = '暂无编码器回读';
+      return;
     }
+    const deviation = (v, negative, positive) => {
+      if (!Number.isFinite(v)) return '—';
+      if (Math.abs(v) < .05) return '0.0 cm';
+      return (v < 0 ? negative : positive) + ' ' + value(Math.abs(v));
+    };
+    const radial = deviation(fb.spot_error_cm, '偏近（靠底座）', '偏远');
+    const height = deviation(fb.height_error_cm, '偏低', '偏高');
+    feedback.textContent = '编码器估算 · 光源 Z ' + value(fb.pose?.[2]) + ' · 俯仰 ' + value(fb.pose?.[3], '°') +
+      '\n相对已下发目标 · 径向 ' + radial + ' · 高度 ' + height + '\n以上为模型估算，未实测光斑。';
+  }
+
+  function hasRadial(follow) {
+    return follow?.active && follow.object_id && Number.isFinite(follow.radial_cm) &&
+      typeof follow.radial_ready === 'boolean';
+  }
+
+  function renderRadial(follow) {
+    const row = $('tracking-radial');
+    row.hidden = !hasRadial(follow);
+    $$('[data-radial]', row).forEach((b) => {
+      b.disabled = row.hidden || app.radialBusy || !follow.radial_ready;
+    });
+    if (row.hidden) return;
+    const cm = follow.radial_cm;
+    const amount = (cm > 0 ? '向外 ' : cm < 0 ? '向内 ' : '') + Math.abs(cm) + ' cm';
+    const state = app.radialBusy ? ' · 正在提交' : follow.radial_ready ? '' : ' · 暂不可调';
+    $('tracking-radial-state').textContent = '累计 ' + amount + state;
+  }
+
+  async function adjustRadial(step) {
+    const follow = app.state?.tracking;
+    if (!hasRadial(follow) || !follow.radial_ready || app.radialBusy || ![-1, 0, 1].includes(step)) return;
+    app.radialBusy = true;
+    renderRadial(follow);
+    try {
+      const result = await api('/api/tracking/radial', {
+        method: 'POST', body: {object_id: follow.object_id, step_cm: step}, timeout: 15000,
+      });
+      const ok = result?.ok === true;
+      const detail = result?.detail || (ok ? '桌面光斑修正已提交' : '桌面光斑修正失败');
+      const same = app.state?.tracking?.object_id === follow.object_id;
+      toast(same ? detail : '上次跟踪 · ' + detail, ok ? 'ok' : 'warn');
+    } catch (e) {
+      toast(e.message, 'err');
+    } finally {
+      // 请求期间可能已换目标或抬起物品；使用最新状态判断能否继续。
+      app.radialBusy = false;
+      renderRadial(app.state?.tracking);
+    }
+  }
+
+  function renderBadges(s) {
     const d = s.device || {};
     const v = s.video || {};
     const b = s.brain || {};
@@ -232,6 +315,15 @@
   }
 
   function renderControl(s) {
+    const limits = axesLimits();
+    const ranges = ['x', 'y', 'z', 'pitch'].map((key) => {
+      const [lo, hi] = limits[key];
+      const input = $('pose-' + key);
+      input.min = lo;
+      input.max = hi;
+      return key === 'pitch' ? `俯仰 ${lo}° 至 ${hi}°` : `${key.toUpperCase()} ${lo} 至 ${hi} cm`;
+    });
+    $('pose-limits').textContent = '手动范围为 ' + ranges.join('、') + '。';
     const st = (s.device || {}).status || {};
     const light = st.light || {};
     if (light.brightness !== undefined) {
@@ -252,7 +344,7 @@
       $('pose-x').value = num(p.x, 1);
       $('pose-y').value = num(p.y, 1);
       $('pose-z').value = num(p.z, 1);
-      $('pose-pitch').value = num(p.pitch, 0);
+      $('pose-pitch').value = num(p.pitch, 1);
     }
     const j = jointsOf(s);
     if (j && j.base !== undefined && !app.jointDirty
@@ -297,7 +389,13 @@
       ['模式', st.mode || w.mode],
       ['固件状态', st.arm || '—'],
       ['网络', st.net || '—'],
-      ['L4 杆长', st.l4 ? `${num(st.l4, 2)} cm` : '—'],
+      ['肩轴离桌', d.shoulder_height_cm != null ? `${num(d.shoulder_height_cm, 2)} cm` : '—'],
+      ['腕轴到光源的轴向投影', d.outlet_length_cm != null ? `${num(d.outlet_length_cm, 2)} cm` : '—'],
+      ['光轴安装俯仰', d.outlet_pitch_deg != null ? `${num(d.outlet_pitch_deg, 2)}°` : '—'],
+      ['出光口法向偏移', d.outlet_offset_cm != null ? `${num(d.outlet_offset_cm, 2)} cm` : '—'],
+      ['出光口右偏', d.outlet_right_cm != null ? `${num(d.outlet_right_cm)} cm` : '—'],
+      ['自动照射光源高度下限', d.min_light_z_cm != null ? `${num(d.min_light_z_cm)} cm` : '—'],
+      ['固件参考长度 L4', st.l4 ? `${num(st.l4, 2)} cm` : '—'],
       ['位姿可信', st.pose_known ? 'yes' : 'no / 需 sync'],
       ['状态延时', d.latency_ms != null ? `${num(d.latency_ms, 0)} ms` : '—'],
       ['快照年龄', d.age_s != null ? `${num(d.age_s, 1)} s` : '—'],
@@ -308,6 +406,8 @@
       ['灯头 X', p.x !== undefined ? `${num(p.x)} cm` : '—'],
       ['灯头 Y', p.y !== undefined ? `${num(p.y)} cm` : '—'],
       ['灯头 Z', p.z !== undefined ? `${num(p.z)} cm` : '—'],
+      ['灯罩最低点离桌（估算）', d.shade_lowest_z_cm != null ? `${num(d.shade_lowest_z_cm)} cm` : '—',
+        d.shade_lowest_z_cm != null && d.shade_lowest_z_cm <= d.shade_clearance_cm ? 'warn-text' : ''],
       ['俯仰', p.pitch !== undefined ? `${num(p.pitch)}°` : '—'],
       ['底座 base', j.base !== undefined ? `${num(j.base)}°` : '—'],
       ['肩 shoulder', j.shoulder !== undefined ? `${num(j.shoulder)}°` : '—'],
@@ -449,8 +549,8 @@
 
   function readPose() {
     return {
-      x: Number($('pose-x').value), y: Number($('pose-y').value),
-      z: Number($('pose-z').value), pitch: Number($('pose-pitch').value),
+      x: $('pose-x').valueAsNumber, y: $('pose-y').valueAsNumber,
+      z: $('pose-z').valueAsNumber, pitch: $('pose-pitch').valueAsNumber,
       ms: Number($('pose-ms').value) || 1500,
     };
   }
@@ -459,13 +559,22 @@
     $('pose-x').value = num(p.x, 1);
     $('pose-y').value = num(p.y, 1);
     $('pose-z').value = num(p.z, 1);
-    $('pose-pitch').value = num(p.pitch, 0);
+    $('pose-pitch').value = num(p.pitch, 1);
     app.poseDirty = false;
   }
   async function sendPose(body, label = '位姿') {
+    if (!body && !app.poseDirty) {
+      toast('请先修改位姿参数', 'warn');
+      return;
+    }
     const p = body || readPose();
-    if ([p.x, p.y, p.z, p.pitch].some((v) => !Number.isFinite(v))) {
-      toast('位姿必须是数字', 'warn'); return;
+    const limits = axesLimits();
+    for (const key of ['x', 'y', 'z', 'pitch']) {
+      const [lo, hi] = limits[key];
+      if (!Number.isFinite(p[key]) || p[key] < lo || p[key] > hi) {
+        toast(`请将 ${key.toUpperCase()} 设在手动范围 ${lo} 至 ${hi} 内`, 'warn');
+        return;
+      }
     }
     try {
       const r = await api('/api/pose', { method: 'POST', body: p, timeout: 8000 });
@@ -481,7 +590,7 @@
 
   function axesLimits() {
     const s = app.state || {};
-    return s.limits || { x: [5, 35], y: [-25, 25], z: [0, 30], pitch: [-80, 20] };
+    return { x: [0, 37], y: [-37, 37], z: [10, 34.2], pitch: [-77.3, 45], ...s.limits };
   }
 
   function jog(axis, dir) {
@@ -489,7 +598,18 @@
     const stepDeg = stepCm >= 5 ? 10 : 5;
     const p = readPose();
     if (!Number.isFinite(p[axis])) { toast('当前位姿不是数字', 'warn'); return; }
-    const lim = axesLimits()[axis];
+    const limits = axesLimits();
+    // 回零或固定关节动作可能在手动限位框外。不可把整个超限差值当作一步微调。
+    const current = poseOf(app.state);
+    for (const key of ['x', 'y', 'z', 'pitch']) {
+      const [lo, hi] = limits[key];
+      if ((current && (current[key] < lo || current[key] > hi)) ||
+          !Number.isFinite(p[key]) || p[key] < lo || p[key] > hi) {
+        toast(`${key.toUpperCase()} 超出手动范围 ${lo} 至 ${hi}，已取消微调。请单独设定可达位姿。`, 'warn');
+        return;
+      }
+    }
+    const lim = limits[axis];
     let next = p[axis] + dir * (axis === 'pitch' ? stepDeg : stepCm);
     if (lim) next = clamp(next, Number(lim[0]), Number(lim[1]));
     p[axis] = Math.round(next * 10) / 10;
@@ -909,6 +1029,7 @@
       postSimple('/api/mode', { name: b.dataset.mode }, `模式切到「${b.textContent}」`, b);
     }));
 
+    $$('[data-radial]').forEach((b) => b.addEventListener('click', () => adjustRadial(Number(b.dataset.radial))));
     // 急停 / 回零 / 同步
     $('btn-unfollow').addEventListener('click', () =>
       postSimple('/api/tracking/stop', {}, '已停止跟踪', $('btn-unfollow')));

@@ -19,8 +19,8 @@
   屏幕平面；彩色标记角点的视线与该平面求交得到相机系 3D 点。
 * 彩色内参优先读已有 `calib/latest_T.json` 的 `color_intrinsics`（相机不动时一直有效），
   没有则退回规格 FOV/画面中心。
-* 轴向约定同 A4：+x/+y 都指向相机侧，P2 是离相机最近的角；正方形标记
-  P0→P1 = +x、P0→P3 = +y，按右手系自动整理顺序。
+* 使用 ArUco 解码后的原图角点顺序。原图上方为 +X，左方为 +Y，+Z 离开屏幕向上。
+  标记中心偏移和偏航把上述标记坐标变换到灯座桌面系。
 * 产出写入 `host/calib/latest_T.json`（同 A4 格式，另含 marker 字段）。
 """
 from __future__ import annotations
@@ -36,6 +36,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+AXIS_CONVENTION = "ArUco 原图上方 +X、左方 +Y、屏幕向上 +Z；按标记中心偏移与偏航对齐灯座桌面系"
 
 
 def _write_png(cv2, path, image) -> bool:
@@ -72,42 +75,94 @@ def _detect_marker(cv2, gray, detector, marker_id):
     return None
 
 
-def _ring_plane(depth_frame, quad_depth_px, cv2, np, fit_plane, in_quad,
-                *, step=2, min_points=40, max_mm=6000.0):
+def _marker_plane_guesses(cv2, np, corners, local_cm, fx, fy, cx, cy):
+    """用标记实测尺寸估计候选平面，仅供筛选深度点云。"""
+    model_mm = np.array([(10 * x, 10 * y, 0.0) for x, y in local_cm])
+    camera = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]])
+    for method in (cv2.SOLVEPNP_IPPE, cv2.SOLVEPNP_ITERATIVE):
+        _, rotations, translations, errors = cv2.solvePnPGeneric(
+            model_mm, corners, camera, None, flags=method,
+        )
+        candidates = []
+        for rvec, tvec, error in zip(rotations, translations, errors):
+            if not np.isfinite(error).all() or float(error.item()) > 3.0:
+                continue
+            rotation, _ = cv2.Rodrigues(rvec)
+            camera_points = model_mm @ rotation.T + tvec.ravel()
+            normal = rotation[:, 2]
+            offset = -float(normal @ tvec.ravel())
+            if offset > 0 and np.all(camera_points[:, 2] > 0):
+                candidates.append((normal, offset))
+        if candidates:
+            return candidates
+    return []
+
+
+def _depth_planes(depth_frame, quad_depth_px, np, fit_plane, in_quad,
+                  *, flat_marker=False, guesses=(), diagnostics=None, step=2, min_points=40, max_mm=6000.0):
     depth = depth_frame.depth_mm
     intr = depth_frame.intr
     h, w = depth.shape[:2]
     cx = sum(p[0] for p in quad_depth_px) / 4.0
     cy = sum(p[1] for p in quad_depth_px) / 4.0
-    for outer, inner in ((1.9, 1.10), (2.4, 1.05), (1.0, 0.0)):
+    regions = ((0.8, 0.0), (1.3, 1.05)) if flat_marker else (
+        (1.9, 1.10), (2.4, 1.05), (1.0, 0.0))
+    us = np.arange(0, w, step, dtype=np.float64)
+    vs = np.arange(0, h, step, dtype=np.float64)
+    uu, vv = np.meshgrid(us, vs)
+    for outer, inner in regions:
         q_out = [(cx + (u - cx) * outer, cy + (v - cy) * outer) for u, v in quad_depth_px]
         q_in = ([(cx + (u - cx) * inner, cy + (v - cy) * inner) for u, v in quad_depth_px]
                 if inner > 0 else None)
-        us = np.arange(0, w, step, dtype=np.float64)
-        vs = np.arange(0, h, step, dtype=np.float64)
-        uu, vv = np.meshgrid(us, vs)
         sel = in_quad(uu, vv, q_out)
         if q_in is not None:
             sel &= ~in_quad(uu, vv, q_in)
-        if int(sel.sum()) < 10:
+        region = "黑框内" if flat_marker and not inner else f"周围×{outer:g}"
+        sampled = int(sel.sum())
+        if sampled < min_points:
+            if diagnostics is not None:
+                diagnostics.append(f"{region}仅覆盖 {sampled} 个采样像素")
             continue
         ui = uu[sel].astype(int)
         vi = vv[sel].astype(int)
         z = depth[vi, ui].astype(np.float64)
         ok = (z > 0) & (z < float(max_mm))
-        if int(ok.sum()) < int(min_points):
+        valid = int(ok.sum())
+        if valid < min_points:
+            if diagnostics is not None:
+                diagnostics.append(f"{region}有效深度 {valid}/{sampled} 点（至少 {min_points}）")
             continue
         u_ok, v_ok, z_ok = uu[sel][ok], vv[sel][ok], z[ok]
         xc = (u_ok - intr.cx) * z_ok / intr.fx
         yc = (v_ok - intr.cy) * z_ok / intr.fy
         pts3 = np.stack([xc, yc, z_ok], axis=1)
-        try:
-            n, d, keep, rms = fit_plane(pts3, tol_mm=20.0, max_iter=3)
-        except ValueError:
-            continue
-        if int(keep.sum()) >= max(20, min_points // 2):
-            return n, d, rms, int(keep.sum()), outer
-    raise ValueError("标记周围找不到足够的桌面深度点：把手机平放在桌上、相机≥0.6m、避开反光")
+        for index, guess in enumerate(guesses or (None,), 1):
+            points = pts3
+            detail = f"{region}候选{index} 有效深度 {valid}/{sampled} 点"
+            if guess is not None:
+                normal, offset = guess
+                # 彩色和深度尚未做 D2C，留出 50 mm 法向间距供深度复核。
+                distances = np.abs(pts3 @ normal + offset)
+                points = pts3[distances <= 50.0]
+                detail += f"，距彩色平面≤50mm {len(points)} 点，距离中位 {np.median(distances):.0f}mm"
+                if len(points) < min_points:
+                    if diagnostics is not None:
+                        diagnostics.append(detail)
+                    continue
+            try:
+                n, d, keep, rms = fit_plane(points, tol_mm=15.0, max_iter=3)
+            except ValueError:
+                if diagnostics is not None:
+                    diagnostics.append(detail + "，深度点无法拟合平面")
+                continue
+            if d < 0:
+                n, d = -n, -d
+            angle = math.degrees(math.acos(float(np.clip(n @ normal, -1, 1)))) if guess is not None else 0
+            count = int(keep.sum())
+            if diagnostics is not None:
+                diagnostics.append(detail + f"，法向差 {angle:.1f}°，RMS {rms:.1f}mm，内点 {count}/{len(points)}")
+            if angle <= 15.0 and rms <= 15.0 and count >= max(min_points, math.ceil(0.6 * len(points))):
+                yield n, d, rms, count, outer
 
 
 def main() -> int:
@@ -120,7 +175,9 @@ def main() -> int:
     ap.add_argument("--dll-dir", default=None)
     ap.add_argument("--marker-id", type=int, default=0)
     ap.add_argument("--marker-cm", type=float, required=True,
-                    help="屏幕上黑色方块（含黑边）的外边长，cm——用尺子量")
+                    help="标记黑框沿原图 +X 方向的实测外边长，cm")
+    ap.add_argument("--marker-y-cm", type=float, default=None,
+                    help="标记黑框沿原图 +Y 方向的实测外边长，cm。默认与 X 相同")
     ap.add_argument("--phone-height-cm", type=float, default=0.8,
                     help="手机屏幕离桌面的高度（手机厚度），cm，默认 0.8")
     ap.add_argument("--color-intrinsics", default=None,
@@ -136,6 +193,12 @@ def main() -> int:
     ap.add_argument("--no-window", action="store_true")
     ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
+    marker_x = args.marker_cm
+    marker_y = args.marker_y_cm if args.marker_y_cm is not None else marker_x
+    if not (math.isfinite(marker_x) and math.isfinite(marker_y) and marker_x > 0 and marker_y > 0):
+        ap.error("标记 X/Y 边长必须是正的有限值")
+    if not math.isfinite(args.phone_height_cm) or args.phone_height_cm < 0:
+        ap.error("标记离桌高度必须是非负的有限值")
 
     import numpy as np
     import cv2
@@ -169,9 +232,20 @@ def main() -> int:
     # 总入口输出到本轮独立目录，仅沿用相机内参，不读取旧桌面变换 T。
     source = ROOT / (dcfg.get("calib") or "calib/latest_T.json") if args.auto_continue else out_path
     color_intr = _load_color_intrinsics(source, dcfg, args.width, args.height, ci_override)
+    configured_intr = cb.get("color_intrinsics")
+    intr_source = "启动参数" if ci_override else "已有标定"
+    if color_intr is None and configured_intr is not None:
+        try:
+            fx, fy, cx, cy = map(float, configured_intr)
+            if not (all(map(math.isfinite, (fx, fy, cx, cy))) and fx > 0 and fy > 0):
+                raise ValueError
+        except (TypeError, ValueError):
+            ap.error("calibration.color_intrinsics 需要有效的 fx, fy, cx, cy")
+        color_intr = dict(fx=fx, fy=fy, cx=cx, cy=cy)
+        intr_source = "当前配置"
     if color_intr:
         print(f"[marker] 彩色内参：fx={color_intr['fx']:.2f} fy={color_intr['fy']:.2f} "
-              f"cx={color_intr['cx']:.2f} cy={color_intr['cy']:.2f}（来自已有标定）")
+              f"cx={color_intr['cx']:.2f} cy={color_intr['cy']:.2f}（来自{intr_source}）")
     else:
         print("[marker] 还没有彩色内参，用规格 FOV/画面中心近似（精度一般；建议先标定过一次）")
 
@@ -215,7 +289,6 @@ def main() -> int:
 
     def build_T(image, corners_px, depth_frame):
         h, w = image.shape[:2]
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
         corners_px = np.asarray(corners_px, dtype=np.float64).reshape(4, 2)
         # 标记角点 → 深度像素 → 周围桌面平面
         fd = getattr(depth_frame, "depth_mm", None)
@@ -224,11 +297,6 @@ def main() -> int:
             raise ValueError("没有深度帧")
         qd = [color_to_depth_point(u, v, w, h, intr, hfov_deg=hfov, vfov_deg=vfov,
                                    color_intrinsics=color_intr) for u, v in corners_px]
-        n, d, rms, npts, outer = _ring_plane(depth_frame, qd, cv2, np, fit_plane, _in_convex_quad)
-        # n 指向相机侧；桌面上方向相机方向平移手机厚度 → 屏幕平面
-        if d < 0:
-            n, d = -n, -d
-        d_screen = d - float(args.phone_height_cm) * 10.0
         # 彩色角点 → 归一化视线（用彩色内参直接当深度相机系视线；和 A4 标定一致）
         if color_intr:
             fx, fy, cx, cy = color_intr["fx"], color_intr["fy"], color_intr["cx"], color_intr["cy"]
@@ -237,28 +305,9 @@ def main() -> int:
             fy = h / (2.0 * math.tan(math.radians(vfov) / 2.0))
             cx, cy = w / 2.0, h / 2.0
         dirs = np.array([[(u - cx) / fx, (v - cy) / fy, 1.0] for u, v in corners_px])
-        denom = dirs @ n
-        if np.any(np.abs(denom) < 1e-9):
-            raise ValueError("角点视线与屏幕平面平行")
-        lam = -d_screen / denom
-        if np.any(lam <= 0):
-            raise ValueError("角点求交得到负深度：检查手机是否平放 / 平面拟合")
-        pts3 = dirs * lam[:, None]
-        # 整理顺序：P0 最远，P2 最近；P0→P1、P0→P3 满足右手系 z 向上（n 指向相机=向上）
-        dist = np.linalg.norm(pts3, axis=1)
-        k0 = int(np.argmax(dist))
-        k2 = (k0 + 2) % 4
-        rest = [i for i in range(4) if i not in (k0, k2)]
-        k1, k3 = rest[0], rest[1]
-        cross = np.cross(pts3[k1] - pts3[k0], pts3[k3] - pts3[k0])
-        if float(cross @ n) < 0:
-            k1, k3 = k3, k1
-        order = [k0, k1, k2, k3]
-        cam = pts3[order]
-        px = corners_px[order]
-        s = float(args.marker_cm)
-        hl = s / 2.0
-        local = [(-hl, -hl), (hl, -hl), (hl, hl), (-hl, hl)]
+        # ArUco 按图案解码恢复原图的左上、右上、右下、左下。
+        hx, hy = marker_x / 2.0, marker_y / 2.0
+        local = [(hx, hy), (hx, -hy), (-hx, -hy), (-hx, hy)]
         th = math.radians(yaw)
         cth, sth = math.cos(th), math.sin(th)
         desk_pts = []
@@ -266,15 +315,50 @@ def main() -> int:
             desk_pts.append((round(origin[0] + lx * cth - ly * sth, 3),
                              round(origin[1] + lx * sth + ly * cth, 3),
                              round(desk_h + float(args.phone_height_cm), 3)))
-        calib = fit_T_fixed_scale(cam, desk_pts, desk_h)
-        info = {
-            "plane_rms_mm": round(float(rms), 3), "plane_points": int(npts),
-            "ring_scale": outer,
-            "corners_px": [[round(float(u), 2), round(float(v), 2)] for u, v in px],
-            "corners_cam_mm": [[round(float(x), 2) for x in row] for row in cam],
-            "corners_desk_cm": [[round(float(x), 3) for x in row] for row in desk_pts],
-        }
-        return calib, info, px
+        flat_marker = args.phone_height_cm == 0
+        guesses = ()
+        if flat_marker and color_intr:
+            guesses = _marker_plane_guesses(cv2, np, corners_px, local, fx, fy, cx, cy)
+            if not guesses:
+                raise ValueError("彩色四角无法求得可信的标记平面，请让完整黑框入镜并避免过于侧视")
+        error = "标记区域找不到稳定的桌面深度平面"
+        if guesses:
+            error = "纸面附近的深度点不足或平面与彩色四角不一致"
+        diagnostics = []
+        for n, d, rms, npts, outer in _depth_planes(
+            depth_frame, qd, np, fit_plane, _in_convex_quad,
+            flat_marker=flat_marker, guesses=guesses, diagnostics=diagnostics,
+        ):
+            denom = dirs @ n
+            d_marker = d - args.phone_height_cm * 10.0
+            if d_marker <= 0 or np.any(denom >= -1e-9):
+                error = "标记四角的视线未在相机前方与拟合平面相交"
+                continue
+            cam = dirs * (-d_marker / denom)[:, None]
+            normal = np.cross(cam[3] - cam[0], cam[1] - cam[0])
+            if float(normal @ n) <= 0:
+                error = "标记法向与桌面向上方向不一致，请检查标记是否镜像或倒扣"
+                continue
+            try:
+                calib = fit_T_fixed_scale(cam, desk_pts, desk_h)
+            except ValueError as exc:
+                x_lengths = np.linalg.norm(cam[[3, 2]] - cam[[0, 1]], axis=1) / 10.0
+                y_lengths = np.linalg.norm(cam[[1, 2]] - cam[[0, 3]], axis=1) / 10.0
+                error = (f"{exc}。反投影边长 X={x_lengths[0]:.1f}/{x_lengths[1]:.1f}cm，"
+                         f"Y={y_lengths[0]:.1f}/{y_lengths[1]:.1f}cm，"
+                         f"平面 RMS={rms:.1f}mm、内点={npts}")
+                continue
+            info = {
+                "plane_rms_mm": round(float(rms), 3), "plane_points": int(npts),
+                "ring_scale": outer,
+                "corners_px": np.round(corners_px, 2).tolist(),
+                "corners_cam_mm": np.round(cam, 2).tolist(),
+                "corners_desk_cm": desk_pts,
+            }
+            return calib, info, corners_px
+        if diagnostics:
+            error += "。深度诊断：" + "；".join(diagnostics)
+        raise ValueError(error)
 
     def overlay(image, px, label, ok=True, extra=""):
         vis = image.copy()
@@ -285,12 +369,49 @@ def main() -> int:
                 cv2.circle(vis, (int(round(u)), int(round(vv))), 4, (0, 0, 255), -1)
                 cv2.putText(vis, f"P{i}", (int(u) + 5, int(vv) - 5),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
+            center = tuple(np.rint(px.mean(axis=0)).astype(int))
+            for axis, edge, color in (("+X", (0, 1), (0, 215, 255)),
+                                      ("+Y", (0, 3), (255, 255, 0))):
+                tip = tuple(np.rint(px[list(edge)].mean(axis=0)).astype(int))
+                cv2.arrowedLine(vis, center, tip, color, 2, cv2.LINE_AA, tipLength=0.25)
+                cv2.putText(vis, axis, (tip[0] + 4, tip[1] - 4),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
         cv2.putText(vis, label, (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                     (0, 255, 0) if ok else (0, 165, 255), 2, cv2.LINE_AA)
         if extra:
             cv2.putText(vis, extra, (8, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                         (0, 255, 0), 1, cv2.LINE_AA)
         return vis
+
+    def save_failed_pair(image, corners, depth_frame):
+        if depth_frame is None:
+            return
+        try:
+            h, w = image.shape[:2]
+            depth = depth_frame.depth_mm
+            intr = depth_frame.intr
+            quad = np.asarray([
+                color_to_depth_point(u, v, w, h, intr, hfov_deg=hfov, vfov_deg=vfov,
+                                     color_intrinsics=color_intr) for u, v in corners
+            ])
+            preview = cv2.applyColorMap(np.clip(depth / 3000 * 255, 0, 255).astype(np.uint8),
+                                        cv2.COLORMAP_TURBO)
+            preview[depth == 0] = 0
+            center = quad.mean(axis=0)
+            for scale in (0.8, 1.05, 1.3):
+                region = center + (quad - center) * scale
+                cv2.polylines(preview, [np.rint(region).astype(np.int32)], True, (255, 255, 255), 1)
+            color = overlay(image, corners, "Color: detected marker", False)
+            cv2.putText(preview, "Depth: sampled regions", (8, 22), cv2.FONT_HERSHEY_SIMPLEX,
+                        0.6, (255, 255, 255), 2, cv2.LINE_AA)
+            stem = frame_path.with_name("calib_marker_failure")
+            _write_png(cv2, stem.with_suffix(".png"), np.hstack([color, cv2.resize(preview, (w, h))]))
+            np.savez_compressed(stem.with_suffix(".npz"), color=image, depth_mm=depth,
+                                corners_px=corners, depth_quad_px=quad,
+                                depth_intrinsics=[intr.fx, intr.fy, intr.cx, intr.cy])
+            print(f"[marker] 已保存本次失败的彩色与深度对照：{stem.with_suffix('.png')}")
+        except (OSError, ValueError, cv2.error) as exc:
+            print(f"[marker] 无法保存失败诊断：{exc}")
 
     try:
         src.open()
@@ -306,7 +427,11 @@ def main() -> int:
                 print(f"[marker] 没找到 ArUco 标记（id={args.marker_id}），把手机屏幕调亮、整张标记入镜")
                 return 2
             corners_px, mid = found
-            calib, info, px = build_T(fr.image, corners_px, df)
+            try:
+                calib, info, px = build_T(fr.image, corners_px, df)
+            except ValueError:
+                save_failed_pair(fr.image, corners_px, df)
+                raise
             _ = _write_png(cv2, frame_path, overlay(fr.image, px, f"marker id={mid} OK", True))
             payload = {
                 "frame": "desk", "unit_in": "mm", "unit_out": "cm",
@@ -321,10 +446,10 @@ def main() -> int:
                 "origin": {"paper_offset_cm": [float(origin[0]), float(origin[1])], "paper_yaw_deg": yaw},
                 "color_intrinsics": color_intr,
                 "marker": {"dictionary": "DICT_4X4_50", "id": int(mid),
-                           "side_cm": float(args.marker_cm),
+                           "side_cm": marker_x, "size_xy_cm": [marker_x, marker_y],
                            "phone_height_cm": float(args.phone_height_cm),
                            "plane_rms_mm": info["plane_rms_mm"], "plane_points": info["plane_points"]},
-                "axis_convention": "+x/+y 指向相机侧，P2 最近角；标记中心为原点（可用 calibration.paper_offset_cm 平移）",
+                "axis_convention": AXIS_CONVENTION,
             }
             write_state(out_path, payload, indent=2)
             print(f"[marker] 标定成功：残差均值 {calib.residual_mm['mean']}mm、最大 {calib.residual_mm['max']}mm")
@@ -333,7 +458,7 @@ def main() -> int:
             print(f"[marker] 已写入 {out_path}；复查图 {frame_path}")
             print(f"[marker] 下一步：cd host && python -X utf8 -m lamp_host.vision.demo --depth --state runs/desk_state.json")
             return 0
-        print("[marker] 预览窗口已打开：把手机平放、屏幕朝上显示标记；出现绿框后按 空格/C 标定，Q/ESC 退出")
+        print("[marker] 预览窗口已打开：将标记平放在桌面上；出现绿框后按 空格/C 标定，Q/ESC 退出")
         win, rwin = "calib_marker", "calib_marker_result"
         last = None
         deadline = time.monotonic() + 30
@@ -356,7 +481,7 @@ def main() -> int:
                 corners_px, mid = found
                 last = (fr.image.copy(), corners_px, mid)
                 vis = overlay(fr.image, corners_px, "marker found: SPACE/C=calibrate  Q=quit",
-                              True, f"marker_cm={args.marker_cm:.1f}  phone_h={args.phone_height_cm:.1f}cm")
+                              True, f"X={marker_x:g}cm  Y={marker_y:g}cm  height={args.phone_height_cm:g}cm")
             cv2.imshow(win, vis)
             key = cv2.waitKey(1) & 0xFF
             try:
@@ -369,14 +494,16 @@ def main() -> int:
                 if last is None:
                     print("[marker] 当前帧没看到标记，摆好后重新按空格")
                     continue
+                image0, corners_px, mid = last
+                df = None
                 try:
-                    image0, corners_px, mid = last
                     _, df = ds.read()
                     if df is None:
                         raise ValueError("深度帧没取到")
                     calib, info, px = build_T(image0, corners_px, df)
                 except Exception as exc:
                     print(f"[marker] 标定失败：{exc}")
+                    save_failed_pair(image0, corners_px, df)
                     continue
                 _ = _write_png(cv2, frame_path, overlay(image0, px, f"marker id={mid} OK", True))
                 payload = {
@@ -392,10 +519,10 @@ def main() -> int:
                     "origin": {"paper_offset_cm": [float(origin[0]), float(origin[1])], "paper_yaw_deg": yaw},
                     "color_intrinsics": color_intr,
                     "marker": {"dictionary": "DICT_4X4_50", "id": int(mid),
-                               "side_cm": float(args.marker_cm),
+                               "side_cm": marker_x, "size_xy_cm": [marker_x, marker_y],
                                "phone_height_cm": float(args.phone_height_cm),
                                "plane_rms_mm": info["plane_rms_mm"], "plane_points": info["plane_points"]},
-                    "axis_convention": "+x/+y 指向相机侧，P2 最近角；标记中心为原点（可用 calibration.paper_offset_cm 平移）",
+                    "axis_convention": AXIS_CONVENTION,
                 }
                 write_state(out_path, payload, indent=2)
                 print(f"[marker] 标定成功：残差均值 {calib.residual_mm['mean']}mm、最大 {calib.residual_mm['max']}mm")

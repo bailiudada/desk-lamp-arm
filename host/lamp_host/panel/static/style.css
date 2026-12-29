@@ -163,6 +163,25 @@ a { color: var(--accent); text-decoration: none; }
 .subcard h3 { margin: 0 0 9px; font-size: 12px; color: var(--muted); letter-spacing: .8px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .subcard h3 .mini { font-weight: 400; font-size: 11px; color: var(--dim); letter-spacing: 0; }
 
+.tracking-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.tracking-head h3 { margin: 0; }
+#tracking-status { font-size: 12px; overflow-wrap: anywhere; }
+#tracking-details { margin-top: 8px; color: var(--muted); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+.tracking-values {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px; padding: 8px; margin: 0 0 5px; background: var(--bg-2); border-radius: 7px;
+}
+.tracking-values dd { margin: 2px 0 0; color: var(--text); font: 600 13px var(--mono); }
+#tracking-observed { color: var(--accent); }
+#tracking-feedback { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--line); white-space: pre-line; }
+#tracking-radial { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+#tracking-radial .tracking-head { color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
+#tracking-radial .btn-grid { margin: 6px 0 4px; }
+#tracking-radial button { padding-inline: 4px; color: var(--text); }
+@media (max-width: 430px) {
+  .tracking-values { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 /* ---------------- 按钮 ---------------- */
 button {
   border: 1px solid var(--line-2); background: var(--panel-3); color: var(--text);

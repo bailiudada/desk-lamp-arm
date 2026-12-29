@@ -5,9 +5,9 @@
 用例直接抄自 ``esp32/test/test_core/test_main.cpp``，一旦哪边改了而另一边没改，测试就红。
 
 坐标系沿用固件约定：
-    W 系原点在底座轴线，x 前 / y 左 / z 上，单位 cm；
-    pitch = 肩 + 肘 + 腕，向下为负，``pose`` 命令只接受 [-90, 0]。
-对外显示的 D 系（桌面）满足 z_D = z_W + h，换算只在 ``lamp_host.world`` 里做。
+    W 系原点在肩轴下方 L1，x 前 / y 左 / z 上，单位 cm。
+    pitch = 肩 + 肘 + 腕，向下为负。
+此处保留固件 CD 轴线上的参考点。真实出光口由 lamp_host.world.ArmGeometry 换算。
 """
 from __future__ import annotations
 
@@ -109,7 +109,7 @@ def within_limits(j: JointAngles) -> tuple[bool, str]:
     return True, STATUS_OK
 
 
-def inverse(p: WorldPose) -> IkResult:
+def inverse(p: WorldPose, *, link_length: float | None = None) -> IkResult:
     """世界位姿 -> 关节角；pitch 是硬约束。与 C++ inverse() 同分支。"""
     if not all(math.isfinite(v) for v in (p.x, p.y, p.z, p.pitch)):
         return IkResult(STATUS_INVALID_INPUT)
@@ -117,8 +117,9 @@ def inverse(p: WorldPose) -> IkResult:
     alpha = p.pitch * _D2R
     radius = math.hypot(p.x, p.y)
     base_deg = math.atan2(p.y, p.x) * _R2D
-    a = radius - link4() * math.cos(alpha)
-    b = p.z - L1 - link4() * math.sin(alpha)
+    length = link4() if link_length is None else link_length
+    a = radius - length * math.cos(alpha)
+    b = p.z - L1 - length * math.sin(alpha)
     cos_elbow = (a * a + b * b - L2 * L2 - L3 * L3) / (2.0 * L2 * L3)
 
     if cos_elbow > 1.0:

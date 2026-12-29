@@ -180,7 +180,9 @@ def build_runtime_cmd(python: str, *, real_brain: bool = True, device: Device | 
 def build_vision_cmd(python: str, *, camera: str = "astra", state: str = "runs/state.json",
                      video_out: str | None = None,
                      no_window: bool = True) -> list[str]:
-    cmd = _python_prefix(python) + ["-m", VISION_MODULE, "--camera", camera, "--state", state]
+    # 每个推理帧发布一次坐标，预览 JPEG 仍按独立帧率刷新。
+    cmd = _python_prefix(python) + ["-m", VISION_MODULE, "--camera", camera,
+                                    "--state", state, "--state-every", "0"]
     if video_out:
         cmd += ["--video-out", video_out]
     if no_window:
@@ -274,18 +276,21 @@ def _fresh_calibration(cfg: dict, camera: str, env: dict, output: Path) -> None:
     offset = settings.get(cfg, "calibration.paper_offset_cm", [0, 0])
     yaw = settings.get(cfg, "calibration.paper_yaw_deg", 0)
     try:
-        side = float(settings.get(cfg, "calibration.marker_cm", 5.2))
+        marker_x = float(settings.get(cfg, "calibration.marker_cm", 5.2))
+        marker_y = float(settings.get(cfg, "calibration.marker_y_cm", marker_x))
         height = float(settings.get(cfg, "calibration.phone_height_cm", 0.8))
-        if not (np.isfinite(side) and np.isfinite(height) and side > 0 and height >= 0):
+        if not (all(np.isfinite((marker_x, marker_y, height)))
+                and marker_x > 0 and marker_y > 0 and height >= 0):
             raise ValueError
     except (TypeError, ValueError) as exc:
-        raise LaunchError("请检查标记黑框边长和手机屏幕离桌高度（cm）") from exc
-    print(f"[1/3] 手机 ArUco 标定 · 黑框边长 {side:g} cm，屏幕离桌 {height:g} cm")
+        raise LaunchError("请检查标记黑框的 X/Y 边长和离桌高度（cm）") from exc
+    print(f"[1/3] ArUco 标定 · 黑框 X {marker_x:g} cm、Y {marker_y:g} cm，标记离桌 {height:g} cm")
     print(f"标记中心偏移 {offset} cm，朝向 {yaw}°。图片在 host/tools/calib_marker_4x4_50_id0.png")
-    print("手机全屏显示标记，屏幕向上平放。绿框出现后按空格标定，Q / Esc 取消。", flush=True)
+    print("将标记平放在桌面上。偏航为 0° 时，让图片上方朝灯座零度正前方。确认预览轴向后按空格，Q / Esc 取消。", flush=True)
     cmd = _python_prefix(sys.executable) + [
         "-u", "-m", "tools.calib_marker", "--camera", camera,
-        "--marker-id", "0", "--marker-cm", str(side), "--phone-height-cm", str(height),
+        "--marker-id", "0", "--marker-cm", str(marker_x), "--marker-y-cm", str(marker_y),
+        "--phone-height-cm", str(height),
         "--auto-continue", "--out", str(output),
     ]
     rc = subprocess.call(cmd, cwd=str(HOST_DIR), env=env)

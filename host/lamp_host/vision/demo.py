@@ -212,7 +212,8 @@ def main(argv: list[str] | None = None) -> int:
     state_path = Path(a.state) if a.state else None
     if state_path:
         state_path.parent.mkdir(parents=True, exist_ok=True)
-        print(f"[vision] 最新状态每 {a.state_every:g} 秒覆盖写到 {state_path}")
+        cadence = f"每 {a.state_every:g} 秒" if a.state_every > 0 else "每个推理帧"
+        print(f"[vision] 最新状态{cadence}覆盖写到 {state_path}")
     video_path = Path(a.video_out) if a.video_out else None
     if video_path:
         video_path.parent.mkdir(parents=True, exist_ok=True)

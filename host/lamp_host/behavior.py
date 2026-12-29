@@ -3,7 +3,6 @@
 import threading
 import time
 from .aim import plan_pose
-from .world import to_firmware_z
 from .brain.agent import library
 from .brain.brain import Plan, ToolCall
 from .panel.state import parse_pose_text
@@ -95,13 +94,15 @@ def _step(rt, key, index, total, step, requested):
         rejected = []
         while True:
             link._check_sequence()
-            aim = plan_pose(*requested, height=rt.desk_h, bounds=rt.pose_bounds,
+            aim = plan_pose(*requested, geometry=rt.geometry, bounds=rt.pose_bounds,
                             illuminate=False, excluded=rejected)
             x, y, z, pitch = aim.pose
             adjusted = aim.pose != requested
             log(f"{'自动调整' if adjusted else '原位'} 桌面 {aim.pose} 位置偏差 {aim.miss:.2f}cm "
-                f"俯仰变化 {pitch-requested[3]:+.1f}° 固件 Z={to_firmware_z(z, rt.desk_h):.1f}cm")
+                f"俯仰变化 {pitch-requested[3]:+.1f}° 固件 Z={rt.geometry.wire_pose(aim.pose)[2]:.1f}cm")
             phase = "pose"
+            if rt.geometry.shade:
+                link.check_pose_path(rt.geometry.wire_pose(aim.pose))
             lines = link.pose(x, y, z, pitch, step["move_ms"])
             report(phase, lines)
             if link.last_ok:
@@ -173,12 +174,11 @@ def run_preset(rt, key):
 def schedule(rt):
     if rt.notice_busy or rt._utter_lock.locked() or rt._stop.is_set():
         return
-    if not hasattr(rt.brain, "decide") or not rt.panel or rt._capture.locked():
+    voice = rt.voice
+    if not hasattr(rt.brain, "decide") or not rt.panel or not voice or rt._capture.locked():
         return
-    if rt.voice and (
-        rt.voice._cancel is not None
-        or rt.voice.phase in ("thinking", "speaking", "connecting")
-    ):
+    if (not voice.speak_reply or voice._cancel is not None
+            or voice.phase in ("thinking", "speaking", "connecting")):
         return
     st = rt.panel.cache.snapshot().get("status") or {}
     if st.get("busy") or st.get("arm") == "MOVING":
@@ -189,21 +189,28 @@ def schedule(rt):
     rt.notice_busy = True
 
     def worker():
+        captured = rt._capture.acquire(False)
+        resume = False
         try:
-            plan = rt.on_utterance("、".join(events), source="reminder")
-            if (
-                plan.reply
-                and plan.confidence
-                and rt.voice
-                and not rt._stop.is_set()
-                and set(events).intersection(rt.senses.due())
-            ):
-                rt.voice.notice(
-                    plan.reply, lambda: bool(set(events).intersection(rt.senses.due()))
-                )
+            if not captured or rt._stop.is_set():
+                return
+            resume = bool(voice._thread and voice._thread.is_alive())
+            if resume:
+                voice.stop()
+                if voice._thread.is_alive():
+                    return
+            rt.on_utterance("、".join(events), source="reminder")
         except Exception as exc:
             print("[提醒]", type(exc).__name__)
         finally:
-            rt.notice_busy = False
+            try:
+                if captured:
+                    try:
+                        if resume and not rt._stop.is_set() and not voice._thread.is_alive():
+                            voice.start()
+                    finally:
+                        rt._capture.release()
+            finally:
+                rt.notice_busy = False
 
     threading.Thread(target=worker, daemon=True, name="reminder").start()

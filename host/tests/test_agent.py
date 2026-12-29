@@ -85,7 +85,7 @@ class AgentTests(unittest.TestCase):
             DeviceLink.read_focus(device)
 
     def test_approximate_target_still_moves(self):
-        self.rt.ctx.set_objects([dict(name="鼠标",id="8",valid=True,stable=True,x=90,y=30,z=50)])
+        self.rt.ctx.set_objects([dict(name="鼠标",id="8",valid=True,stable=True,x=-30,y=16,z=40)])
         self.post.return_value = reply(dict(tool="point_at", object_id="8"))
         plan = self.rt.on_utterance("照鼠标")
         self.rt.link.pose.assert_called_once()
@@ -156,7 +156,7 @@ class AgentTests(unittest.TestCase):
         p = Perception({"phone": {"after_s": 2}})
         pts = [[10, 10, 1]] * 17
         frame = dict(
-            pose=dict(angle=32, head_drop=0.1, landmarks=pts, keypoints_visible=12),
+            pose=dict(angle=32, head_drop=0.8, landmarks=pts, keypoints_visible=12),
             detections=[dict(name="手机", box=[5, 5, 15, 15])],
         )
         for t in (10000, 10001, 10002):
@@ -252,6 +252,32 @@ class AgentTests(unittest.TestCase):
             [m for m in case.transport.sent if m.startswith(("action", "home"))],
             ["home 1500", "action shake", "action nod"],
         )
+
+    def test_demo_reminder_speaks_before_nodding(self):
+        self.rt.senses.cfg["demo_nod"] = True
+        self.rt.senses.due = Mock(return_value=["lean"])
+        self.rt.voice = Mock()
+        order = Mock()
+        order.attach_mock(self.rt.voice.notice, "speech")
+        order.attach_mock(self.rt.link.action, "action")
+        self.rt.voice.notice.return_value = True
+        self.post.return_value = reply()
+        self.rt.on_utterance("lean", source="reminder")
+        self.assertEqual([call[0] for call in order.mock_calls], ["speech", "action"])
+        self.rt.link.action.assert_called_once_with("nod")
+
+    def test_reminder_cancels_if_pose_recovers_during_speech(self):
+        self.rt.senses.due = Mock(return_value=["down"])
+        def speak_then_recover(text, valid):
+            self.assertTrue(valid())
+            self.rt.senses.due.return_value = []
+            return True
+        self.rt.voice = Mock()
+        self.rt.voice.notice.side_effect = speak_then_recover
+        self.post.return_value = reply(motion(purpose="expression"))
+        self.rt.on_utterance("down", source="reminder")
+        self.rt.voice.notice.assert_called_once()
+        self.rt.link.action.assert_not_called()
 
     def test_reminder_rechecks_after_request(self):
         self.rt.senses.due = Mock(return_value=[])

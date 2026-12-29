@@ -377,6 +377,17 @@ class OverlayRenderer:
             sd.ellipse((px - r, py - r, px + r, py + r), fill=(*color, 255),
                        outline=(255, 255, 255, 180), width=1)
 
+        face, pixel = pose.get("face_desk"), pose.get("face_px")
+        if face and pixel:
+            px, py = pixel[0] * sx, pixel[1] * sy
+            label_face = "脸部 (%g, %g, %g) cm" % (face["x"], face["y"], face["z"])
+            font_face = self.font(12, True)
+            tw_face, _ = self._text_wh(sd, label_face, font_face)
+            if 0 <= px < w and 0 <= py < h:
+                sd.ellipse((px-5, py-5, px+5, py+5), outline=(*color, 255), width=2)
+                tx = max(4, min(w-tw_face-4, int(px+8)))
+                texts.append(((tx, max(22, int(py-18))), label_face, font_face, color, "la"))
+
         angle = pose.get("angle")
         try:
             label = f"前倾 {float(angle):.0f}°" if angle is not None else "骨架"

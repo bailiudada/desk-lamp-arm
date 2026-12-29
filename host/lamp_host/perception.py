@@ -46,7 +46,7 @@ def phone(p, objects, base):
             math.hypot(u - (x + r) / 2, v - (y + b) / 2) < max(r - x, b - y)
             for u, v, _ in wrists
         ):
-            return down(p, objects, base)
+            return True
     return False
 
 

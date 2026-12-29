@@ -37,7 +37,7 @@
 规则（按 docs/坐标系规范.md，评审 bailiudada 要求）：
 
 * ``valid`` = 这条坐标能否直接用于控制机械臂。为 false 时 ``x/y/z`` 必须是 null，
-  ``reason`` 说明原因：``no_depth`` / ``sparse`` / ``no_calib`` / ``low_conf``。
+  ``reason`` 说明原因：``no_depth`` / ``out_of_range`` / ``sparse`` / ``no_calib`` / ``low_conf``。
 * 有深度、已标定：``x/y`` 取框内有效点云中位数，``z`` 取 90 分位（物体上表面），
   ``n_points`` 是参与计算的点数，少于 ``vision.depth.min_points`` 判 ``sparse``。
 * 有深度、没标定：没有可信坐标，全部 null（``reason=no_calib``）。
@@ -119,6 +119,7 @@ class VisionEngine:
         d = v.get("depth", {}) or {}
         self.depth_enabled = bool(d.get("enabled", False))
         self.min_points = int(d.get("min_points", 30))
+        self.aim_top = bool(d.get("aim_top", False))
         self.max_mm = float(d.get("max_range_cm", 120.0)) * 10.0
         self.calib_file = d.get("calib") or ""
         # 彩色/深度未做 D2C：彩色框先按视场角近似换算到深度像素再量。都可由配置覆盖。
@@ -311,7 +312,7 @@ class VisionEngine:
         else:
             m = calib.measure_box(
                 depth.depth_mm, box_d, intr=depth.intr,
-                min_points=self.min_points, max_mm=self.max_mm)
+                min_points=self.min_points, max_mm=self.max_mm, aim_top=self.aim_top)
             m.update({"frame": "desk", "unit": "cm", "mode": "depth"})
             item.update(m)
             if raw is not None:
@@ -335,25 +336,44 @@ class VisionEngine:
 
     def _pose_depth(self, pose: dict, depth: Any, calib: Any,
                     frame_size=None) -> None:
-        u, v = self._pose_center(pose.get("landmarks") or [])
+        landmarks = pose.get("landmarks") or []
+        u, v = self._pose_center(landmarks)
         if u is None:
             return
+        z_mm, desk = self._pose_depth_point(u, v, depth, calib, frame_size, radius=12)
+        if desk is None:
+            return
+        pose["depth_mm"] = round(z_mm, 1)
+        pose["desk"] = desk
+
+        # 鼻和眼部至少两个清晰关键点，再用躯干深度排除明显的背景点。
+        face = [landmarks[i][:2] for i in (0, 1, 2)
+                if i < len(landmarks) and landmarks[i][2] >= 0.55]
+        if len(face) < 2:
+            return
+        fu, fv = (sum(axis) / len(face) for axis in zip(*face))
+        face_z, face_desk = self._pose_depth_point(
+            fu, fv, depth, calib, frame_size, radius=7, min_points=9,
+        )
+        if face_desk is not None and abs(face_z - z_mm) <= 400:
+            pose["face_px"] = [round(fu, 1), round(fv, 1)]
+            pose["face_desk"] = face_desk
+
+    def _pose_depth_point(self, u, v, depth, calib, frame_size, *, radius, min_points=1):
         from .depth import color_to_depth_point, sample_depth
         fw, fh = frame_size or (depth.intr.width or 640, depth.intr.height or 480)
         u, v = color_to_depth_point(u, v, int(fw), int(fh), depth.intr,
                                     hfov_deg=self.color_hfov,
                                     vfov_deg=self.color_vfov,
                                     color_intrinsics=self.color_intrinsics)
-        z_mm, _ = sample_depth(depth.depth_mm, (u - 12, v - 12, u + 12, v + 12),
-                               max_mm=self.max_mm, step=2)
-        if z_mm is None:
-            return
+        z_mm, count = sample_depth(depth.depth_mm, (u-radius, v-radius, u+radius, v+radius),
+                                   max_mm=self.max_mm, step=2)
+        if z_mm is None or count < min_points:
+            return None, None
         desk = calib.to_desk(u, v, z_mm, depth.intr)
         if desk is None:
-            return
-        pose["depth_mm"] = round(z_mm, 1)
-        pose["desk"] = {"x": desk[0], "y": desk[1], "z": desk[2],
-                        "frame": "desk", "unit": "cm"}
+            return None, None
+        return z_mm, dict(x=desk[0], y=desk[1], z=desk[2], frame="desk", unit="cm")
 
     @staticmethod
     def _pose_center(landmarks: list) -> tuple[float | None, float | None]:

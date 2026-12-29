@@ -2,15 +2,29 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from lamp_host.brain.brain import Plan, ToolCall
 from lamp_host.runtime import Runtime
 from tools.arm_viewer.kinematics import WorldPose, inverse
 from lamp_host.aim import plan_pose
+
+
+class TestRuntimeConfig(unittest.TestCase):
+    def test_cli_config_reaches_standalone_preset_library(self):
+        from lamp_host.config import settings
+        from lamp_host.runtime import main
+        from tools.arm_viewer.bridge import pose_bounds
+        hotspot = settings.DEFAULT_PATH.with_name("settings.hotspot.yaml")
+        with patch.dict(os.environ, {"LAMP_CFG": str(settings.DEFAULT_PATH)}), \
+                patch("lamp_host.runtime.Runtime") as runtime, patch("lamp_host.runtime.signal.signal"):
+            main(["--cfg", str(hotspot), "--offline", "--no-panel", "--no-voice"])
+            self.assertEqual(pose_bounds(), pose_bounds(runtime.call_args.args[0]))
 
 
 class FakeLink:
